@@ -196,14 +196,21 @@ class TestTheModel:
         from transformers import LlamaConfig
 
         result = run_preflight(soup(), LlamaConfig(), machine())
-        assert "supports Qwen2ForCausalLM only" in only_problem(result)
+        assert "supports Qwen2ForCausalLM, Qwen3ForCausalLM only" in only_problem(result)
         assert result.plan is None
 
-    def test_qwen3_is_ported_but_not_enabled(self):
+    def test_qwen3_is_planned(self):
         from transformers import Qwen3Config
 
         result = run_preflight(soup(), Qwen3Config(), machine())
-        assert "Qwen3 is ported but not enabled" in only_problem(result)
+        assert result.ok and result.estimate_bytes > 0
+
+    def test_qwen3_moe_is_refused(self):
+        from transformers import Qwen3MoeConfig
+
+        result = run_preflight(soup(), Qwen3MoeConfig(), machine())
+        assert "model_type='qwen3_moe'" in only_problem(result)
+        assert result.plan is None
 
     def test_a_config_that_could_not_be_read_waits_for_the_load(self):
         result = run_preflight(soup(), None, machine())

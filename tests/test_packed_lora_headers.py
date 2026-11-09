@@ -57,9 +57,9 @@ def test_kernel_files_say_what_was_modified_for_soup(path):
     assert "Modified for Soup" in text or path.name == "__init__.py"
 
 
-def test_qwen3_gate_is_closed_in_the_docstrings():
+def test_qwen3_gate_is_open_in_the_docstrings():
     from soup_cli.kernels.packed_lora import support
 
-    assert "gate closed" in (support.__doc__ or "")
-    assert "gate is closed" in (package.__doc__ or "")
-    assert support.OPEN_ARCHITECTURES == ("Qwen2ForCausalLM",)
+    assert "gate open" in (support.__doc__ or "")
+    assert "dense Qwen3" in (package.__doc__ or "")
+    assert support.OPEN_ARCHITECTURES == ("Qwen2ForCausalLM", "Qwen3ForCausalLM")
