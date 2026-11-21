@@ -5247,7 +5247,7 @@ def _unsloth_flag_clause(training: "TrainingConfig") -> str:
 #: DPO, ORPO, SimPO, KTO and GRPO through Soup's own loops (``trainer/mlx_dpo.py``,
 #: ``trainer/mlx_orpo.py``, ``trainer/mlx_grpo.py``). Validators that defer
 #: to :meth:`SoupConfig._validate_mlx_task_support` read this, not ``"sft"``.
-MLX_TASKS: frozenset[str] = frozenset({"sft", "dpo", "orpo", "simpo", "kto", "grpo"})
+MLX_TASKS: frozenset[str] = frozenset({"sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding"})
 
 
 def resolve_mlx_task(task: str, preference_loss: str | None = None) -> str:
@@ -5977,6 +5977,10 @@ class SoupConfig(BaseModel):
     def _validate_peft_variant_backend_and_quantization(self) -> "SoupConfig":
         """Keep advertised PEFT variants on paths that actually implement them."""
         lcfg = self.training.lora
+        if self.backend == "mlx" and self.task == "embedding":
+            from soup_cli.config.mlx_embedding import APPLIED_LORA, _audit
+
+            _audit(lcfg, "training.lora", APPLIED_LORA)
         variant = "vera" if lcfg.use_vera else ("dora" if lcfg.use_dora else lcfg.init_strategy)
         if variant == "random":
             return self
@@ -8885,7 +8889,7 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mlx_task_support(self) -> "SoupConfig":
-        """MLX backend supports sft, dpo, orpo, simpo, kto and grpo.
+        """MLX supports sft, dpo, orpo, simpo, kto, grpo and native BERT embedding.
 
         SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO and GRPO through
         Soup's own loops in ``trainer/mlx_dpo.py`` / ``trainer/mlx_orpo.py`` /
@@ -8896,6 +8900,11 @@ class SoupConfig(BaseModel):
         if self.backend != "mlx":
             return self
         task = resolve_mlx_task(self.task, self.training.preference_loss)
+        if task == "embedding":
+            from soup_cli.config.mlx_embedding import validate_embedding_scope
+
+            validate_embedding_scope(self)
+            return self
         task_label = f"task={self.task!r}"
         if self.task == "preference":
             task_label += f" with preference_loss={self.training.preference_loss!r}"
@@ -8937,7 +8946,7 @@ class SoupConfig(BaseModel):
         if task in MLX_TASKS:
             return self
         raise ValueError(
-            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO and GRPO; "
+            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO and embedding; "
             f"task='{self.task}' has "
             "no trainer on backend='mlx'."
             f" Use backend=transformers for task={self.task}."
@@ -9315,11 +9324,11 @@ class SoupConfig(BaseModel):
                     "because MLX does not implement checkpoint rollback or recovery hints"
                 )
             if getattr(tcfg, "loss_watchdog", False) and (
-                self.task != "sft" or self.modality != "text"
+                self.task not in ("sft", "embedding") or self.modality != "text"
             ):
                 raise ValueError(
                     f"training.loss_watchdog is not supported for backend={self.backend!r} "
-                    "because the native watchdog supports only MLX text SFT"
+                    "because the native watchdog supports only MLX text SFT and embedding"
                 )
             if getattr(tcfg, "grad_accum_auto_tune", False):
                 raise ValueError(
@@ -9343,12 +9352,13 @@ class SoupConfig(BaseModel):
 
         if self.training.eval_steps is None:
             return self
-        if self.backend == "mlx" and self.task != "sft":
+        if self.backend == "mlx" and self.task not in ("sft", "embedding"):
             # #1990 honours it for MLX SFT. The native preference loops evaluate
             # once per epoch and do not read it yet.
             raise ValueError(
                 f"training.eval_steps is not supported for task={self.task!r} on "
-                "backend='mlx': only task='sft' honours it there (#1990); the MLX "
+                "backend='mlx': only task='sft' (#1990) and task='embedding' honour it there; "
+                "the MLX "
                 "preference loop evaluates once per epoch"
             )
         reason = EVAL_STEPS_UNSUPPORTED_TASKS.get(self.task)

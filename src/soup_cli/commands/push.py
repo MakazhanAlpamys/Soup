@@ -87,6 +87,10 @@ def push(
     # v0.53.10 #152 — validate hub at the CLI boundary; only HF is the
     # default. Non-HF hubs upload via :func:`utils.hubs.upload_repo` after
     # the standard model-dir validation completes.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model)
+
     from soup_cli.utils.hubs import validate_hub_name
 
     try:

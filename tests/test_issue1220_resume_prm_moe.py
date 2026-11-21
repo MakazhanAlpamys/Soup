@@ -84,7 +84,8 @@ def _forwards_resume(func: ast.FunctionDef) -> bool:
 
 #: Wrappers allowed to refuse ``--resume`` inside ``train()``: a task refused on
 #: one backend only. Keep this list explicit; a new entry needs a reason.
-_BODY_REFUSAL_ALLOWED = frozenset({"mlx_grpo.py"})  # #1976: MLX GRPO saves the adapter only
+# Native GRPO/embedding save adapter weights without optimizer/RNG resume state.
+_BODY_REFUSAL_ALLOWED = frozenset({"mlx_grpo.py", "mlx_embedding.py"})
 
 
 def _refuses_resume(func: ast.FunctionDef) -> bool:
@@ -137,6 +138,7 @@ class TestTrainerScanInvariants:
             "kto.py": "kto",
             "mlx_dpo.py": "dpo",
             "mlx_grpo.py": "grpo",
+            "mlx_embedding.py": "embedding",
             "mlx_sft.py": "sft",
             "mole_routing.py": "moe_lora_routing",
             "online_dpo.py": "online_dpo",
@@ -492,7 +494,7 @@ def test_only_the_listed_wrapper_may_refuse_resume_in_its_body():
     """))
     func = tree.body[0]
     assert _refuses_resume(func) and not _forwards_resume(func)
-    assert _BODY_REFUSAL_ALLOWED == {"mlx_grpo.py"}
+    assert _BODY_REFUSAL_ALLOWED == {"mlx_grpo.py", "mlx_embedding.py"}
     assert _handles_resume("mlx_grpo.py", func)
     assert not _handles_resume("mlx_dpo.py", func)
     assert not _handles_resume("sft.py", func)

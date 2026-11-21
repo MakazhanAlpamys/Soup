@@ -143,7 +143,10 @@ training:
     alpha: 32
 ```
 
-MLX backend supports SFT, DPO, ORPO, SimPO, KTO and GRPO. `task: preference`
+MLX backend supports SFT, DPO, ORPO, SimPO, KTO, GRPO and
+[dense BERT embedding fine-tuning](mlx-embedding.md). The embedding path needs
+`quantization: none` and `rewind_log: false`; its batching, evaluation and artifact
+contract are documented separately. `task: preference`
 with `training.preference_loss: dpo`, `orpo` or `simpo` selects the corresponding
 native MLX trainer, with the same load-time restrictions and doctor support
 report as the explicit native task. The configured task remains `preference`;

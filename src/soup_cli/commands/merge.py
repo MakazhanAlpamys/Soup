@@ -85,6 +85,10 @@ def merge(
     """Merge a LoRA adapter with its base model into a full model."""
     # v0.53.10 #152 — pre-fetch the base model from a non-HF hub. The local
     # adapter dir is left untouched; only the base repo id is rewritten.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(adapter, base)
+
     if hub and hub != "hf":
         from soup_cli.utils.hubs import apply_hub_to_cli_model
 

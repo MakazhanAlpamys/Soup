@@ -104,6 +104,8 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
     """Why ``flag`` (``--resume`` / ``--hf-resume``) cannot run for ``cfg``, or None."""
     if cfg.task in UNSUPPORTED_RESUME_TASKS:
         return f"{flag} is not supported for task {cfg.task!r}"
+    if cfg.task == "embedding" and cfg.backend == "mlx":
+        return f"{flag} is not supported for task 'embedding' on backend 'mlx'"
     if cfg.task == "grpo" and cfg.backend == "mlx":
         # #1976: the native MLX GRPO loop saves the adapter only. The message
         # lives with the trainer (imported lazily: it pulls in mlx-free code only).
@@ -1084,6 +1086,24 @@ def train(
             {"minillm_on_policy": True} if minillm_on_policy else None
         ),
     )
+
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        for flag, requested in (
+            ("--resume", resume), ("--hf-resume", hf_resume), ("--push-as", push_as),
+            ("--gate", gate), ("--diagnose-gate", diagnose_gate),
+            ("--capture-activations", capture_activations),
+            ("--capture-prompts", capture_prompts), ("--profile", profile_run),
+            ("--trust-remote-code", trust_remote_code),
+            ("--wandb", wandb), ("--tensorboard", tensorboard), ("--tracker", tracker),
+            ("--deepspeed", deepspeed), ("--fsdp", fsdp), ("--gpus", gpus),
+            ("--cloud", cloud), ("--cloud-submit", cloud_submit),
+        ):
+            if requested:
+                message = _resume_refusal(cfg, flag) if flag in ("--resume", "--hf-resume") else (
+                    f"MLX embedding does not support {flag}. Use the native encode API."
+                )
+                console.print(f"[red]{message}[/]")
+                raise typer.Exit(1)
 
     # --- v0.71.36 replay passthrough ---
     try:
@@ -2227,6 +2247,16 @@ def train(
         if cfg.training.relora_steps is not None
         else f"[bold]Merge LoRA:[/]  soup merge --adapter {result['output_dir']}"
     )
+    native_embedding = cfg.backend == "mlx" and cfg.task == "embedding"
+    consumer_hints = (
+        "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)\n"
+        if native_embedding else (
+            f"Quick test:  [bold]soup chat --model {result['output_dir']}[/]\n"
+            f"Push to HF:  [bold]soup push --model {result['output_dir']}[/]\n"
+            f"{merge_hint}\n"
+            f"Export GGUF: [bold]soup export --model {result['output_dir']}[/]\n"
+        )
+    )
 
     console.print(
         Panel(
@@ -2234,10 +2264,7 @@ def train(
             f"Duration: [bold]{_format_duration_display(result)}[/]\n"
             f"Output: [bold]{result['output_dir']}[/]\n"
             f"Run ID: [bold]{run_id}[/]\n\n"
-            f"Quick test:  [bold]soup chat --model {result['output_dir']}[/]\n"
-            f"Push to HF:  [bold]soup push --model {result['output_dir']}[/]\n"
-            f"{merge_hint}\n"
-            f"Export GGUF: [bold]soup export --model {result['output_dir']}[/]\n"
+            f"{consumer_hints}"
             f"Run details: [bold]soup runs show {run_id}[/]",
             title=("[bold yellow]Training Stopped — Loss watchdog[/]"
                    if result.get("stop_reason") == "loss_watchdog"
@@ -2917,6 +2944,9 @@ def _live_lr_sweep_from_config(
     # v0.40.1 Part C / G12 — fix broken `load_local` import that previously
     # made the live sweep fail every time. The actual exported symbol
     # is ``load_raw_data`` (path-only loader) — we use that.
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        raise ValueError("MLX embedding does not support --find-lr. Use the native trainer.")
+
     from pathlib import Path as _Path
 
     import torch

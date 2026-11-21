@@ -325,6 +325,10 @@ def serve(
     """Start a local inference server with OpenAI-compatible API."""
     # The token rule `soup ui` and `soup mcp serve` apply, checked before anything
     # else on every bind. An empty value is no token: the bind check below says so.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base_model)
+
     if tool_auth_token:
         _require_token_rule(tool_auth_token)
     # Security: the server exposes code-exec tool endpoints (/v1/tools/python, /v1/tools/bash).
@@ -1492,6 +1496,11 @@ def _load_model(
     bf16/f16 ``kv_cache_type`` values map here; q8_0 uses
     a quantized cache via generate kwargs and leaves the model dtype unchanged.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 

@@ -131,6 +131,11 @@ takes no step and leaves the training order and the model's mode as they were.
 Unset, MLX keeps mlx-lm's cadence (a quarter of the run). The MLX preference
 tasks (`dpo`, `orpo`) evaluate once per epoch and refuse the field.
 
+Native `task: embedding` also honours that update cadence, with row-weighted
+embedding loss. Unset, it evaluates each epoch. See
+[native MLX embedding fine-tuning](mlx-embedding.md) for negative-pool and tail
+semantics, configuration differences and the encoding API.
+
 **Refused at config load.** `training.eval_steps` on the MLX preference tasks
 (see above), on `task: unlearn` (it trains on
 `forget_set` / `retain_set` and has no validation split), and with

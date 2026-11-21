@@ -237,6 +237,11 @@ def load_model_and_tokenizer(
     way it was trained instead of always upcasting to full precision; see
     :func:`_build_quantization_config`.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_id)
+    refuse_embedding_artifact(adapter)
+
     if not isinstance(model_id, str) or not model_id.strip():
         raise ValueError("model_id must be a non-empty string")
     import torch  # noqa: F401 — ensures torch present

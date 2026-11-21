@@ -235,6 +235,9 @@ REGISTRY: dict[tuple[str, str, str], tuple[SupportEntry, ...]] = {
     ("simpo", "mlx", "text"): _MLX_SIMPO,
     ("kto", "mlx", "text"): _MLX_KTO,
     ("grpo", "mlx", "text"): _MLX_GRPO,
+    # The encoder's changed, unapplied fields are refused at config load; no
+    # ignored settings can reach doctor. Its field audit lives in config/mlx_embedding.py.
+    ("embedding", "mlx", "text"): (),
     ("sft", "unsloth", "text"): _UNSLOTH_SFT,
     ("sft", "transformers", "vision"): _TRANSFORMERS_VISION_SFT,
     ("sft", "transformers", "audio"): _TRANSFORMERS_AUDIO_SFT,
@@ -257,6 +260,13 @@ _TRANSFORMERS_SFT_MODULES = (
 #: leave ``warmup_ratio=`` and ``weight_decay=`` visible at the call site. A
 #: field wired entirely inside a helper would have passed.
 TRAINER_MODULES: dict[tuple[str, str, str], tuple[str, ...]] = {
+    ("embedding", "mlx", "text"): (
+        "soup_cli/trainer/mlx_embedding.py", "soup_cli/config/mlx_embedding.py",
+        "soup_cli/utils/mlx_bert.py", "soup_cli/utils/mlx_embedding_native.py",
+        "soup_cli/utils/mlx_embedding_data.py", "soup_cli/utils/mlx_embedding_io.py",
+        "soup_cli/trainer/mlx_optim.py", "soup_cli/trainer/mlx_sft.py",
+        "soup_cli/trainer/loss_summary.py",
+    ),
     ("sft", "mlx", "text"): (
         "soup_cli/trainer/mlx_sft.py",
         "soup_cli/trainer/mlx_optim.py",

@@ -160,6 +160,10 @@ def infer(
     ),
 ):
     """Run batch inference on a JSONL file of prompts."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base)
+
     from soup_cli.utils.mlx_generation import reject_native_adapter, validate_native_options
 
     if backend not in ("transformers", "mlx"):
@@ -758,6 +762,11 @@ def _load_model(
     is_local: Optional[bool] = None,
 ) -> tuple:
     """Load a model and tokenizer (reuses diff.py pattern)."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from soup_cli.utils.gpu import resolve_inference_device_map_and_dtype

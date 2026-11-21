@@ -170,6 +170,10 @@ def load_mlx_model(
     quantized at build time (e.g. ``mlx-community/...-4bit``), so this
     parameter is currently advisory and is not forwarded to ``mlx_lm.load``.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+
     del quantization  # advisory only — MLX models are pre-quantized
     from mlx_lm import load
 

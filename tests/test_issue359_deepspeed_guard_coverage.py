@@ -37,6 +37,8 @@ _DEEPSPEED_REFUSING = {
     "csm.py",
     # #1976: names deepspeed_config only to refuse it in __init__ (one MLX process).
     "mlx_grpo.py",
+    # Native encoder rejects this keyword in __init__; it never builds an HF trainer.
+    "mlx_embedding.py",
 }
 
 
@@ -454,7 +456,7 @@ def test_deepspeed_refusing_exemption_is_earned():
     from soup_cli.config.schema import SoupConfig
     from soup_cli.trainer.csm import CSMTrainerWrapper
 
-    assert _DEEPSPEED_REFUSING == {"csm.py", "mlx_grpo.py"}
+    assert _DEEPSPEED_REFUSING == {"csm.py", "mlx_grpo.py", "mlx_embedding.py"}
     config = SoupConfig(
         base="sesame/csm-1b", task="tts", modality="audio_out",
         data={"train": "speech.jsonl", "format": "audio"},
