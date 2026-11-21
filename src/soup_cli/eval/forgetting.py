@@ -201,9 +201,29 @@ def _standalone_match(output: str, answer: str) -> bool:
     Uses alnum look-around instead of ``\\b`` so an answer that begins or ends
     with punctuation still matches cleanly; case-insensitive. This is what stops
     "ok" scoring for "lo**ok**" and "3" for "1**3**".
+
+    Integer answers also accept conventional thousands grouping (comma, LaTeX
+    ``{,}``, thin space, narrow no-break space, or no-break space). Grouping is
+    validated against the complete integer before normalization, so malformed
+    groups and a target embedded in a longer number do not score.
     """
     pattern = r"(?<![A-Za-z0-9])" + re.escape(answer) + r"(?![A-Za-z0-9])"
-    return re.search(pattern, output[:_MAX_SCORE_OUTPUT], re.IGNORECASE) is not None
+    bounded_output = output[:_MAX_SCORE_OUTPUT]
+    if re.search(pattern, bounded_output, re.IGNORECASE) is not None:
+        return True
+    if not answer.isdigit() or len(answer) < 4:
+        return False
+
+    separators = r"(?:,|\{,\}|\u2009|\u202f|\u00a0)"
+    numeric_token = re.compile(r"(?<![A-Za-z0-9])([0-9][0-9,{}\u2009\u202f\u00a0]*)(?![A-Za-z0-9])")
+    for match in numeric_token.finditer(bounded_output):
+        token = match.group(1)
+        if not re.fullmatch(rf"[0-9]{{1,3}}(?:{separators}[0-9]{{3}})+", token):
+            continue
+        normalized = re.sub(separators, "", token)
+        if normalized == answer:
+            return True
+    return False
 
 
 def score_answer(output: str, answer: str) -> bool:

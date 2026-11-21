@@ -73,3 +73,48 @@ def test_every_hard_row_key_is_what_python_computes():
     assert set(rows) == set(_HARD_TRUTH), set(rows) ^ set(_HARD_TRUTH)
     for question, value in _HARD_TRUTH.items():
         assert rows[question] == str(value), question
+
+
+def test_grouped_integer_answers_accept_only_standard_thousands_groups():
+    # A separator is valid only when it groups the exact expected integer;
+    # a loose substring search would also accept the target inside another
+    # integer or accept malformed grouping.
+    examples = [
+        ("32,768", True),
+        (r"32{,}768", True),
+        ("32\u2009768", True),  # thin space
+        ("32\u202f768", True),  # narrow no-break space
+        ("32\u00a0768", True),  # no-break space
+        ("32 768", False),
+        ("32.768", False),
+        ("32'768", False),
+        ("32’768", False),
+        ("32_768", False),
+        ("1,32,768", False),
+        ("3,2768", False),
+        ("132,768", False),
+        ("32,769", False),
+        ("32,768,000", False),
+    ]
+    for rendered, expected in examples:
+        assert score_answer(f"Answer: {rendered}", "32768") is expected, rendered
+
+
+def test_every_four_digit_or_larger_arithmetic_answer_accepts_grouping():
+    separators = [",", r"{,}", "\u2009", "\u202f", "\u00a0"]
+    for item in MINI_ARITHMETIC:
+        answer = item["answer"]
+        if not answer.isdigit() or len(answer) < 4:
+            continue
+        first = len(answer) % 3 or 3
+        grouped = answer[:first]
+        for offset in range(first, len(answer), 3):
+            grouped += separators[0] + answer[offset:offset + 3]
+        assert score_answer(f"The answer is {grouped}.", answer), item
+
+        # Verify every documented separator, including multiple groups.
+        for separator in separators:
+            rendered = answer[:first]
+            for offset in range(first, len(answer), 3):
+                rendered += separator + answer[offset:offset + 3]
+            assert score_answer(f"The answer is {rendered}.", answer), (item, rendered)
