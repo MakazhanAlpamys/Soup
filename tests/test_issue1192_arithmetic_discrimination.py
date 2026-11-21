@@ -90,6 +90,7 @@ def test_grouped_integer_answers_accept_only_standard_thousands_groups():
         ("32'768", False),
         ("32’768", False),
         ("32_768", False),
+        ("1,269,104", False),
         ("1,32,768", False),
         ("3,2768", False),
         ("132,768", False),
@@ -101,20 +102,22 @@ def test_grouped_integer_answers_accept_only_standard_thousands_groups():
 
 
 def test_every_four_digit_or_larger_arithmetic_answer_accepts_grouping():
-    separators = [",", r"{,}", "\u2009", "\u202f", "\u00a0"]
+    accepted = [",", r"{,}", "\u2009", "\u202f", "\u00a0"]
+    rejected = [" ", ".", "'", "\u2019", "_"]
     for item in MINI_ARITHMETIC:
         answer = item["answer"]
         if not answer.isdigit() or len(answer) < 4:
             continue
         first = len(answer) % 3 or 3
-        grouped = answer[:first]
-        for offset in range(first, len(answer), 3):
-            grouped += separators[0] + answer[offset:offset + 3]
-        assert score_answer(f"The answer is {grouped}.", answer), item
-
-        # Verify every documented separator, including multiple groups.
-        for separator in separators:
+        for separator in accepted:
             rendered = answer[:first]
             for offset in range(first, len(answer), 3):
                 rendered += separator + answer[offset:offset + 3]
             assert score_answer(f"The answer is {rendered}.", answer), (item, rendered)
+
+        # These five lookalikes are deliberately not grouping syntax.
+        for separator in rejected:
+            rendered = answer[:first]
+            for offset in range(first, len(answer), 3):
+                rendered += separator + answer[offset:offset + 3]
+            assert not score_answer(f"The answer is {rendered}.", answer), (item, rendered)
