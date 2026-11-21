@@ -531,6 +531,44 @@ def test_lm_consumers_refuse_before_model_import(tmp_path, module, function, kwa
         getattr(importlib.import_module(module), function)(**arguments)
 
 
+def test_embedding_artifact_cannot_be_loaded_as_a_runtime_adapter(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from fastapi.testclient import TestClient
+
+    import soup_cli.commands.serve as serve
+
+    calls = []
+    monkeypatch.setattr(serve, "_load_runtime_adapter",
+                        lambda model, path, name: calls.append(name) or model)
+    token = "tool_token_" + "a1B2c3D4" * 4
+    app = serve._create_app(
+        model_obj=object(), tokenizer=object(), device="cpu", model_name="base",
+        max_tokens_default=8, adapter_dir=str(tmp_path), auth_token=token,
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    root = tmp_path / "encoder"
+    root.mkdir()
+    (root / "adapter_config.json").write_text("{}")
+    (root / "embedding_model.json").write_text("{}")
+    with TestClient(app, base_url="http://127.0.0.1") as client:
+        response = client.post(
+            "/v1/adapters/load", headers=headers, json={"name": "encoder", "path": str(root)},
+        )
+        assert response.status_code == 400, response.text
+        assert "load_embedding_encoder and encode_texts" in response.json()["detail"]
+        assert calls == []
+        compatible = tmp_path / "ordinary"
+        compatible.mkdir()
+        (compatible / "adapter_config.json").write_text("{}")
+        response = client.post(
+            "/v1/adapters/load", headers=headers,
+            json={"name": "ordinary", "path": str(compatible)},
+        )
+        assert response.status_code == 200, response.text
+    assert calls == ["ordinary"]
+
+
 def test_window_budget_tails_and_private_shuffle_rng():
     import random
 
@@ -681,8 +719,11 @@ def test_real_native_training_updates_saves_and_evaluates_every_row(
     initial = np.array(encode_texts(NativeEmbeddingEncoder(
         trainer.model, trainer.tokenizer, "mean", 64, trainer.base, {},
     ), ["a", "b c"]))
-    result = trainer.train()
+    logged_rows = []
+    tracker = SimpleNamespace(log_metrics=lambda **metrics: logged_rows.append(metrics))
+    result = trainer.train(tracker=tracker, run_id="embedding-test")
     assert result["total_steps"] == 2 and result["seen_rows"] == 8
+    assert logged_rows and all(row["kind"] == "train" for row in logged_rows)
     assert result["val_rows"] == 3
     assert [entry["update"] for entry in result["evaluations"]] == [1, 2]
     assert len(result["generations"]) == 2

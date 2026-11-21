@@ -10,6 +10,7 @@ from typing import Any
 
 from rich.console import Console
 
+from soup_cli.experiment.row_kinds import ROW_KIND_TRAIN
 from soup_cli.trainer.loss_summary import summarize_training_loss
 
 console = Console()
@@ -259,7 +260,7 @@ class MLXEmbeddingTrainerWrapper:
                 else:
                     console.print(f"embedding update {update}/{len(self.windows)}: loss={loss:.6f}")
                 if tracker is not None and run_id:
-                    tracker.log_metrics(run_id=run_id, **metrics)
+                    tracker.log_metrics(run_id=run_id, kind=ROW_KIND_TRAIN, **metrics)
             if stopped:
                 break
         save()
