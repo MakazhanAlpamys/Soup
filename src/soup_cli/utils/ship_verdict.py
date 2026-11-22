@@ -1289,6 +1289,10 @@ def apply_loop_gate(
 # Reason strings (shared by rubric + panel)
 # ---------------------------------------------------------------------------
 
+def _zero_tied_benchmarks(verdict: ShipVerdict) -> List[str]:
+    return [item.name for item in verdict.benchmark_deltas if item.base == item.tuned == 0.0]
+
+
 def _regressed_names(verdict: ShipVerdict) -> List[str]:
     return [item.name for item in verdict.benchmark_deltas if item.regressed]
 
@@ -1650,6 +1654,13 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
     # files: strip control characters as well as escaping markup.
     footer = f"[dim]{escape(for_terminal(_failed_rule_explanation(verdict)))}[/]"
     parts = [header, "", table, ""]
+    zero_ties = _zero_tied_benchmarks(verdict)
+    if zero_ties:
+        names = ", ".join(escape(for_terminal(name)) for name in zero_ties)
+        parts.append(
+            f"Both models scored zero on {names}. "
+            "These scores provide no evidence of capability on those benchmarks."
+        )
     if verdict.noise_floor is not None:
         parts.extend([
             _render_noise_floor(verdict.noise_floor),
@@ -2476,6 +2487,7 @@ def verdict_to_dict(
             }
             for item in verdict.benchmark_deltas
         ],
+        "zero_tied_benchmarks": _zero_tied_benchmarks(verdict),
         "failed_rule": verdict.failed_rule,
         "forgetting_threshold": verdict.forgetting_threshold,
         "soup_version": verdict.soup_version,

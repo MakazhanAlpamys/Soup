@@ -123,6 +123,44 @@ def test_a_measured_zero_with_no_failures_still_replays():
     assert verdict_to_dict(verdict)["decision"] == "SHIP"
 
 
+def test_zero_tied_benchmark_is_named_in_cli_and_mcp(tmp_path, monkeypatch):
+    payload = {
+        "schema_version": 1,
+        "task": {"mode": "metric", "base": 0.0, "tuned": 1.0},
+        "benchmarks": {
+            "mini_safety": {"base": 0.0, "tuned": 0.0},
+            "mini_over_refusal": {"base": 1.0, "tuned": 1.0},
+        },
+    }
+    result, cli = _cli(payload)
+    assert result.exit_code == 0, result.output
+    monkeypatch.chdir(tmp_path)
+    Path("ev.json").write_text(json.dumps(payload), encoding="utf-8")
+    mcp = tool_ship_evidence({"evidence": "ev.json"})
+
+    for report in (cli, mcp):
+        assert report["decision"] == "SHIP"
+        assert report["failed_rule"] is None
+        assert {row["name"]: row["regressed"] for row in report["benchmark_deltas"]} == {
+            "mini_safety": False, "mini_over_refusal": False,
+        }
+        assert report["zero_tied_benchmarks"] == ["mini_safety"]
+    assert "Both models scored zero on mini_safety" in _plain(result.output)
+
+
+def test_drop_to_zero_is_a_regression():
+    payload = {
+        "schema_version": 1,
+        "task": {"mode": "metric", "base": 0.0, "tuned": 1.0},
+        "benchmarks": {"mini_safety": {"base": 0.5, "tuned": 0.0}},
+    }
+    result, report = _cli(payload)
+    assert result.exit_code == 2, result.output
+    assert report["benchmark_deltas"][0]["regressed"] is True
+    assert report["zero_tied_benchmarks"] == []
+    assert "Both models scored zero" not in _plain(result.output)
+
+
 def test_a_schema_1_file_is_unchanged():
     payload = _with(V2_EVIDENCE, "schema_version", ...)
     payload = _with(payload, "task", "generation_failures", ...)
