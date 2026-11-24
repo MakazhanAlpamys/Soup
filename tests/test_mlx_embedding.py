@@ -157,6 +157,8 @@ def test_configuration_defaults_are_not_changed():
     ("training", "loss_watchdog_patience", 6),
     ("training", "embedding_margin", 1.),
     ("training", "loraplus_lr_ratio", 16.),
+    ("training", "save_strategy", "epoch"),
+    ("training", "prefix_tree", True),
 ])
 def test_unused_controls_refuse_the_field_without_changing_defaults(section, field, value):
     from soup_cli.config.schema import SoupConfig
@@ -825,6 +827,7 @@ def test_actual_public_training_and_sweep_dispatch(native, local_base, tmp_path,
     data.write_text("\n".join(json.dumps(row) for row in rows))
     cfg = training_config(local_base, tmp_path / "output", epochs=1, embedding_loss="cosine",
                           eval_steps=1, gradient_checkpointing=True)
+    cfg.experiment_name = "tracking-name"
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
     if entry == "train":
@@ -852,6 +855,8 @@ def test_actual_public_training_and_sweep_dispatch(native, local_base, tmp_path,
     if entry == "train":
         assert "load_embedding_encoder / encode_texts" in result.stdout
         assert "Quick test:" not in result.stdout
+        assert "Push to HF:" not in result.stdout
+        assert "Export GGUF:" not in result.stdout
 
 
 @pytest.mark.parametrize("damage", ["wrong-base", "adapter-bytes", "tokenizer-bytes",

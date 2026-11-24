@@ -575,6 +575,9 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
 
     # Override experiment name
     config_dict["experiment_name"] = run_name
+    if config_dict["backend"] == "mlx" and config_dict["task"] == "embedding":
+        # Native MLX writes directly to output; give each arm its own artifact directory.
+        config_dict["output"] = str(Path(config_dict["output"]) / run_name)
 
     # Before the heavy imports, so this refusal is reachable -- and testable --
     # without the training stack. `sweep()` pre-checks the grid too; this stays

@@ -12,6 +12,7 @@ from rich.console import Console
 
 from soup_cli.experiment.row_kinds import ROW_KIND_TRAIN
 from soup_cli.trainer.loss_summary import summarize_training_loss
+from soup_cli.utils.training_output import training_output_dir
 
 console = Console()
 RESUME_REFUSAL = "MLX embedding does not support training-state resume; start a new output."
@@ -92,9 +93,9 @@ class MLXEmbeddingTrainerWrapper:
         if kwargs.get("report_to") not in (None, "none", []):
             raise ValueError("MLX embedding supports the Soup tracker, not HF report_to callbacks.")
         self.model = self.tokenizer = self.trainer = self.optimizer = None
-        self.output = Path(config.output)
-        if config.experiment_name:
-            self.output = self.output / config.experiment_name
+        self.output = Path(training_output_dir(
+            config.output, config.experiment_name, backend="mlx",
+        ))
         self.args = None
 
     def setup(self, dataset: dict) -> None:
