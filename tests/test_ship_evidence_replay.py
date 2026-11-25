@@ -123,42 +123,63 @@ def test_a_measured_zero_with_no_failures_still_replays():
     assert verdict_to_dict(verdict)["decision"] == "SHIP"
 
 
-def test_zero_tied_benchmark_is_named_in_cli_and_mcp(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("benchmarks", "expected_ties", "regressions"),
+    [
+        (
+            {"mini_safety": (0.0, 0.0), "mini_over_refusal": (1.0, 1.0)},
+            ["mini_safety"],
+            set(),
+        ),
+        ({"mini_over_refusal": (1.0, 1.0)}, [], set()),
+        (
+            {"mini_safety": (0.0, 0.0), "mini_over_refusal": (0.5, 0.0)},
+            ["mini_safety"],
+            {"mini_over_refusal"},
+        ),
+        (
+            {"z_last": (0.0, 0.0), "near_zero": (0.000001, 0.000001), "a_first": (0.0, 0.0)},
+            ["a_first", "z_last"],
+            set(),
+        ),
+    ],
+    ids=[
+        "zero-and-nonzero-ties", "nonzero-tie-only", "zero-tie-and-regression", "sorted-exact-zero",
+    ],
+)
+def test_zero_tie_benchmarks_in_cli_and_mcp(
+    tmp_path, monkeypatch, benchmarks, expected_ties, regressions,
+):
     payload = {
         "schema_version": 1,
         "task": {"mode": "metric", "base": 0.0, "tuned": 1.0},
         "benchmarks": {
-            "mini_safety": {"base": 0.0, "tuned": 0.0},
-            "mini_over_refusal": {"base": 1.0, "tuned": 1.0},
+            name: {"base": base, "tuned": tuned} for name, (base, tuned) in benchmarks.items()
         },
     }
     result, cli = _cli(payload)
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == (2 if regressions else 0), result.output
     monkeypatch.chdir(tmp_path)
     Path("ev.json").write_text(json.dumps(payload), encoding="utf-8")
     mcp = tool_ship_evidence({"evidence": "ev.json"})
 
     for report in (cli, mcp):
-        assert report["decision"] == "SHIP"
-        assert report["failed_rule"] is None
+        assert report["decision"] == ("DON'T SHIP" if regressions else "SHIP")
+        assert report["failed_rule"] == ("regression" if regressions else None)
         assert {row["name"]: row["regressed"] for row in report["benchmark_deltas"]} == {
-            "mini_safety": False, "mini_over_refusal": False,
+            name: name in regressions for name in benchmarks
         }
-        assert report["zero_tied_benchmarks"] == ["mini_safety"]
-    assert "Both models scored zero on mini_safety" in _plain(result.output)
+        assert report["zero_tie_benchmarks"] == expected_ties
 
-
-def test_drop_to_zero_is_a_regression():
-    payload = {
-        "schema_version": 1,
-        "task": {"mode": "metric", "base": 0.0, "tuned": 1.0},
-        "benchmarks": {"mini_safety": {"base": 0.5, "tuned": 0.0}},
-    }
-    result, report = _cli(payload)
-    assert result.exit_code == 2, result.output
-    assert report["benchmark_deltas"][0]["regressed"] is True
-    assert report["zero_tied_benchmarks"] == []
-    assert "Both models scored zero" not in _plain(result.output)
+    output = _plain(result.output.replace("│", ""))
+    warning = "Warning: Both models scored zero on these shared benchmarks:"
+    explanation = "These rows provide no evidence of absolute performance."
+    if expected_ties:
+        assert f"{warning} {', '.join(expected_ties)}." in output
+        assert explanation in output
+    else:
+        assert warning not in output
+        assert explanation not in output
 
 
 def test_a_schema_1_file_is_unchanged():
