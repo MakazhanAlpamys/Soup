@@ -411,6 +411,8 @@ def test_packed_run_close_releases_host_buffers(fake_cuda, monkeypatch, fail_res
         spec.loader.exec_module(runtime)
 
     run = runtime.PackedRun(Policy())
+    run.plan = object()
+    run.packed = object()
     stash = run.stash = offload.Stash(1, 16, run.pool)
     tables = run.tables = hostembed.HostTables(run.pool, tied=False)
     params = (_table(), _table())
@@ -438,6 +440,7 @@ def test_packed_run_close_releases_host_buffers(fake_cuda, monkeypatch, fail_res
     assert not fake_cuda.locked
     assert not stash.host
     assert run.closed and run.tables is None and run.stash is None
+    assert run.plan is None and run.packed is None
     for param, expected in zip(params, original, strict=True):
         torch.testing.assert_close(param.detach(), expected)
     run.close()

@@ -204,7 +204,11 @@ class PackedRun:
 
     # -- end ------------------------------------------------------------------------------------
     def close(self):
-        """Restore the tables and release pinned memory even if restoration fails."""
+        """Restore the tables and release pinned memory even if restoration fails.
+
+        A table that could not be restored remains a valid, pageable CPU parameter.
+        The restoration error propagates and the run remains closed.
+        """
         if self.closed:
             return
         self.closed = True
