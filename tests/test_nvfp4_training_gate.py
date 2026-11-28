@@ -142,6 +142,79 @@ class TestApplyNvfp4:
         assert apply_nvfp4(model) == 2
         assert type(model[0].out_proj).__name__ == "NonDynamicallyQuantizableLinear"
 
+    @staticmethod
+    def _walk_like_torchao_018(monkeypatch):
+        """Replace the stub's ``quantize_`` with torchao 0.18's walk
+        (``quant_api._replace_with_custom_fn_if_matches_filter``): each parent's
+        ``named_children()``, a new ``NVFP4Linear`` sharing the weight, ``setattr``.
+        ``named_children()`` yields a module once per parent, so a linear held
+        under two names of one parent is replaced under the first name only."""
+        import torch.nn as nn
+
+        _install_fake_torchao_quant(monkeypatch, {})
+        path = "torchao.prototype.moe_training.nvfp4_training.nvfp4_training"
+        nvfp4_linear = sys.modules[path].NVFP4Linear
+
+        def _replace(module):
+            if isinstance(module, nn.Linear) and not isinstance(
+                module, nn.modules.linear.NonDynamicallyQuantizableLinear
+            ):
+                new = nvfp4_linear(module.in_features, module.out_features)
+                new.weight = module.weight
+                return new
+            for name, child in list(module.named_children()):
+                new_child = _replace(child)
+                if new_child is not child:
+                    setattr(module, name, new_child)
+            return module
+
+        def _quantize(model, config):
+            _replace(model)
+
+        monkeypatch.setattr(sys.modules["torchao.quantization"], "quantize_", _quantize)
+        return nvfp4_linear
+
+    def test_a_linear_shared_under_one_parent_is_refused(self, monkeypatch):
+        """#3456 review: ``named_modules()`` lists a shared linear once, and
+        torchao replaces it under one of the parent's two names. Counted by
+        module, 1 of 1 converted; the other name still calls the bf16 linear."""
+        torch = _card(monkeypatch, (10, 0))
+        from soup_cli.utils.advanced_precision import (
+            NVFP4PartialConversionError,
+            apply_nvfp4,
+        )
+
+        nvfp4_linear = self._walk_like_torchao_018(monkeypatch)
+        model = torch.nn.Module()
+        model.a = model.b = torch.nn.Linear(8, 8)
+        with pytest.raises(NVFP4PartialConversionError, match="converted 1 of 2 linears"):
+            apply_nvfp4(model)
+        assert isinstance(model.a, nvfp4_linear), "the control: torchao's walk ran"
+        assert type(model.b) is torch.nn.Linear
+
+    def test_a_linear_shared_under_two_parents_converts_on_both_paths(self, monkeypatch):
+        torch = _card(monkeypatch, (10, 0))
+        from soup_cli.utils.advanced_precision import apply_nvfp4
+
+        nvfp4_linear = self._walk_like_torchao_018(monkeypatch)
+        shared = torch.nn.Linear(8, 8)
+        model = torch.nn.Sequential(torch.nn.Sequential(shared), torch.nn.Sequential(shared))
+        assert apply_nvfp4(model) == 2
+        assert isinstance(model[0][0], nvfp4_linear)
+        assert isinstance(model[1][0], nvfp4_linear)
+        assert model[0][0].weight is model[1][0].weight
+
+    def test_a_shared_linear_converted_in_place_counts_on_both_paths(self, monkeypatch):
+        """A converter that keeps the module's identity converts every path
+        it is reachable on; each path counts once."""
+        torch = _card(monkeypatch, (10, 0))
+        from soup_cli.utils.advanced_precision import apply_nvfp4
+
+        _install_fake_torchao_quant(monkeypatch, {})
+        model = torch.nn.Module()
+        model.a = model.b = torch.nn.Linear(8, 8)
+        assert apply_nvfp4(model) == 2
+
     def test_the_run_stops_on_sm_120(self, monkeypatch):
         """#3249: an explicit ``nvfp4: true`` the card cannot run stops the run, as FP8's
         refusals do (#835, #1152). It used to print a yellow line and train in bf16."""

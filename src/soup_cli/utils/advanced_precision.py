@@ -428,7 +428,8 @@ def apply_nvfp4(model: object) -> int:
     ``soup_cli/utils/torchao_compat.py`` holds both, and where each lives.
 
     Returns:
-        The number of linears converted to ``NVFP4Linear``.
+        The number of module paths that are ``NVFP4Linear`` after the call. A
+        linear shared under two names counts twice.
 
     Raises:
         TypeError: ``model`` is None.
@@ -468,8 +469,11 @@ def apply_nvfp4(model: object) -> int:
     # that is already a QAT fake-quantised tensor, is not subtracted: no config
     # Soup loads produces one (int8 QAT is refused, #1222), and if one did, the run
     # would refuse here rather than train partly converted.
+    # Both counts are per path, not per module (#3456 review): named_modules()
+    # lists a shared linear once, and torchao's walk replaces it under only the
+    # first of one parent's names, leaving the other calling the bf16 linear.
     targets = sum(
-        1 for _fqn, module in model.named_modules()
+        1 for _fqn, module in model.named_modules(remove_duplicate=False)
         if isinstance(module, nn.Linear)
         and not isinstance(module, nn.modules.linear.NonDynamicallyQuantizableLinear)
     )
@@ -481,7 +485,8 @@ def apply_nvfp4(model: object) -> int:
             f"PARTIALLY quantised ({type(exc).__name__}: {exc}). {NVFP4_FIX}"
         ) from exc
     converted = sum(
-        1 for _fqn, module in model.named_modules() if isinstance(module, nvfp4_linear)
+        1 for _fqn, module in model.named_modules(remove_duplicate=False)
+        if isinstance(module, nvfp4_linear)
     )
     if converted < targets:
         raise NVFP4PartialConversionError(
