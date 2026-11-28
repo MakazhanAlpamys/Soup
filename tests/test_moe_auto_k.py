@@ -217,7 +217,7 @@ def test_deepseek_auto_k_trains_and_saves_the_selected_recipe(tmp_path, monkeypa
     from soup_cli.utils.budgeted_activations import BudgetedActivationStore
     from soup_cli.utils.l2l_recipe import load_recipe
 
-    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+    if not torch.cuda.is_bf16_supported():
         pytest.skip("CUDA BF16 required")
     wrapper, dataset = _wrapper(tmp_path, monkeypatch, "cuda", 60_000)
     observed = []
