@@ -58,4 +58,4 @@ The first protocol stopped at an in-training calibration OOM and left the scored
 
 Cleanup after SIGKILL depends on a subsequent start using the same directory. The chosen reserve and overhead estimate describe this fixture and host. The diagnostic leaves the internal cast or kernel and earliest backward divergence unresolved. Its matched-input pass answers a different comparison from the original GA gate. The public diagnostic contains derived tensor comparisons and hashes. Full tensor replay requires the retained private files.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results
+Evidence: benchmarks/evidence/l2l-trainer-spill-rtx4090-2026-10-28/ (source commit 96df4325d422)

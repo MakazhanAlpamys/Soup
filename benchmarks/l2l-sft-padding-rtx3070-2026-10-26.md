@@ -37,4 +37,4 @@ The harness lives at the evidence commit. Each archived run report prints its co
 
 A device mismatch invalidated the first launch on the 8 GB host. The successful launch used a harness that placed the GA rows on CUDA. The corrected restore counter supersedes interpretation of the initial zero delta. The padding control localizes sensitivity to the tested execution on equal versus mixed lengths. It leaves the responsible CUDA operation unresolved. The study recorded BF16 results only and did not measure training throughput or model quality.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results
+Evidence: benchmarks/evidence/l2l-sft-padding-rtx3070-2026-10-26/ (source commit 96df4325d422)

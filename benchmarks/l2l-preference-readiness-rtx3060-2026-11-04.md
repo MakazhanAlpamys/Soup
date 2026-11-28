@@ -46,4 +46,4 @@ python benchmarks/harness/l2l_pref_diagnose.py ready --device cuda --out /root/r
 
 The narrower readiness gate adds evidence and preserves the original all-window exactness failures. It qualifies DPO on this fixture with the stated comparators. The BF16 tolerance applies to the first step with pinned SDPA. Later BF16 updates, default-kernel tolerance, other datasets and models, throughput and training quality remain outside the qualification.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/l2l-preference-readiness-rtx3060-2026-11-04/ (source commit 96df4325d422)

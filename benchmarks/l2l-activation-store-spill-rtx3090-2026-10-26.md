@@ -47,4 +47,4 @@ The first scoring rule failed RAM on 280 arms because it charged a 4 B allocatio
 
 The same-drive result favors separating weight reads and spill writes for this setup. Separate-drive throughput, whole-trainer behavior, hard-kill recovery and model quality were outside this experiment.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/a4-v3-rtx3090-20261026
+Evidence: benchmarks/evidence/l2l-activation-store-spill-rtx3090-2026-10-26/ (source commit 96df4325d422)

@@ -48,4 +48,4 @@ The final campaign replaced the seven-block local-volume pilot for readiness. It
 
 The loss gate qualifies this one real model on one measured timing host. Cold weight reads and trainer spill were outside this campaign. The RAM over-limit probe refused before allocation. This is adapter training on a frozen NF4 base. The study did not measure downstream quality or larger real models.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/l2l-sft-readiness-rtx5070ti-2026-10-29/ (source commit 96df4325d422)

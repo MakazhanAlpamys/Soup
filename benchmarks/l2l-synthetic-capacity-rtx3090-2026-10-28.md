@@ -40,4 +40,4 @@ benchmarks/harness/l2l_synth70b/remote_campaign.sh
 
 The repeated campaign added a repeatability estimate and validity sensors. The earlier single run remains a separate descriptive measurement. Process I/O counters do not independently verify physical drive traffic or an uncontended drive. The study recorded no trainer spill, left cache-drop success unverified and measured neither a real 70B nor model quality.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results
+Evidence: benchmarks/evidence/l2l-synthetic-capacity-rtx3090-2026-10-28/ (source commit 96df4325d422)

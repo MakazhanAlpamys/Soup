@@ -35,4 +35,4 @@ python benchmarks/harness/l2l_pref_diagnose.py run --device cuda --out /root/res
 
 The second session reproduced the first and extended it with default-SDPA controls. The first session retains its results. The fixture supports a precision-sensitive discrepancy, with later steps reflecting already divergent adapter updates. Equal outputs from multiple kernels leave their identities unresolved. The experiment did not identify the first divergent layer or qualify production FP32, default BF16 tolerance, full-run quality or other preference losses.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results
+Evidence: benchmarks/evidence/l2l-dpo-precision-rtx3060-2026-11-04/ (source commit 96df4325d422)

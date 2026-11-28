@@ -53,4 +53,4 @@ The long control supplies the batch bound and leaves the original short ordinary
 
 Power was operator-declared and telemetry visibility was limited to exposed container interfaces. Storage-path variation remains unexplained. Throughput and capacity describe the synthetic dense shape. Model quality and routed experts were outside the measurement.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/l2l-step-reproduction-rtx3070-2026-10-19/ (source commit 96df4325d422)
