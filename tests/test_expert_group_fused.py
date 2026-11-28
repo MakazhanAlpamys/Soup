@@ -76,7 +76,8 @@ def test_cuda_grouped_packed_forward_and_transposed_projection(backend, nested, 
     import torch
 
     pytest.importorskip("triton")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+    # The gpu marker gates CUDA presence; this only checks for native BF16.
+    if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("requires native CUDA BF16")
     if backend == "wmma" and sys.platform != "linux":
         pytest.skip("WMMA uses Linux NVRTC and the CUDA driver")
@@ -131,7 +132,8 @@ def test_cuda_packed_expert_adapter_step(tmp_path, two_reads):
     import torch
 
     pytest.importorskip("triton")
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] < 8:
+    # The gpu marker gates CUDA presence; this only checks for native BF16.
+    if torch.cuda.get_device_capability()[0] < 8:
         pytest.skip("requires native CUDA BF16")
     pytest.importorskip("bitsandbytes")
     from soup_cli.config.schema import ExpertStreamConfig
