@@ -116,7 +116,12 @@ systemd-run --scope --unit=b6-final -p MemoryMax=32G -p MemorySwapMax=0 \
 ```
 
 On October 28 the timed repeat loaded the cache made by the earlier trial. The retained
-`retry3.sh` used `--restart-incomplete-cache` with output `/root/b6/results/real-retry3`.
+`retry3.sh` used `--restart-incomplete-cache` with the following output path.
+
+```text
+/root/b6/results/real-retry3
+```
+
 The retained `retry4.sh` ran the following command.
 
 ```bash
@@ -133,9 +138,10 @@ export TORCHDYNAMO_DISABLE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 The acceptance tooling for `training.stream_expert_layout: per_expert` is pending.
 Its monitor and replay commands are below. For a new run, point `PROTOCOL` and
 `EVALUATION_DATA` at the files under `benchmarks/protocols/giant-moe-acceptance-2026-10-29/`
-used by that run. For historical replay, use the original files from the evidence
-commit under `benchmarks/protocols/b6-acceptance-20261029/` because the recorded journal
-binds their exact bytes. Decompress the retained `ram-samples.jsonl.gz` for `RAM_SAMPLES`.
+used by that run. For historical replay, use the original files identified in the
+[evidence manifest](evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/SOURCES.md)
+because the recorded journal binds their exact bytes. Decompress the retained
+`ram-samples.jsonl.gz` for `RAM_SAMPLES`.
 
 ```bash
 # Monitor a new workload that emits the protocol's phase markers.
@@ -171,4 +177,4 @@ python -m benchmarks.harness.giant_moe_acceptance_verdict \
   adapter and source manifests. The temporary weights and cache are required for a new
   hardware run.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/ (source commit 96df4325d422)

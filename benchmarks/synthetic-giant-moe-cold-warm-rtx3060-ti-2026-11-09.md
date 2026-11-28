@@ -112,4 +112,4 @@ python benchmarks/harness/b5_cold_acceptance.py --journal /root/b5/results/warm1
   and 32 GiB RAM fit remain unmeasured. CUDA peaks are allocator counters, and model
   process RSS does not include the full filesystem page cache.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/evidence/b5-synthetic671b-20261109
+Evidence: benchmarks/evidence/synthetic-giant-moe-cold-warm-rtx3060-ti-2026-11-09/ (source commit 96df4325d422)

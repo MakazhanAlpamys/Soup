@@ -122,4 +122,4 @@ python -I benchmarks/evidence/b5-qwen35-20261109/qwen35_tier.py qwen35_plan.json
   RAM selection because actual-store-size validation runs before tier selection. No
   GPU run was superseded by that correction.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/moe-adapter-and-ram-tier-rtx3070-2026-11-09/ (source commit 96df4325d422)
