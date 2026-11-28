@@ -2034,7 +2034,7 @@ class StreamingSetupMixin:
             activation_codec=codec,
             loss=(
                 None
-                if tcfg.stream_loss_chunk is None
+                if getattr(tcfg, "stream_loss_chunk", None) is None
                 else sft_chunked_window_loss(int(tcfg.stream_loss_chunk))
             ),
             spill_dir=tcfg.l2l_spill_dir,
