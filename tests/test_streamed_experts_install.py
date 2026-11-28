@@ -100,19 +100,31 @@ def test_a_pool_that_cannot_be_built_closes_the_readers_it_opened(
 
     weights, _ = _tiny_deepseek_v3(tmp_path)
     index = _shard(tmp_path, weights, expert_layout="per_expert")
-    closed: set = set()
-    original = expert_shard.ExpertShardReader.close
+    reader_type = expert_shard.ExpertShardReader
+    constructed: set[expert_shard.ExpertShardReader] = set()
+    closed: set[expert_shard.ExpertShardReader] = set()
+    original_init = reader_type.__init__
+    original_close = reader_type.close
 
-    def counting_close(self: Any) -> None:
-        closed.add(id(self))  # close() may run more than once per reader
-        original(self)
+    def tracking_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        original_init(self, *args, **kwargs)
+        # Hold a reference so a finalizer cannot satisfy the cleanup assertion.
+        constructed.add(self)
 
-    monkeypatch.setattr(expert_shard.ExpertShardReader, "close", counting_close)
+    def tracking_close(self: Any) -> None:
+        original_close(self)
+        # Ignore the constructor's header close and finalizers of unrelated readers.
+        if self in constructed:
+            closed.add(self)
+
+    monkeypatch.setattr(reader_type, "__init__", tracking_init)
+    monkeypatch.setattr(reader_type, "close", tracking_close)
     # The plan refuses packed transfer on dense experts before the pool is built; the readers
     # opened for it must still be closed.
     with pytest.raises(ValueError, match="packed transfer needs NF4 in every expert matrix"):
         _build(tmp_path, index, weights, expert_pool=True, expert_transfer="packed")
     assert len(closed) == 2  # every reader opened, one per MoE layer
+    assert closed == constructed
 
 
 @pytest.mark.parametrize("lever", ["two_read_experts", "grouped_expert_routes", "expert_pool"])
