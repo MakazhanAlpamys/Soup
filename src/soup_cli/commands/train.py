@@ -2179,6 +2179,15 @@ def train(
     # --- Resolve resume checkpoint (fail fast before heavy operations) ---
     resume_from = _resolve_resume_or_exit(resume, cfg)
 
+    from soup_cli.utils.training_output import training_output_dir
+
+    run_output_dir = training_output_dir(
+        cfg.output,
+        cfg.experiment_name,
+        backend=cfg.backend,
+        task=cfg.task,
+    )
+
     # --- HF auto-resume: pull latest checkpoint branch into output dir ---
     if hf_resume and push_as and resume_from is None:
         from soup_cli.monitoring.hf_push import prepare_hf_resume
@@ -2197,7 +2206,7 @@ def train(
         else:
             local_ckpt = prepare_hf_resume(
                 repo_id=push_as,
-                output_dir=cfg.output,
+                output_dir=run_output_dir,
                 token=hf_token,
                 endpoint=hf_endpoint,
             )
@@ -3051,7 +3060,7 @@ def train(
             push_private = not push_public
             push_cb = build_push_callback(
                 repo_id=push_as,
-                output_dir=cfg.output,
+                output_dir=run_output_dir,
                 private=push_private,
             )
             hf_trainer = getattr(trainer_wrapper, "trainer", None)
@@ -3087,10 +3096,10 @@ def train(
         if profile_run:
             from soup_cli.utils.profiling import profile_training
 
-            profiler_ctx = profile_training(output_dir=Path(cfg.output), run_id=run_id)
+            profiler_ctx = profile_training(output_dir=Path(run_output_dir), run_id=run_id)
             console.print(
                 "[cyan]--profile:[/] writing torch.profiler trace to "
-                f"{cfg.output}/profiles/{run_id}.trace.json (early-steps window)"
+                f"{run_output_dir}/profiles/{run_id}.trace.json (early-steps window)"
             )
 
         # v0.71.3 #180 — optional codecarbon energy/CO2 measurement around the
