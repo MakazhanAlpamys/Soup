@@ -86,4 +86,4 @@ Four pairs characterize this host and fixed recipe. The 14B run establishes shor
 native fit under the measured setup. The measured overlay predates pending
 `training.stream_resident_layers`.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/stream8-compile-20261022-resume
+Evidence: benchmarks/evidence/streamed-residency-inductor-rtx3060ti-2026-10-22/ (source commit 96df4325d422)

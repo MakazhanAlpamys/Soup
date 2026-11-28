@@ -77,4 +77,4 @@ covers the RAM-only layer-to-layer integration and cleanup, with no 8B
 layer-to-layer throughput evidence. `training.stream_partial_ram` and
 `training.l2l` are pending.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/c3
+Evidence: benchmarks/evidence/streamed-partial-ram-nvme-rtx4090-2026-10-31/ (source commit 96df4325d422)

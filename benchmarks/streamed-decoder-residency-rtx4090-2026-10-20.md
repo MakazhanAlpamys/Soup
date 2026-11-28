@@ -72,4 +72,4 @@ limit generalization. The tensor archives remain in local retention. A network i
 paused export and the same evidence was recovered. No measured arm was superseded.
 The measured overlay predates the pending `training.stream_resident_layers` setting.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/evidence/streaming-residency-20261020
+Evidence: benchmarks/evidence/streamed-decoder-residency-rtx4090-2026-10-20/ (source commit 96df4325d422)

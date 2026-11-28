@@ -1,3 +1,13 @@
+# Source snapshots are verified byte-for-byte against their published SHA-256.
+benchmarks/evidence/ordinary-complete-streaming-rtx5070-2026-11-15/** -text
+benchmarks/evidence/streamed-decoder-residency-rtx4090-2026-10-20/** -text
+benchmarks/evidence/streamed-flashattention-rtx4090-2026-10-20/** -text
+benchmarks/evidence/streamed-nf4-disk-cache-rtx4060ti-2026-10-24/** -text
+benchmarks/evidence/streamed-partial-ram-nvme-rtx4090-2026-10-31/** -text
+benchmarks/evidence/streamed-residency-inductor-rtx3060ti-2026-10-22/** -text
+benchmarks/evidence/streamed-weight-activation-cache-rtx4060-2026-10-22/** -text
+benchmarks/evidence/two-read-layer-streaming-rtx5070-2026-11-16/** -text
+
 tests/fixtures/recipe_config_snapshots.json text eol=lf
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf

@@ -74,4 +74,4 @@ The step gate excludes setup, export and saving. The measured overlay predates p
 `training.stream_resident_layers`. Native activation retention has the
 `training.stream_recompute` field.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/stream8-cache-20261022
+Evidence: benchmarks/evidence/streamed-weight-activation-cache-rtx4060-2026-10-22/ (source commit 96df4325d422)

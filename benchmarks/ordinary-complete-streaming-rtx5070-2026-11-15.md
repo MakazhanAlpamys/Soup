@@ -75,4 +75,4 @@ recorded wins apply to this synthetic workload and its RAM emulation. Timing
 evidence for k=4 and k=8 is absent. `training.l2l`, `training.l2l_grouped_expert_routes`,
 `training.l2l_two_read_experts` and `training.stream_experts` are pending.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/ordinary-vs-complete-l2l-stage1-20261115
+Evidence: benchmarks/evidence/ordinary-complete-streaming-rtx5070-2026-11-15/ (source commit 96df4325d422)

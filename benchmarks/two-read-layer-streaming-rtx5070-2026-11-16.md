@@ -74,4 +74,4 @@ The relative and original threshold outcomes are sensitive to foreign I/O
 and should travel together. `training.l2l`, `training.l2l_grouped_expert_routes`,
 `training.l2l_two_read_experts` and `training.stream_experts` are pending.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/two-read-l2l-kanana-20261116
+Evidence: benchmarks/evidence/two-read-layer-streaming-rtx5070-2026-11-16/ (source commit 96df4325d422)

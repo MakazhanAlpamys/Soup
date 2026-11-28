@@ -79,4 +79,4 @@ by a caller precondition and then a transfer preflight. The timing results estab
 no full-shape kernel attribution, stock-wheel behavior or task quality. Persistent
 weights came from the overlay that predates pending `training.stream_resident_layers`.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/streamed-flashattention-rtx4090-2026-10-20/ (source commit 96df4325d422)

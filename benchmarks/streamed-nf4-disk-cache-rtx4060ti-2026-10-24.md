@@ -77,4 +77,4 @@ placements, production-setting performance and task quality unmeasured.
 The measured overlay predates pending `training.stream_ram_cache_mb` and
 `training.stream_resident_layers`.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/nf4-ssd-32b-20261024
+Evidence: benchmarks/evidence/streamed-nf4-disk-cache-rtx4060ti-2026-10-24/ (source commit 96df4325d422)
