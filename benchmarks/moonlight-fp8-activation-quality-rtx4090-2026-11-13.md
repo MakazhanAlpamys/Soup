@@ -37,4 +37,4 @@ The committed final scoring summary records a non-inferiority decision. The pair
 
 Persistent boundary storage excludes other allocations, including the separate route replay buffer. The BF16 resource block at sequence length 1,024 was void. End-to-end performance, total activation memory and uncertainty across training seeds remain unestablished. The final piecewise evaluator superseded an interrupted evaluation and an attempt stopped before scoring. Its source ledger distinguishes reused scored pieces from the pieces completed in the final run.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/p3-moonlight-quality
+Evidence: benchmarks/evidence/moonlight-fp8-activation-quality-rtx4090-2026-11-13/ (source commit 96df4325d422)

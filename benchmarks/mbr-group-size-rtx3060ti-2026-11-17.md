@@ -36,4 +36,4 @@ The per-layer audit found that forward and input-gradient backward fetched the e
 
 This is one window and two timed observations per arm. The size-one timing difference has no independent speed verdict. Model quality and physical SSD traffic were outside the measurement. Temporary memory ballast consumed RAM inside the existing cgroup, so the run failed the hard 32 GiB capacity criterion. The four diagnostic passes preceded timing and are excluded from the medians. The reported sweep supersedes no earlier group-size sweep.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/results/mbr_group_size_sweep_20261117
+Evidence: benchmarks/evidence/mbr-group-size-rtx3060ti-2026-11-17/ (source commit 96df4325d422)

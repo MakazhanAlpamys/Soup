@@ -48,4 +48,4 @@ There were five valid blocks and zero void blocks per host. Exact MBR and native
 
 The timing protocol used ordinary execution. The padded training inputs needed deterministic algorithms and `CUBLAS_WORKSPACE_CONFIG=:4096:8` to obtain repeatable exactness. The deterministic training times are presented separately. The custom reduction follows the PyTorch 2.14 reduction order. Generalization across models, GPU types, library versions, seeds and longer fine-tunes remains untested. The balanced three-arm timing runs superseded the started two-arm timing series for the final prototype. Earlier variants without asynchronous leases served as development comparisons.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/a0-exact-levers-20261119
+Evidence: benchmarks/evidence/mbr-exact-speed-rtx3060-2026-11-20/ (source commit 96df4325d422)

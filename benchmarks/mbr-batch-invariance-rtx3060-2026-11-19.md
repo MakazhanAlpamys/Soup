@@ -41,4 +41,4 @@ The gradient series compared loss and raw-gradient digests. After exploratory re
 
 Row-wise arithmetic established a different reference from native L2L. The corrected route-weight reduction superseded the initial row-wise attempt, which matched loss and differed in gradients. The segmented comparisons were added after exploration. The row-wise timing pilot lacked required sensors and padding was only screened. The study measures a fixed window on one GPU and does not establish long-run quality or parity across library versions.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/mbr-batch-invariance-f1-20261119
+Evidence: benchmarks/evidence/mbr-batch-invariance-rtx3060-2026-11-19/ (source commit 96df4325d422)

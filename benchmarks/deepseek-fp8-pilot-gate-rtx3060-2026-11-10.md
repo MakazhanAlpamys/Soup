@@ -31,4 +31,4 @@ One fixed 8 × 64-token window used the same inputs, labels and initial adapter 
 
 The fixture establishes execution and a numerical refusal on a small input. Full-model memory, throughput and quality remain unmeasured in this pilot. Later package and endpoint-test fixes superseded earlier execution checks and preserved the same failed numerical receipt. The scheduled pilot and its training and quality stages remained proposals.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/p3-deepseek-quality
+Evidence: benchmarks/evidence/deepseek-fp8-pilot-gate-rtx3060-2026-11-10/ (source commit 96df4325d422)

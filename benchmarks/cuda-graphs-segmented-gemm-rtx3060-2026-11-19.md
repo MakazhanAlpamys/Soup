@@ -32,4 +32,4 @@ The study reviewed CUDA graph capture, fixed shapes and numerical reproducibilit
 
 The result covers one step. It does not estimate reuse across steps, graph-pool memory or the gain from capturing individual segments. No earlier trace was superseded and no full-model capture timing was retained.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/mbr-batch-invariance-f1-20261119/micro
+Evidence: benchmarks/evidence/cuda-graphs-segmented-gemm-rtx3060-2026-11-19/ (source commit 96df4325d422)

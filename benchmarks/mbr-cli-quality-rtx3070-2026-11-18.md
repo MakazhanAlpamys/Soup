@@ -31,4 +31,4 @@ The control used L2L with two-read experts. The candidate also enabled MBR. Both
 
 The screen used one seed, short training and length-filtered examples from the same corpus, with no predeclared non-inferiority margin. The refreshed split narrows exact question overlap while leaving possible semantic overlap. The resumed run extends the earlier checkpoint screen. The fresh split supplements the earlier held-out set, and the earlier manual generation screen used different adapters. Later window and hook fixes have no matching quality rerun. The post-fix Linux smoke superseded the earlier integration smoke for that fix, and a clean post-fix full Windows suite remained unverified.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/p3-moonlight-40step-fresh-quality-20261118.md
+Evidence: benchmarks/evidence/mbr-cli-quality-rtx3070-2026-11-18/ (source commit 96df4325d422)

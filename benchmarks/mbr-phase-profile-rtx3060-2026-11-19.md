@@ -46,4 +46,4 @@ All 20 gated processes passed the required suspend and power checks and produced
 
 The warmed cache held the full Moonlight expert set. The result is bounded to that working set, host, model and window. The container could not attribute foreign reads to a block device. The individual transfer and cache series lacked the full validity and gradient checks of the combined gate. The corrected profiler superseded an earlier profile that dropped autograd worker-thread frames.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/p72-diagnostics
+Evidence: benchmarks/evidence/mbr-phase-profile-rtx3060-2026-11-19/ (source commit 96df4325d422)
