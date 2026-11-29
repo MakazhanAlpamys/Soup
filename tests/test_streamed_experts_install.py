@@ -96,23 +96,32 @@ def test_the_pool_options_tune_the_pool_and_need_the_pool(tmp_path: Path) -> Non
 def test_a_pool_that_cannot_be_built_closes_the_readers_it_opened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from soup_cli.utils import expert_shard
+    from soup_cli.utils import expert_stream
+    from soup_cli.utils.expert_shard import ExpertShardReader
 
     weights, _ = _tiny_deepseek_v3(tmp_path)
     index = _shard(tmp_path, weights, expert_layout="per_expert")
-    closed: set = set()
-    original = expert_shard.ExpertShardReader.close
+    close_calls: dict[ExpertShardReader, int] = {}
+    original_close = ExpertShardReader.close
 
-    def counting_close(self: Any) -> None:
-        closed.add(id(self))  # close() may run more than once per reader
-        original(self)
+    def open_reader(*args: Any, **kwargs: Any) -> ExpertShardReader:
+        reader = ExpertShardReader(*args, **kwargs)
+        close_calls[reader] = 0  # Keep it alive until the cleanup calls are checked.
+        return reader
 
-    monkeypatch.setattr(expert_shard.ExpertShardReader, "close", counting_close)
+    def counting_close(self: ExpertShardReader) -> None:
+        if self in close_calls:
+            close_calls[self] += 1
+        original_close(self)
+
+    monkeypatch.setattr(expert_stream, "ExpertShardReader", open_reader)
+    monkeypatch.setattr(ExpertShardReader, "close", counting_close)
     # The plan refuses packed transfer on dense experts before the pool is built; the readers
     # opened for it must still be closed.
     with pytest.raises(ValueError, match="packed transfer needs NF4 in every expert matrix"):
         _build(tmp_path, index, weights, expert_pool=True, expert_transfer="packed")
-    assert len(closed) == 2  # every reader opened, one per MoE layer
+    assert len(close_calls) == 2  # one reader per MoE layer
+    assert list(close_calls.values()) == [1, 1]
 
 
 @pytest.mark.parametrize("lever", ["two_read_experts", "grouped_expert_routes", "expert_pool"])
