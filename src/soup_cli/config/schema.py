@@ -1355,12 +1355,40 @@ class LoraLayersConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["fixed", "random", "grad", "angular", "lisa", "progressive"]
-    layers: Optional[List[int]] = None
-    k: Optional[int] = Field(default=None, ge=1)
-    probe_rows: Optional[int] = Field(default=None, ge=1)
-    interval_steps: Optional[int] = Field(default=None, ge=1)
-    seed: Optional[int] = Field(default=None, ge=0)
+    method: Literal["fixed", "random", "grad", "angular", "lisa", "progressive"] = Field(
+        description=(
+            "How trainable decoder layers are chosen: fixed (the listed layers), random "
+            "(k layers drawn once), grad or angular (top k by probe score), lisa (k layers "
+            "re-drawn every interval_steps), or progressive (freeze the bottom layers on a "
+            "schedule or by the norm-change rule)."
+        ),
+    )
+    layers: Optional[List[int]] = Field(
+        default=None,
+        description="Zero-based decoder layer indices to train; required for method='fixed'.",
+    )
+    k: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Decoder layers to train; required for random, grad, angular and lisa.",
+    )
+    probe_rows: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Prepared training rows the grad and angular probes use; unset uses 64.",
+    )
+    interval_steps: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optimizer steps between lisa re-draws or progressive rule windows; unset uses 20."
+        ),
+    )
+    seed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Seed of the random generator that draws trainable layers; unset uses 0.",
+    )
     freeze_step: Optional[int] = Field(
         default=None, ge=1, description="Scheduled optimizer step after which the bottom freezes."
     )

@@ -578,11 +578,16 @@ class _LayerSelectCallback:
         return control
 
 
+# Public lazy callback name -> its body; __getattr__ adds the TrainerCallback base on first use.
+_LAZY_CALLBACKS = {"LayerSelectCallback": _LayerSelectCallback}
+
+
 def __getattr__(name: str) -> Any:
-    if name == "LayerSelectCallback":
+    body = _LAZY_CALLBACKS.get(name)
+    if body is not None:
         from transformers import TrainerCallback
 
-        cls = type(name, (_LayerSelectCallback, TrainerCallback), {"__module__": __name__})
+        cls = type(name, (body, TrainerCallback), {"__module__": __name__})
         globals()[name] = cls
         return cls
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
