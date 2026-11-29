@@ -3936,7 +3936,7 @@ def _evolve_load_prompts(path: str) -> list[str]:
     if os.path.getsize(real) > _BON_MAX_JSONL_BYTES:
         raise ValueError(f"--input file exceeds {_BON_MAX_JSONL_BYTES} bytes")
     prompts: list[str] = []
-    with open(real, "r", encoding="utf-8") as handle:
+    with open(real, "r", encoding="utf-8-sig") as handle:
         for raw_line in handle:
             stripped = raw_line.strip()
             if not stripped:
