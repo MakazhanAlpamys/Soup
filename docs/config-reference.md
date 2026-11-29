@@ -397,12 +397,12 @@ Sections:
 
 | Key | Type | Default | Constraints | Description |
 |---|---|---|---|---|
-| `training.lora_layers.method` | `str` | **required** | one of `"fixed"`, `"random"`, `"grad"`, `"angular"`, `"lisa"` |  |
-| `training.lora_layers.layers` | `list[int] \| null` | `null` |  |  |
-| `training.lora_layers.k` | `int \| null` | `null` | `>= 1` |  |
-| `training.lora_layers.probe_rows` | `int \| null` | `null` | `>= 1` |  |
-| `training.lora_layers.interval_steps` | `int \| null` | `null` | `>= 1` |  |
-| `training.lora_layers.seed` | `int \| null` | `null` | `>= 0` |  |
+| `training.lora_layers.method` | `str` | **required** | one of `"fixed"`, `"random"`, `"grad"`, `"angular"`, `"lisa"` | How trainable decoder layers are chosen: fixed (the listed layers), random (k layers drawn once), grad or angular (top k by probe score), or lisa (k layers re-drawn every interval_steps). |
+| `training.lora_layers.layers` | `list[int] \| null` | `null` |  | Zero-based decoder layer indices to train; required for method='fixed'. |
+| `training.lora_layers.k` | `int \| null` | `null` | `>= 1` | Number of decoder layers to train; required for every method except fixed. |
+| `training.lora_layers.probe_rows` | `int \| null` | `null` | `>= 1` | Prepared training rows the grad and angular probes use; unset uses 64. |
+| `training.lora_layers.interval_steps` | `int \| null` | `null` | `>= 1` | Optimizer steps between lisa re-draws; unset uses 20. |
+| `training.lora_layers.seed` | `int \| null` | `null` | `>= 0` | Seed of the random generator that draws trainable layers; unset uses 0. |
 
 ## `training.packed_lora`
 
