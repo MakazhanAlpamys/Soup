@@ -154,10 +154,11 @@ def test_init_strips_controls_only_from_displayed_output_path(tmp_path, monkeypa
         (True, None),
         (False, "./custom_data/chat_train.jsonl"),
         (True, "./custom_data/chat_train.jsonl"),
+        (False, 12345),
     ],
 )
 def test_init_chat_template_missing_dataset_step(
-    tmp_path: Path, monkeypatch, data_present: bool, train_relpath: str | None
+    tmp_path: Path, monkeypatch, data_present: bool, train_relpath: object
 ):
     """When the chat template's local training file is absent, explain how to provide it."""
     monkeypatch.chdir(tmp_path)
@@ -167,18 +168,18 @@ def test_init_chat_template_missing_dataset_step(
 
     if train_relpath is not None:
         base_chat = load_template("chat")
-        custom_chat = base_chat.replace("./data/train.jsonl", train_relpath)
+        custom_chat = base_chat.replace("train: ./data/train.jsonl", f"train: {train_relpath}")
         monkeypatch.setattr(
             "soup_cli.commands.init.load_template",
             lambda t: custom_chat if t == "chat" else load_template(t),
         )
-        expected_path = train_relpath
         expected_template = custom_chat
+        expected_path = str(train_relpath) if isinstance(train_relpath, str) else None
     else:
         expected_path = "./data/train.jsonl"
         expected_template = load_template("chat")
 
-    if data_present:
+    if data_present and expected_path:
         data_file = Path(expected_path)
         data_file.parent.mkdir(parents=True, exist_ok=True)
         data_file.write_text('{"text": "example"}\n', encoding="utf-8")
@@ -197,10 +198,13 @@ def test_init_chat_template_missing_dataset_step(
     assert f"Config saved to {output}" in text
     assert f"soup train --config {output}" in text
 
-    if data_present:
-        assert expected_path not in text
+    if data_present or (not isinstance(train_relpath, str) and train_relpath is not None):
+        if expected_path:
+            assert expected_path not in text
         assert "data.train" not in text
+        assert "Provide training data at" not in text
     else:
         assert expected_path in text
         assert "data.train" in text
+        assert "Provide training data at" in text
 

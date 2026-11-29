@@ -175,10 +175,10 @@ def init(
             parsed = yaml.safe_load(config_text)
             if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
                 train_path = parsed["data"].get("train")
-        except Exception:
+        except yaml.YAMLError:
             pass
 
-    if train_path and not Path(train_path).exists():
+    if isinstance(train_path, str) and not Path(train_path).exists():
         receipt_text = Text.assemble(
             ("Config saved to ", "bold green"),
             terminal_text(output_path, style="bold green"),
