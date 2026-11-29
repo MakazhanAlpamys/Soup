@@ -1585,7 +1585,25 @@ def create_app(
             )
 
         # 2. Validate model_path
-        model_path = Path(req.model_path)
+        from soup_cli.utils.paths import is_under_cwd
+
+        try:
+            model_path = Path(req.model_path).resolve()
+        except (ValueError, OSError):
+            return JSONResponse(
+                status_code=400,
+                content={"success": False, "error": f"Invalid model path: {req.model_path}"},
+            )
+
+        if not is_under_cwd(req.model_path):
+            return JSONResponse(
+                status_code=403,
+                content={
+                    "success": False,
+                    "error": "Access denied: model path outside working directory",
+                },
+            )
+
         if not model_path.exists():
             return JSONResponse(
                 status_code=400,
@@ -1664,17 +1682,20 @@ def create_app(
                         else ""
                     )
                     if exc.exit_code != 0:
+                        logger.warning(
+                            "GGUF export for '%s' failed with exit code %s",
+                            req.quant,
+                            exc.exit_code,
+                        )
                         return JSONResponse(
                             status_code=400,
                             content={
                                 "success": False,
-                                "error": (
-                                    f"GGUF export for '{req.quant}' failed with exit code "
-                                    f"{exc.exit_code}.{avail}"
-                                ),
+                                "error": f"GGUF export failed.{avail}",
                             },
                         )
                 except Exception as exc:
+                    logger.warning("GGUF export error: %s", exc)
                     avail = (
                         f" Available GGUF(s): {', '.join(existing_ggufs)}."
                         if existing_ggufs
@@ -1684,7 +1705,7 @@ def create_app(
                         status_code=400,
                         content={
                             "success": False,
-                            "error": f"GGUF export for '{req.quant}' failed: {exc}.{avail}",
+                            "error": f"GGUF export failed.{avail}",
                         },
                     )
 
@@ -1725,11 +1746,12 @@ def create_app(
                     },
                 )
         except Exception as exc:
+            logger.warning("Ollama deploy error: %s", exc)
             return JSONResponse(
                 status_code=400,
                 content={
                     "success": False,
-                    "error": f"Failed during Modelfile creation or deploy: {exc}",
+                    "error": "Ollama deployment failed.",
                 },
             )
 
@@ -1740,11 +1762,20 @@ def create_app(
 
         if req.test_prompt and req.test_prompt.strip():
             try:
+                import os
+
                 import httpx
+
+                ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip()
+                if not ollama_host:
+                    ollama_host = "http://127.0.0.1:11434"
+                if not ollama_host.startswith(("http://", "https://")):
+                    ollama_host = f"http://{ollama_host}"
+                ollama_host = ollama_host.rstrip("/")
 
                 with httpx.Client(timeout=30.0) as client:
                     resp = client.post(
-                        "http://127.0.0.1:11434/api/generate",
+                        f"{ollama_host}/api/generate",
                         json={
                             "model": target_name,
                             "prompt": req.test_prompt.strip(),

@@ -47,7 +47,29 @@ class TestUIExportOllamaDeploy:
         res = client.post("/api/export/ollama", json={"model_path": "./output"})
         assert res.status_code in (401, 403)
 
-    def test_deploy_fails_when_ollama_missing(self, tmp_path):
+    def test_deploy_fails_when_path_outside_cwd(self, tmp_path, monkeypatch):
+        """Refuse model paths outside current working directory."""
+        work_dir = tmp_path / "work"
+        work_dir.mkdir()
+        monkeypatch.chdir(work_dir)
+
+        outside_model = tmp_path / "outside_model"
+        outside_model.mkdir()
+
+        client = ui_client()
+        with patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"):
+            res = client.post(
+                "/api/export/ollama",
+                json={"model_path": str(outside_model)},
+                headers=_auth_headers(),
+            )
+            assert res.status_code == 403
+            data = res.json()
+            assert data["success"] is False
+            assert "outside working directory" in data["error"].lower()
+
+    def test_deploy_fails_when_ollama_missing(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         client = ui_client()
         with patch("soup_cli.utils.ollama.detect_ollama", return_value=None):
             res = client.post(
@@ -60,12 +82,13 @@ class TestUIExportOllamaDeploy:
             assert data["success"] is False
             assert "not installed" in data["error"].lower()
 
-    def test_deploy_fails_when_model_path_missing(self):
+    def test_deploy_fails_when_model_path_missing(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         client = ui_client()
         with patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"):
             res = client.post(
                 "/api/export/ollama",
-                json={"model_path": "/path/to/nonexistent/model"},
+                json={"model_path": "nonexistent_model_dir"},
                 headers=_auth_headers(),
             )
             assert res.status_code == 400
@@ -73,7 +96,8 @@ class TestUIExportOllamaDeploy:
             assert data["success"] is False
             assert "not found" in data["error"].lower()
 
-    def test_deploy_fails_when_name_invalid(self, tmp_path):
+    def test_deploy_fails_when_name_invalid(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
         client = ui_client()
         with patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"):
             res = client.post(
@@ -89,14 +113,15 @@ class TestUIExportOllamaDeploy:
             assert data["success"] is False
             assert "invalid model name" in data["error"].lower()
 
-    def test_deploy_fails_when_export_fails(self, tmp_path):
-        """When GGUF export fails, endpoint must report error, never success."""
+    def test_deploy_fails_when_export_fails(self, tmp_path, monkeypatch):
+        """When GGUF export fails, endpoint must return fixed error message without exposing exc."""
+        monkeypatch.chdir(tmp_path)
         client = ui_client()
         with (
             patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"),
             patch(
                 "soup_cli.commands.export.export",
-                side_effect=RuntimeError("llama.cpp quantize error"),
+                side_effect=RuntimeError("internal host path details"),
             ),
         ):
             res = client.post(
@@ -107,10 +132,12 @@ class TestUIExportOllamaDeploy:
             assert res.status_code == 400
             data = res.json()
             assert data["success"] is False
-            assert "llama.cpp quantize error" in data["error"]
+            assert "gguf export failed" in data["error"].lower()
+            assert "internal host path details" not in data["error"]
 
-    def test_deploy_fails_when_ollama_deploy_fails(self, tmp_path):
+    def test_deploy_fails_when_ollama_deploy_fails(self, tmp_path, monkeypatch):
         """When ollama create fails, endpoint must report error, never success."""
+        monkeypatch.chdir(tmp_path)
         fake_gguf = tmp_path / "model.q4_k_m.gguf"
         fake_gguf.write_text("fake gguf content")
 
@@ -132,8 +159,9 @@ class TestUIExportOllamaDeploy:
             assert data["success"] is False
             assert "out of VRAM" in data["error"]
 
-    def test_deploy_success_with_first_reply(self, tmp_path):
+    def test_deploy_success_with_first_reply(self, tmp_path, monkeypatch):
         """Test full successful adapter export, deployment and first reply query."""
+        monkeypatch.chdir(tmp_path)
         fake_gguf = tmp_path / "adapter.q4_k_m.gguf"
         fake_gguf.write_text("fake gguf data")
 
@@ -170,11 +198,12 @@ class TestUIExportOllamaDeploy:
             assert data["model"] == "soup-my-adapter"
             assert data["first_reply"] == "Hello! I am your fine-tuned model running inside Ollama."
 
-    def test_deploy_exports_gguf_when_none_exists(self, tmp_path):
+    def test_deploy_exports_gguf_when_none_exists(self, tmp_path, monkeypatch):
         """Exercise real export entrypoint with minimal model dir, stubbed conversion/deploy."""
         import json
         from pathlib import Path
 
+        monkeypatch.chdir(tmp_path)
         model_dir = tmp_path / "minimal_model"
         model_dir.mkdir()
         (model_dir / "config.json").write_text(json.dumps({"architectures": ["LlamaForCausalLM"]}))
@@ -225,10 +254,13 @@ class TestUIExportOllamaDeploy:
             assert expected_gguf.exists()
             assert str(expected_gguf) in modelfile_content
 
-    def test_deploy_exports_requested_quantization_when_different_exists(self, tmp_path):
+    def test_deploy_exports_requested_quantization_when_different_exists(
+        self, tmp_path, monkeypatch
+    ):
         """If directory has another quantization (e.g. q8_0), export requested quant."""
         from pathlib import Path
 
+        monkeypatch.chdir(tmp_path)
         existing_gguf = tmp_path / "model.q8_0.gguf"
         existing_gguf.write_text("q8_0 gguf content")
 
@@ -261,8 +293,9 @@ class TestUIExportOllamaDeploy:
             mock_deploy.assert_called_once()
             assert ".q4_k_m.gguf" in str(mock_deploy.call_args[0][1])
 
-    def test_deploy_prompt_omitted_returns_verified_none(self, tmp_path):
+    def test_deploy_prompt_omitted_returns_verified_none(self, tmp_path, monkeypatch):
         """When test_prompt is omitted, registration succeeds with verified=None."""
+        monkeypatch.chdir(tmp_path)
         fake_gguf = tmp_path / "model.q4_k_m.gguf"
         fake_gguf.write_text("fake gguf data")
 
@@ -287,8 +320,9 @@ class TestUIExportOllamaDeploy:
             assert data["first_reply"] is None
             assert data["verification_error"] is None
 
-    def test_deploy_verification_failed_registration_succeeded(self, tmp_path):
+    def test_deploy_verification_failed_registration_succeeded(self, tmp_path, monkeypatch):
         """When verification fails or returns empty, registration still succeeds."""
+        monkeypatch.chdir(tmp_path)
         fake_gguf = tmp_path / "model.q4_k_m.gguf"
         fake_gguf.write_text("fake gguf data")
 
@@ -323,8 +357,9 @@ class TestUIExportOllamaDeploy:
             assert data["first_reply"] is None
             assert "HTTP 500" in data["verification_error"]
 
-    def test_deploy_verification_empty_reply_shows_failure(self, tmp_path):
+    def test_deploy_verification_empty_reply_shows_failure(self, tmp_path, monkeypatch):
         """When verification returns an empty reply string, mark verified=False."""
+        monkeypatch.chdir(tmp_path)
         fake_gguf = tmp_path / "model.q4_k_m.gguf"
         fake_gguf.write_text("fake gguf data")
 
@@ -359,8 +394,9 @@ class TestUIExportOllamaDeploy:
             assert data["first_reply"] is None
             assert "empty response" in data["verification_error"]
 
-    def test_deploy_different_quant_fails_reports_available(self, tmp_path):
-        """When requested quant export fails, error must list existing available GGUFs."""
+    def test_deploy_different_quant_fails_reports_available(self, tmp_path, monkeypatch):
+        """When requested quant fails, error must list existing GGUFs without exposing exc."""
+        monkeypatch.chdir(tmp_path)
         existing_gguf = tmp_path / "model.q8_0.gguf"
         existing_gguf.write_text("q8_0 content")
 
@@ -368,7 +404,7 @@ class TestUIExportOllamaDeploy:
         with (
             patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"),
             patch(
-                "soup_cli.commands.export.export", side_effect=RuntimeError("quantization missing")
+                "soup_cli.commands.export.export", side_effect=RuntimeError("internal stack detail")
             ),
         ):
             res = client.post(
@@ -382,5 +418,48 @@ class TestUIExportOllamaDeploy:
             assert res.status_code == 400
             data = res.json()
             assert data["success"] is False
-            assert "quantization missing" in data["error"]
+            assert "gguf export failed" in data["error"].lower()
             assert "model.q8_0.gguf" in data["error"]
+            assert "internal stack detail" not in data["error"]
+
+    def test_deploy_honors_ollama_host_env(self, tmp_path, monkeypatch):
+        """Verification request must honor OLLAMA_HOST environment variable."""
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setenv("OLLAMA_HOST", "http://custom-ollama:11434")
+
+        fake_gguf = tmp_path / "model.q4_k_m.gguf"
+        fake_gguf.write_text("fake gguf data")
+
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"response": "Custom host response"}
+
+        mock_client_instance = MagicMock()
+        mock_client_instance.__enter__.return_value = mock_client_instance
+        mock_client_instance.post.return_value = mock_resp
+
+        client = ui_client()
+        with (
+            patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"),
+            patch("soup_cli.utils.ollama.deploy_to_ollama", return_value=(True, "success")),
+            patch("httpx.Client", return_value=mock_client_instance),
+        ):
+            res = client.post(
+                "/api/export/ollama",
+                json={
+                    "model_path": str(tmp_path),
+                    "deploy_name": "soup-custom-host",
+                    "test_prompt": "Hello custom!",
+                },
+                headers=_auth_headers(),
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["success"] is True
+            assert data["verified"] is True
+            assert data["first_reply"] == "Custom host response"
+
+            # Verify post target URL used OLLAMA_HOST
+            mock_client_instance.post.assert_called_once()
+            call_url = mock_client_instance.post.call_args[0][0]
+            assert call_url == "http://custom-ollama:11434/api/generate"
