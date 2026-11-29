@@ -244,9 +244,11 @@ def _validate_data(
             ))
 
     load_issues = SkippedRows()
+    row_numbers: list[int] = []
     try:
         data = load_raw_data(
             file_path, issues=load_issues, diagnostics=output if preview else None,
+            row_numbers=row_numbers,
         )
     except (OSError, ValueError, ImportError, CsvError) as exc:
         if not preview:
@@ -284,7 +286,7 @@ def _validate_data(
                 fix="Supply the correct explicit format and check the file.",
             ), warnings=warnings)
 
-    result = validate_and_stats(data, expected_format=fmt)
+    result = validate_and_stats(data, expected_format=fmt, row_numbers=row_numbers or None)
     if preview and result["issues"] and (data or not skipped):
         warnings.append(ResultReason(
             code="soup.data.validation_warnings",
@@ -2473,7 +2475,7 @@ def from_traces_cmd(
         trace_iter = parse_soup_serve(str(logs_path))
     else:
         if logs_path.is_file():
-            with logs_path.open("r", encoding="utf-8") as fh:
+            with logs_path.open("r", encoding="utf-8-sig") as fh:
                 for line_no, line in enumerate(fh, start=1):
                     if line_no > max_trace_lines:
                         console.print(
