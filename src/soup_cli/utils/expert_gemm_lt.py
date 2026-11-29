@@ -227,7 +227,12 @@ def load_extension(device: str, *, strict: bool) -> LtBackend | None:
         )
     else:
         fallback = "using the ATen CUDA extension"
-    Console(stderr=True).out(f"Warning: {failure}; {fallback}", soft_wrap=True)
+    # The build detail is compiler output, not ours: control bytes and markup are neutralised.
+    from soup_cli.utils.terminal import for_terminal
+
+    Console(stderr=True).print(
+        f"[yellow]Warning:[/] {for_terminal(failure)}; {for_terminal(fallback)}", soft_wrap=True
+    )
     return backend
 
 
