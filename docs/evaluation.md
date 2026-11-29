@@ -642,10 +642,11 @@ the live device (CUDA when available, otherwise CPU), so scores can change. The
 external pass loads its own model copies while both live models remain loaded,
 increasing GPU memory demand. Use `--device cpu` to keep both paths on CPU.
 
-This path requires lm-eval 0.4.1 or newer and the model-loading dependencies
-(`pip install "soup-cli[train,eval]"`). Version 0.4.0 cannot accept the loaded model;
-upgrade before retrying. This is an API minimum; older evaluator releases can still
-require incompatible Transformers/datasets versions, so upgrade if their imports fail.
+lm-eval 0.4.1 is the loaded-model API minimum; this path was tested with 0.4.13 and
+Transformers 5.19.0. Install the model-loading dependencies with
+`pip install "soup-cli[train,eval]"`. Version 0.4.0 cannot accept the loaded model;
+upgrade before retrying. Version 0.4.1 failed to import against the tested dependency
+stack and is not runtime-qualified; upgrade if evaluator imports fail.
 An incompatible evaluator API, missing dependencies, devices outside CPU/CUDA/MPS,
 invalid/unavailable devices and quantized MPS are refused before model loading
 (exit `3`). These preflight refusals and model names containing `,` or `=` now

@@ -67,8 +67,9 @@ def test_real_local_mixed_suite(tmp_path, monkeypatch, adapter, device, quantiza
     else:
         model.save_pretrained("tuned")
         tokenizer.save_pretrained("tuned")
+    # This expected word is outside the vocabulary, so both task scores stay zero.
     Path("tasks.jsonl").write_text(
-        '{"prompt":"say hi","expected":"hi","scoring":"contains"}\n'
+        '{"prompt":"say hi","expected":"unreachable","scoring":"contains"}\n'
     )
     Path("soup.yaml").write_text(
         f"base: base\ndata:\n  train: tasks.jsonl\ntraining:\n  quantization: {quantization}\n"
@@ -110,7 +111,7 @@ def test_real_local_mixed_suite(tmp_path, monkeypatch, adapter, device, quantiza
         "--config", "soup.yaml", "--device", device,
         "--general-suite", "mini_mmlu,local_probe", "--emit-evidence", "evidence.json",
     ])
-    assert result.exit_code in (0, 2), (result.output, result.exception)
+    assert result.exit_code == 2, (result.output, result.exception)
     evidence = json.loads(Path("evidence.json").read_text())
     assert evidence["numerics"] == ("float32" if quantization == "none" else quantization)
     assert set(evidence["benchmarks"]) == {"mini_mmlu", "local_probe"}
