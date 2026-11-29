@@ -2,6 +2,7 @@
 
 import json
 import sys
+from itertools import count
 from types import SimpleNamespace
 
 import pytest
@@ -79,3 +80,33 @@ def test_performance_reports_configured_token_budgets(
     assert performance["before"]["max_new_tokens"] == 64
     assert performance["after"]["max_new_tokens"] == after_budget
     assert caption in render_markdown(result)
+
+
+@pytest.mark.parametrize("invalid_cap", [True, 0], ids=["boolean", "zero"])
+def test_performance_reports_invalid_custom_budget_as_unknown(monkeypatch, invalid_cap):
+    ticks = count(step=0.01)
+    monkeypatch.setattr(quant_performance, "time", SimpleNamespace(perf_counter=ticks.__next__))
+
+    def make_generator(cap):
+        def generate(_prompt):
+            return "ok"
+
+        generate.device = "cpu"
+        generate.dtype = "float32"
+        generate.last_generated_tokens = 1
+        generate.max_new_tokens = cap
+        return generate
+
+    result = run_performance_quant_check(
+        before_factory=lambda: make_generator(64),
+        after_factory=lambda: make_generator(invalid_cap),
+        tasks=[EvalTask(prompt="question", expected="ok")],
+        device="cpu",
+        warmup=0,
+        repeats=1,
+    )
+
+    performance = json.loads(result.to_json())["performance"]
+    assert performance["after"]["max_new_tokens"] is None
+    assert performance["max_new_tokens"] is None
+    assert "max_new_tokens=before:64, after:unknown" in render_markdown(result)
