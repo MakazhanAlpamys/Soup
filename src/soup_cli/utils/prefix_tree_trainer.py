@@ -21,6 +21,7 @@ Mirrors ``utils/multipack_trainer.py``: a cached trainer subclass whose
 from __future__ import annotations
 
 import functools
+import inspect
 from array import array
 from dataclasses import dataclass
 from typing import Any, List, Optional, Sequence, Tuple
@@ -178,6 +179,20 @@ def prefix_tree_state(trainer: Any) -> Optional[PrefixTreeState]:
     return getattr(trainer, _STATE_ATTR, None)
 
 
+def _supports_epoch_handoff(base_cls: type) -> bool:
+    """Can our override forward the model and absolute epoch positionally?"""
+    hook = inspect.getattr_static(base_cls, "_run_epoch", None)
+    if not inspect.isfunction(hook):
+        return False
+    try:
+        params = inspect.signature(hook).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    # The first argument is the instance. Later arguments vary across releases.
+    positional = [p.name for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    return positional[1:3] == ["model", "epoch"]
+
+
 @functools.lru_cache(maxsize=None)
 def make_prefix_tree_trainer_class(base_cls: type) -> type:
     """A subclass of ``base_cls`` whose training dataloader yields prefix-tree batches.
@@ -233,13 +248,25 @@ def make_prefix_tree_trainer_class(base_cls: type) -> type:
                 pin_memory=pin_memory,
             )
 
-        def _run_epoch(self, model: Any, epoch: int, *args: Any, **kwargs: Any) -> Any:
-            state = prefix_tree_state(self)
-            if state is not None:
-                # Trainer may wrap the loader to skip batches on resume. Set the
-                # epoch on the original sampler before the wrapper can iterate it.
-                state.sampler.set_epoch(epoch)
-            return super()._run_epoch(model, epoch, *args, **kwargs)
+        if _supports_epoch_handoff(base_cls):
+            def _run_epoch(self, model: Any, epoch: int, *args: Any, **kwargs: Any) -> Any:
+                state = prefix_tree_state(self)
+                if state is not None:
+                    # Trainer may wrap the loader to skip batches on resume. Set
+                    # the epoch before the wrapper can iterate the original sampler.
+                    state.sampler.set_epoch(epoch)
+                return super()._run_epoch(model, epoch, *args, **kwargs)
+        else:
+            def train(self, *args: Any, **kwargs: Any) -> Any:
+                resume = kwargs.get("resume_from_checkpoint", args[0] if args else None)
+                resuming = resume is not None and resume is not False
+                if resuming and prefix_tree_state(self) is not None:
+                    raise ValueError(
+                        "training.prefix_tree cannot resume with this Transformers trainer: "
+                        "expected Trainer._run_epoch(model, epoch, ...) to restore the sampler "
+                        "epoch. Use a compatible Transformers build to resume this checkpoint."
+                    )
+                return super().train(*args, **kwargs)
 
         def compute_loss(  # type: ignore[override]
             self, model, inputs, return_outputs=False, num_items_in_batch=None

@@ -230,6 +230,49 @@ def _shared_dataset():
 
 
 class TestTrainerClass:
+    @pytest.mark.parametrize("hook", ["missing", "reordered", "keyword_only", "variadic"])
+    def test_incompatible_epoch_hook_refuses_only_prefix_tree_resume(
+        self, monkeypatch: pytest.MonkeyPatch, hook: str,
+    ) -> None:
+        from soup_cli.utils.prefix_tree_trainer import (
+            attach_prefix_tree_state,
+            make_prefix_tree_trainer_class,
+        )
+
+        calls = []
+
+        class Base:
+            def train(self, resume_from_checkpoint: Any = None) -> str:
+                calls.append(resume_from_checkpoint)
+                return "base train"
+
+            def _run_epoch(self, model: Any, epoch: int) -> None:
+                pass
+
+        if hook == "missing":
+            monkeypatch.delattr(Base, "_run_epoch")
+        elif hook == "reordered":
+            monkeypatch.setattr(Base, "_run_epoch", lambda self, epoch, model: (epoch, model))
+        elif hook == "keyword_only":
+            monkeypatch.setattr(Base, "_run_epoch", lambda self, model, *, epoch: epoch)
+        else:
+            monkeypatch.setattr(Base, "_run_epoch", lambda self, model, *epoch: epoch)
+
+        trainer = make_prefix_tree_trainer_class(Base)()
+        # With no prefix-tree state this is still the ordinary base trainer.
+        assert trainer.train("ordinary-checkpoint") == "base train"
+        attach_prefix_tree_state(
+            trainer, examples=[([1, 2], [X, 2])], max_tokens=4, batch_size=1, pad_token_id=0,
+        )
+        assert trainer.train() == "base train"
+        assert trainer.train(resume_from_checkpoint=False) == "base train"
+        with pytest.raises(ValueError, match=r"training\.prefix_tree.*resume.*Trainer\._run_epoch"):
+            trainer.train(resume_from_checkpoint="checkpoint-4")
+        with pytest.raises(ValueError, match=r"Trainer\._run_epoch"):
+            trainer.train(True)
+        assert calls == ["ordinary-checkpoint", None, False]
+        assert getattr(type(trainer), "_run_epoch", None) is getattr(Base, "_run_epoch", None)
+
     def test_cached_and_named(self):
         from soup_cli.utils.prefix_tree_trainer import make_prefix_tree_trainer_class
 
