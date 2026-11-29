@@ -408,7 +408,7 @@ def test_convert_alpaca_counts_rows_without_one_exchange_as_failed(tmp_path, mon
     )
 
     assert result.exit_code == 0, (result.output, result.exception)
-    message = _collapsed(result.output)
+    message = " ".join(strip_ansi(result.output).split())
     assert "Converted 1 rows" in message
     assert "3 rows failed to convert." in message
     written = output.read_text(encoding="utf-8").splitlines()
@@ -443,7 +443,7 @@ def test_convert_sharegpt_keeps_rows_without_one_exchange(tmp_path, monkeypatch)
     )
 
     assert result.exit_code == 0, (result.output, result.exception)
-    message = _collapsed(result.output)
+    message = " ".join(strip_ansi(result.output).split())
     assert "Converted 4 rows" in message
     assert "failed to convert" not in message
     assert len(output.read_text(encoding="utf-8").splitlines()) == 4
@@ -464,10 +464,8 @@ def test_download_alpaca_leaves_out_row_without_one_exchange(
     )
 
     assert result.exit_code == 0, (result.output, result.exception)
-    assert (
-        "1 rows were left out because they do not convert to alpaca."
-        in _collapsed(result.output)
-    )
+    message = " ".join(strip_ansi(result.output).split())
+    assert "1 rows were left out because they do not convert to alpaca." in message
     written = output.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line) for line in written] == [
         {"instruction": "Hi", "input": "", "output": "Hello!"}
