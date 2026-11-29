@@ -159,4 +159,4 @@ $env:PYTHONPATH = "$PWD\src"
   size and mtime. Synthetic losses only check finiteness here. The evidence
   archive retains the raw journals, arm data and discarded runs.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/4aee1bf556141d91b5ab3de6eef0430bf12d5073/benchmarks
+Evidence: benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/ (source commit 4aee1bf55614)
