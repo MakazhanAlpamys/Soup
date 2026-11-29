@@ -120,6 +120,16 @@ def validate_gguf_path(gguf_path: Path) -> Tuple[bool, str]:
     return True, ""
 
 
+def get_ollama_url() -> str:
+    """Return the HTTP base URL for the Ollama daemon, honoring OLLAMA_HOST."""
+    raw = os.environ.get("OLLAMA_HOST", "").strip()
+    if not raw:
+        return "http://127.0.0.1:11434"
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    return raw.rstrip("/")
+
+
 def _ollama() -> str:
     """Absolute path of the ``ollama`` CLI on PATH.
 

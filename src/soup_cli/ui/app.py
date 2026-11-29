@@ -1762,20 +1762,15 @@ def create_app(
 
         if req.test_prompt and req.test_prompt.strip():
             try:
-                import os
-
                 import httpx
 
-                ollama_host = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").strip()
-                if not ollama_host:
-                    ollama_host = "http://127.0.0.1:11434"
-                if not ollama_host.startswith(("http://", "https://")):
-                    ollama_host = f"http://{ollama_host}"
-                ollama_host = ollama_host.rstrip("/")
+                from soup_cli.utils.ollama import get_ollama_url
+
+                ollama_url = get_ollama_url()
 
                 with httpx.Client(timeout=30.0) as client:
                     resp = client.post(
-                        f"{ollama_host}/api/generate",
+                        f"{ollama_url}/api/generate",
                         json={
                             "model": target_name,
                             "prompt": req.test_prompt.strip(),
