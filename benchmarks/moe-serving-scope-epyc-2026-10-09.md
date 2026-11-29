@@ -112,4 +112,4 @@ on unadapted base models.
 Adapter-induced routing drift, batch-1 decode reuse and SSD-read savings
 remain open.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/moe-serving-scope-epyc-2026-10-09/ (source commit 96df4325d422)

@@ -135,4 +135,4 @@ Byte counts establish the expected span length. No full survey
 run was superseded. The earlier three-tensor smoke checks for each of
 DeepSeek-V3 and OLMoE are outside the five-run dataset.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/double-quant-prevalence-m5-2026-10-13/ (source commit 96df4325d422)

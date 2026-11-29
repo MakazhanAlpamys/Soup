@@ -1,3 +1,5 @@
 tests/fixtures/recipe_config_snapshots.json text eol=lf
+benchmarks/evidence/double-quant-prevalence-m5-2026-10-13/** -text
+benchmarks/evidence/moe-serving-scope-epyc-2026-10-09/** -text
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
