@@ -1310,8 +1310,11 @@ soup data clean ./data/train.jsonl -o ./data/clean.jsonl --dry-run
 ```
 
 Alpaca holds one exchange per row, so `soup data convert --to alpaca` counts a
-conversation with more turns than that as failed instead of shortening it to
-its last exchange.
+conversation with more turns than that as failed instead of shortening it to its
+last exchange. A row with less than one exchange (a user message with no answer,
+a system message alone, or the answer before the question) is counted as failed
+too. `soup data download --format alpaca` leaves the same rows out and says how
+many.
 
 `soup data filter --perplexity` and `--score-only` require torch and transformers
 (install with `pip install "soup-cli[train]"`). If either package cannot be
