@@ -1222,7 +1222,7 @@ training:
 | `l2l_mbr_group_size` | `null` | Micro-batches per expert group. `null` uses the full accumulation window. An explicit size must be between 1 and `gradient_accumulation_steps`. |
 | `l2l_mbr_split_backward` | `false` | Backpropagate through the grouped experts, then through each micro-batch's attention, router and shared experts in L2L order. Refuses deferred decoder forward hooks. |
 | `l2l_mbr_ordered_backward` | `false` | Recompute in reverse micro-batch order so one backward per MoE layer accumulates adapter gradients in L2L order. Excludes split backward. |
-| `stream_expert_gemm` | `native` | Set to `segmented` for native per-micro-batch matmuls and a direct expert backward, or `batch_invariant` for fixed-order Triton matmuls. Both require L2L, per-expert streaming and MBR. |
+| `stream_expert_gemm` | `native` | Set to `segmented` for native per-micro-batch matmuls and a direct expert backward, `batch_invariant` for fixed-order Triton matmuls, or `lt_fused` for segmented cuBLASLt. All three require L2L, per-expert streaming and MBR. |
 
 Both settings require `stream_expert_layout: per_expert` with L2L. Routing replay reads a routed
 expert in the forward pass and again in its backward pass. Grouped routing gathers the hit
@@ -1242,6 +1242,17 @@ runs native matmuls at each micro-batch's routed row count. Backward computes in
 weight gradients directly, segment by segment. It defaults to split backward and honors
 `l2l_mbr_ordered_backward: true`. With `training.stream_experts` enabled, use `grouped` on CPU
 or `sequential` on CPU or CUDA.
+
+With `stream_expert_gemm: lt_fused`, BF16 expert visits of up to 128 routed rows can share
+cuBLASLt calls when their micro-batch segments match the same native GEMM algorithm. The mode
+requires CUDA sm_80 or newer, PyTorch 2.14.x, projection widths divisible by 128, and
+`training.stream_experts` unset. Larger visits and visits without a matching algorithm use
+native segmented matmuls. The scratch arena is allocated on first use and reused on each stream.
+
+The extension builds on first use with a C++ compiler, Ninja, `nvcc`, and CUDA headers and
+libraries matching PyTorch's CUDA major version. Build errors stop training by default.
+Set `stream_expert_gemm_strict: false` to warn once and try the ATen CUDA extension, with native
+segmented matmuls as the fallback if that build also fails.
 
 With `stream_expert_gemm: batch_invariant`, each expert computes its joined rows in one call
 using a fixed reduction order. The same order applies to input and routing-weight gradients.

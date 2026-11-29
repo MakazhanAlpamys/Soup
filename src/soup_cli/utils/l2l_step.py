@@ -977,7 +977,9 @@ class L2LStep:
                     joined_output = experts(
                         joined_hidden, joined_ids, joined_weights,
                         group_sizes=(
-                            sizes if preserve_expert_shapes or experts.expert_gemm == "segmented"
+                            sizes if preserve_expert_shapes or experts.expert_gemm in (
+                                "segmented", "lt_fused",
+                            )
                             else None
                         ),
                     )
@@ -1356,7 +1358,7 @@ class L2LStep:
                         _defer_decoder_forward_hooks(
                             layer,
                             split_backward=mbr_split_backward or (
-                                expert_gemm in ("batch_invariant", "segmented")
+                                expert_gemm in ("batch_invariant", "segmented", "lt_fused")
                                 and not mbr_ordered_backward
                             ),
                         ) as deferred_hooks,
@@ -1473,7 +1475,8 @@ class L2LStep:
                 if experts is not None:
                     expert_gemm = experts.expert_gemm
                     split_backward = mbr_split_backward or (
-                        expert_gemm in ("batch_invariant", "segmented") and not mbr_ordered_backward
+                        expert_gemm in ("batch_invariant", "segmented", "lt_fused")
+                        and not mbr_ordered_backward
                     )
                     inputs = [store.get(idx, mb).requires_grad_(True) for mb in range(k)]
                     pair = contexts.pop(idx, None)

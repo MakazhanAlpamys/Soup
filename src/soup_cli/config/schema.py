@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -4230,13 +4231,21 @@ class TrainingConfig(BaseModel):
             "Requires training.l2l=true and stream_expert_layout='per_expert'."
         ),
     )
-    stream_expert_gemm: Literal["native", "batch_invariant", "segmented"] = Field(
+    stream_expert_gemm: Literal["native", "batch_invariant", "segmented", "lt_fused"] = Field(
         default="native",
         description=(
             "EXPERIMENTAL — 'batch_invariant' uses fixed-order CUDA Triton GEMM and "
             "'segmented' uses native GEMM per micro-batch with a direct expert backward. "
-            "Both require training.l2l=true, stream_expert_layout='per_expert' and "
+            "'lt_fused' opts into exact segmented cuBLASLt on CUDA sm_80+ with PyTorch 2.14.x. "
+            "All three require training.l2l=true, stream_expert_layout='per_expert' and "
             "l2l_route_preserving_mbr=true."
+        ),
+    )
+    stream_expert_gemm_strict: Optional[StrictBool] = Field(
+        default=None,
+        description=(
+            "Only for stream_expert_gemm='lt_fused'. Null or true makes extension build errors "
+            "fatal. False warns once and allows an ATen CUDA or native segmented fallback."
         ),
     )
     stream_source: Literal["auto", "ram", "disk"] = Field(
@@ -8565,7 +8574,16 @@ class SoupConfig(BaseModel):
         launch by ``utils/l2l_recipe.AVAILABLE_CODECS``, not here.
         """
         tcfg = self.training
+        if tcfg.stream_expert_gemm_strict is not None and tcfg.stream_expert_gemm != "lt_fused":
+            raise ValueError(
+                "training.stream_expert_gemm_strict requires training.stream_expert_gemm='lt_fused'"
+            )
         if tcfg.stream_experts is not None:
+            if tcfg.stream_expert_gemm == "lt_fused":
+                raise ValueError(
+                    "training.stream_expert_gemm='lt_fused' requires "
+                    "training.stream_experts to be unset"
+                )
             if not tcfg.l2l:
                 raise ValueError("training.stream_experts requires training.l2l=true")
             if tcfg.stream_expert_layout != "per_expert":

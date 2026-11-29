@@ -3959,6 +3959,7 @@ def _install_expert_streaming(
     expert_host_cache_bytes: int = 0,
     expert_prefetch: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
     stream_experts: Any = None,
 ) -> Tuple[Any, Tuple[Any, ...]]:
     """Swap each MoE layer's experts module for a ``StreamedExperts``.
@@ -4006,6 +4007,10 @@ def _install_expert_streaming(
         from soup_cli.utils.expert_training import validate_segmented_group_backend
 
         validate_segmented_group_backend(stream_experts.backend, device=device)
+    if expert_gemm == "lt_fused" and stream_experts is not None:
+        raise ValueError(
+            "training.stream_expert_gemm='lt_fused' requires training.stream_experts to be unset"
+        )
     if getattr(index, "expert_layout", "") != EXPERT_LAYOUT_PER_EXPERT:
         for name, set_ in (
             ("training.stream_experts", stream_experts is not None),
@@ -4071,6 +4076,7 @@ def _install_expert_streaming(
             layers, readers, source,
             two_reads=two_reads, grouped_expert_routes=grouped_expert_routes,
             expert_gemm=expert_gemm,
+            **({"expert_gemm_strict": expert_gemm_strict} if expert_gemm == "lt_fused" else {}),
         )
     except BaseException:
         closers = [reader.close for reader in readers.values()]
@@ -4110,6 +4116,7 @@ def install_streaming(
     expert_host_cache_bytes: int = 0,
     expert_prefetch: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
     stream_experts: Any = None,
 ) -> StreamRuntime:
     """Wrap every decoder layer and wire the buffer pool + prefetch scheduler.
@@ -4203,6 +4210,7 @@ def install_streaming(
         expert_transfer=expert_transfer, expert_host_cache_bytes=expert_host_cache_bytes,
         expert_prefetch=expert_prefetch,
         expert_gemm=expert_gemm,
+        **({"expert_gemm_strict": expert_gemm_strict} if expert_gemm == "lt_fused" else {}),
         **({"stream_experts": stream_experts} if stream_experts is not None else {}),
     )
     close_source = None
@@ -4852,6 +4860,7 @@ def build_streamed_model(
     expert_host_cache_bytes: int = 0,
     expert_prefetch: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
     stream_experts: Any = None,
 ) -> Tuple[Any, StreamRuntime]:
     """Meta skeleton -> extras -> LoRA -> streaming. No resident base load.
@@ -4929,6 +4938,7 @@ def build_streamed_model(
             expert_host_cache_bytes=expert_host_cache_bytes,
             expert_prefetch=expert_prefetch,
             expert_gemm=expert_gemm,
+            **({"expert_gemm_strict": expert_gemm_strict} if expert_gemm == "lt_fused" else {}),
             **({"stream_experts": stream_experts} if stream_experts is not None else {}),
         )
         if lora_config is None:
