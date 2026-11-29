@@ -1320,10 +1320,11 @@ output: an existing file stays unchanged, and no new file is created.
 `--score-only` requests both perplexity and coherence scores; it does not fall
 back to coherence-only output. `--coherence` alone works without these packages.
 
-`soup data filter --field NAME` scores only that field. A `NAME` that no row has
-exits 1 before anything is scored or written. A row that lacks `NAME`, or holds
-`null` there, is not scored on its other fields: the command warns with the
-count, leaves the row out of the filtered output and counts it in the summary
+`soup data filter --field NAME` scores only that field. A `NAME` that no row
+has, or that is `null` in every row, exits 1 before anything is scored or
+written. A row that lacks `NAME`, or holds `null` there, is not scored on its
+other fields: the command warns with the count, leaves the row out of the
+filtered output and counts it in the summary
 (`3 -> 1 rows (-2 removed; 1 has no 'output')`), and `--score-only` writes it
 with `null` scores. The averages cover the scored rows only.
 
