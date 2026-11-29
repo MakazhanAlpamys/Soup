@@ -567,7 +567,9 @@ def _keep_base_mtp(adapter_path: Path, base_model: str, merge_dir: Path) -> None
         return
     try:
         grafted = gguf_mtp.graft_base_mtp(base_dir, merge_dir)
-    except ValueError as exc:
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        # Best effort: a partial cache or unreadable shard must not fail the export.
+        # graft_base_mtp leaves the merge dir as it was, so --no-mtp still applies.
         from soup_cli.utils.terminal import for_terminal
 
         console.print(f"[yellow]MTP head not kept: {for_terminal(str(exc))}[/]")

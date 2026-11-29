@@ -151,17 +151,58 @@ def _hub_snapshot(tmp_path, shard_rel):
     ["../../blobs/0123.safetensors", "../../../blobs/f0/0123.safetensors"],
     ids=["repo-blobs", "shared-hub-blobs"],
 )
-def test_hub_cache_snapshot_may_point_into_the_cache_blobs(tmp_path, shard_rel):
+def test_hub_cache_snapshot_may_point_into_the_cache_blobs(tmp_path, monkeypatch, shard_rel):
+    monkeypatch.setattr(gguf_mtp, "_hub_cache_dir", lambda: tmp_path / "hub")
     snapshot = _hub_snapshot(tmp_path, shard_rel)
     merged = _merged(tmp_path)
     assert graft_base_mtp(snapshot, merged) == 1
 
 
-def test_hub_cache_snapshot_may_not_point_outside_the_cache(tmp_path):
+def test_hub_cache_snapshot_may_not_point_outside_the_cache(tmp_path, monkeypatch):
+    monkeypatch.setattr(gguf_mtp, "_hub_cache_dir", lambda: tmp_path / "hub")
     snapshot = _hub_snapshot(tmp_path, "../../../../elsewhere.safetensors")
     merged = _merged(tmp_path)
     with pytest.raises(ValueError, match="escapes the model directory"):
         graft_base_mtp(snapshot, merged)
+
+
+def test_snapshot_lookalike_outside_the_real_cache_does_not_widen_the_root(
+    tmp_path, monkeypatch
+):
+    # Shaped like <hub>/models--*/snapshots/x, but not in the real Hub cache.
+    monkeypatch.setattr(gguf_mtp, "_hub_cache_dir", lambda: tmp_path / "real-cache")
+    snapshot = _hub_snapshot(tmp_path, "../../blobs/0123.safetensors")
+    merged = _merged(tmp_path)
+    with pytest.raises(ValueError, match="escapes the model directory"):
+        graft_base_mtp(snapshot, merged)
+
+
+def test_head_takes_the_main_float_dtype_not_the_first_tensor(tmp_path, base_dir):
+    merged = tmp_path / "merged"
+    _write_checkpoint(merged, {
+        "a.small_f32_scale": torch.ones(1, dtype=torch.float32),
+        "b.weight": torch.ones(2, dtype=torch.float16),
+        "c.weight": torch.ones(2, dtype=torch.float16),
+    })
+    graft_base_mtp(base_dir, merged)
+    assert _all_tensors(merged)["mtp.fc.weight"].dtype == torch.float16
+
+
+@pytest.mark.parametrize("sharded", [False, True])
+def test_failed_write_leaves_the_merged_checkpoint_as_it_was(
+    tmp_path, base_dir, monkeypatch, sharded
+):
+    merged = _merged(tmp_path, sharded=sharded)
+    before = {path.name: path.read_bytes() for path in merged.iterdir()}
+
+    def broken_save(tensors, filename, metadata=None):
+        Path(filename).write_bytes(b"partial")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(safetensors_torch, "save_file", broken_save)
+    with pytest.raises(OSError, match="disk full"):
+        graft_base_mtp(base_dir, merged)
+    assert {path.name: path.read_bytes() for path in merged.iterdir()} == before
 
 
 def test_existing_graft_shard_is_not_overwritten(tmp_path, base_dir):
@@ -261,3 +302,17 @@ def test_export_falls_back_to_no_mtp_when_the_base_is_not_available(export_adapt
     assert "--no-mtp" in seen["command"]
     output = " ".join(strip_ansi(result.output).split())
     assert "base checkpoint is not available locally" in output
+
+
+def test_export_falls_back_when_a_base_shard_is_missing(export_adapter, tmp_path):
+    broken = tmp_path / "broken-base"
+    broken.mkdir()
+    (broken / "config.json").write_text(json.dumps(MTP_CONFIG))
+    (broken / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"mtp.fc.weight": "missing.safetensors"}})
+    )
+    result, seen = export_adapter(resolved=broken)
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "--no-mtp" in seen["command"]
+    output = " ".join(strip_ansi(result.output).split())
+    assert "MTP head not kept" in output
