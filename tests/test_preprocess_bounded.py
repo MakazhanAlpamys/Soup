@@ -484,16 +484,19 @@ def test_validation_refuses_info_schema_that_disagrees_with_shards(tmp_path, mon
 def test_source_failures_keep_loader_refusals(tmp_path, monkeypatch, missing):
     from soup_cli.data.preprocess import preprocessing_rows
 
-    _write(tmp_path / "data.jsonl", [_ROW])
-    cfg = _config(tmp_path, monkeypatch)
+    working = tmp_path / "working"
+    working.mkdir()
+    _write(working / "data.jsonl", [_ROW])
+    cfg = _config(working, monkeypatch)
     if missing == "train":
-        (tmp_path / "data.jsonl").unlink()
+        (working / "data.jsonl").unlink()
         error, message = FileNotFoundError, "Data file not found"
     elif missing == "replay":
         cfg.data.replay = "missing.jsonl"
         error, message = FileNotFoundError, "data.replay file not found"
     else:
-        outside = tmp_path.parent / (tmp_path.name + "-outside.jsonl")
+        outside = tmp_path / "outside" / "replay.jsonl"
+        outside.parent.mkdir()
         _write(outside, [_ROW])
         cfg.data.replay = str(outside)
         error, message = ValueError, "outside the working directory"

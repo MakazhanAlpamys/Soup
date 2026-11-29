@@ -1342,6 +1342,13 @@ without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
 
+For converted conversations, `soup data validate` also reports empty assistant
+answers as an advisory issue. It counts affected rows and turns and shows the first
+three source positions, starting at 1. Empty strings, nulls, missing content and
+empty text blocks count as empty after removing control and zero-width characters.
+An assistant turn with a tool call or non-text media content counts as an answer.
+The advisory leaves the valid-row count and exit code unchanged.
+
 Training loads a dataset through the same converters, and a row they reject is
 dropped rather than stopping the run, so one bad line does not abort a load. The
 drop is reported: `soup train`, and every other command that loads a dataset,
@@ -1451,9 +1458,18 @@ input/standalone loader paths keep their previous tolerant behavior.
 All six quality commands (`score`, `pii`, `toxicity`, `langdetect`, `educational`
 and `decontaminate`) warn with a count when some input rows have no extractable
 text. They fail before reporting metrics or writing output when no row has text.
-Inputs with no rows, including empty files or files containing only blank or
-non-object/non-JSON lines, are refused too.
-Standalone decontamination applies the same rule to its benchmark file; the
+Inputs with no rows, including empty files or files containing only blank lines,
+are refused too. A line that is not valid JSON, or not a JSON object, is skipped
+with the warning `soup data clean` gives (the first three of each kind, then one
+summary line for the rest), and the panel counts it, as in
+`Input: 2 (2 lines skipped)`; the scorecard adds a `Skipped lines` row. When every
+line is skipped, the command refuses with
+`no object rows remain: N row(s) skipped (listed above)`. A file of more than
+1,000,000 records is refused with exit 1 (`file exceeds 1000000 rows`) before any
+output is written; it is never scored or filtered in part.
+Standalone decontamination applies the same rules to its benchmark file (the
+refusals start `--benchmark-file:`, and the `Loaded N operator-supplied benchmark
+texts` line counts its skipped lines); the
 scorecard benchmark file retains the stricter per-row 8-gram validation above.
 The PII and abuse-keyword detectors themselves are unchanged.
 
@@ -1724,15 +1740,17 @@ soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct
 soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct --show-mask 5
 ```
 
-Eight checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
+Nine checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
 exit 2 on MAJOR): `chat_template` (tokenizer has one), `template_render` (renders
 cleanly on a sample), `generation_markers` (`{% generation %}` support),
 `eos_in_labels` — the **#1 "model never stops generating" bug**: every trained
 assistant turn must actually contain an EOS/EOT token, checked across the *whole*
 trained span, not just the last turn — `bos_duplication` (template + tokenizer both
 prepending BOS), `system_role` (Mistral-style templates that reject a leading system
-turn), `unknown_roles`, and `truncation_risk` (p95 rendered length vs
-`data.max_length`). `--train-on-responses-only` / `--train-on-messages-with-train-field`
+turn), `unknown_roles`, `empty_answers` (MINOR if more than 0% of the converted
+sampled rows contain an empty assistant turn), and `truncation_risk` (p95 rendered
+length vs `data.max_length`). `empty_answers` is advisory at every rate.
+`--train-on-responses-only` / `--train-on-messages-with-train-field`
 select the same masking strategy `soup train` would use, so the report and
 `--show-mask` preview can never disagree about what's actually trained.
 `--mask-history` (default off, matching `data.mask_history`) narrows the
