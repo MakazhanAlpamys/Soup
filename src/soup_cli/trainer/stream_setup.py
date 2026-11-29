@@ -1097,12 +1097,13 @@ class StreamingSetupMixin:
             cfg.base, trust_remote_code=self._STREAM_NATIVE_MODEL_CODE,
             **base_revision_kwargs(cfg.base),
         )
-        arch = stream_arch_of(model_config)
         if split_gpus > 1:
+            # A split window refuses routed experts before the tokenizer or any weight loads.
             from soup_cli.utils.l2l_split import ROUTED_EXPERTS_REFUSAL
             from soup_cli.utils.l2l_step import MOE_ARCHS
 
-            if arch in MOE_ARCHS or self._stream_total_experts(model_config):
+            moe = stream_arch_of(model_config) in MOE_ARCHS
+            if moe or self._stream_total_experts(model_config):
                 raise ValueError(ROUTED_EXPERTS_REFUSAL)
 
         console.print(f"[dim]Loading tokenizer: {cfg.base}[/]")
@@ -1127,6 +1128,7 @@ class StreamingSetupMixin:
 
         # Allowlist, not a heuristic — a half-supported architecture streams
         # weights into the wrong module and mis-trains silently.
+        arch = stream_arch_of(model_config)
         # training.stream_expert_layout, in the sharder's spelling ("" = fused).
         # Refused here for an architecture the layout is not gated on: before any
         # weight is resolved, downloaded or sharded.
