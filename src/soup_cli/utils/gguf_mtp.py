@@ -232,7 +232,9 @@ def needs_no_mtp(model_dir: Path, converter: Path) -> bool:
             [sys.executable, str(converter), "--help"],
             capture_output=True,
             text=True,
-            timeout=15,
+            # The converter imports transformers before printing help: ~20 s measured
+            # on a Windows laptop (2026-11-30), so 15 s refused a capable converter.
+            timeout=120,
         )
         supported = result.returncode == 0 and re.search(
             r"(?<![\w-])--no-mtp(?![\w-])",
