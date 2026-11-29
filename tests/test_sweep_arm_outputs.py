@@ -25,6 +25,7 @@ from typer.testing import CliRunner
 
 from soup_cli.cli import app
 from soup_cli.commands.sweep import _run_single
+from soup_cli.config.loader import load_config
 from tests.conftest import strip_ansi
 
 _MLX_CONFIG = """\
@@ -91,7 +92,6 @@ def _write_config(config_text: str, tmp_path: Path) -> Path:
 def test_run_single_gives_each_flat_backend_arm_its_own_output(
     tmp_path, monkeypatch, arm_outputs
 ):
-    from soup_cli.config.loader import load_config
 
     monkeypatch.chdir(tmp_path)
     config = _write_config(_MLX_CONFIG, tmp_path)
@@ -112,7 +112,6 @@ def test_run_single_leaves_the_nesting_backends_alone(
     """The transformers trainer already nests under experiment_name; the sweep
     must hand it the configured output untouched, or arms would land in
     output/run_name/run_name."""
-    from soup_cli.config.loader import load_config
 
     monkeypatch.chdir(tmp_path)
     config = _write_config(_TRANSFORMERS_CONFIG, tmp_path)
@@ -165,7 +164,6 @@ def test_run_single_gives_each_unlearn_arm_its_own_output(
     """`training_output_dir` treats `task: unlearn` as flat like the MLX
     backends, so a sweep of unlearn arms needs the same per-arm routing —
     otherwise every arm overwrites the shared output's artifacts."""
-    from soup_cli.config.loader import load_config
 
     monkeypatch.chdir(tmp_path)
     config = _write_config(_UNLEARN_CONFIG, tmp_path)
@@ -187,11 +185,8 @@ def test_a_mlx_sweep_preserves_each_arms_artifacts_and_tracker_paths(
     the run provenance and tracker must both see the arm's own output
     directory survive the two-arm run (sweep.py passes `result["output_dir"]`
     to `write_run_provenance` and `tracker.finish_run`)."""
-    from soup_cli.commands.sweep import _run_single
-
     monkeypatch.chdir(tmp_path)
     config = _write_config(_MLX_CONFIG, tmp_path)
-    from soup_cli.config.loader import load_config
 
     cfg = load_config(config)
 
