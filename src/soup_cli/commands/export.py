@@ -396,6 +396,7 @@ def export(
             _merge_adapter(
                 str(model_path), base_model, str(merge_dir), trust_remote_code,
             )
+            _keep_base_mtp(model_path, base_model, merge_dir)
             model_path = merge_dir
             _check_gguf_capabilities(model_path, llama_cpp_path)
 
@@ -518,6 +519,64 @@ def _detect_base_model(adapter_config_path: Path) -> Optional[str]:
         return config.get("base_model_name_or_path")
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def _keep_base_mtp(adapter_path: Path, base_model: str, merge_dir: Path) -> None:
+    """Graft the base model's MTP head into the merged checkpoint before conversion.
+
+    The merge loses Qwen3.5-style ``mtp.*`` tensors; without them the GGUF is
+    converted with ``--no-mtp`` and loses speculative decoding. LoRA does not train
+    the head, so the base copy is put back. An adapter that targets MTP modules is
+    the exception: its trained head is gone, and a base head would not match it.
+    """
+    from soup_cli.utils import gguf_mtp
+
+    config_path = merge_dir / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    text = config.get("text_config") if isinstance(config, dict) else None
+    scope = text if isinstance(text, dict) and "mtp_num_hidden_layers" in text else config
+    count = scope.get("mtp_num_hidden_layers") if isinstance(scope, dict) else None
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        return
+    try:
+        adapter_config = json.loads(
+            (adapter_path / "adapter_config.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        adapter_config = {}
+    targets = adapter_config.get("target_modules") if isinstance(adapter_config, dict) else None
+    if isinstance(targets, str):
+        targets = [targets]
+    if isinstance(targets, list) and any("mtp" in str(target) for target in targets):
+        console.print(
+            "[yellow]MTP head not kept: the adapter targets MTP modules, and the "
+            "merge cannot save the trained head.[/]"
+        )
+        return
+    from soup_cli.utils.run_provenance import recorded_base_kwargs
+
+    revision = recorded_base_kwargs(str(adapter_path), base_model).get("revision")
+    base_dir = gguf_mtp.resolve_base_checkpoint(base_model, revision=revision)
+    if base_dir is None:
+        console.print(
+            "[yellow]MTP head not kept: the base checkpoint is not available locally.[/]"
+        )
+        return
+    try:
+        grafted = gguf_mtp.graft_base_mtp(base_dir, merge_dir)
+    except ValueError as exc:
+        from soup_cli.utils.terminal import for_terminal
+
+        console.print(f"[yellow]MTP head not kept: {for_terminal(str(exc))}[/]")
+        return
+    if grafted:
+        console.print(
+            f"[green]Kept the base model's MTP head ({grafted} tensors)[/] "
+            "[dim]for speculative decoding (llama-server --spec-type draft-mtp).[/]"
+        )
 
 
 def _merge_dir_for(model_path: Path) -> Path:
