@@ -49,4 +49,4 @@ The October 26 short pilot did not qualify for scaling. The native Flash default
 
 All ratios are within their own cohorts. Setup, heavy probes and reload are outside the timed window. Four or eight GPUs, multi-node behavior, 70B, model quality and optimizer/scheduler/RNG resume remain unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/fsdp-lora-scaling-rtx4090-2026-10-27/ (source commit 96df4325d422)

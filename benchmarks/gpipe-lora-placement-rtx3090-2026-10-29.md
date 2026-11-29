@@ -48,4 +48,4 @@ The first host failed access setup before training. The first launcher on the re
 
 The standalone recipe measures stage placement and final adapter reload. It leaves timing, model quality, periodic checkpoints, optimizer resume and general CLI pipeline support unmeasured. Allocator peaks include correctness probes. Host RSS and memory usage are point samples.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/evidence/h3-pipeline-20261029
+Evidence: benchmarks/evidence/gpipe-lora-placement-rtx3090-2026-10-29/ (source commit 96df4325d422)

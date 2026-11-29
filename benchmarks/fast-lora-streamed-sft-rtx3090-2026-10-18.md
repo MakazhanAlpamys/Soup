@@ -38,4 +38,4 @@ The first CUDA pilot passed 6 cases and failed 2 NF4/FP16 cases in mixed-dtype b
 
 CPU replay uses stored tensors. The fixture establishes wiring, update and save/reload behavior. It leaves real-data task quality, streamed peak-memory savings and speed unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/b2923981b7cb938852999459b19c968e5fbeb37f/benchmarks/evidence/d2-fast-lora-streaming-20261018
+Evidence: benchmarks/evidence/fast-lora-streamed-sft-rtx3090-2026-10-18/ (source commit b2923981b7cb)

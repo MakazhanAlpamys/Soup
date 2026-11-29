@@ -61,4 +61,4 @@ The earlier forced-tier result remains valid for its own configuration. Its init
 
 The capacity table uses different formats on RAM and NVMe. It characterizes fallback and refusal and leaves the causal tier-speed comparison open. Both campaigns used short fixed text fixtures. Model quality, numerical exactness and behavior at physical host-memory exhaustion remain unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results
+Evidence: benchmarks/evidence/qwen14b-stream-capacity-rtx5060ti-2026-10-20/ (source commit 96df4325d422)

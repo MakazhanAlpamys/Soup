@@ -50,4 +50,4 @@ The initial RTX 3090 default-mode comparison failed numerical admission. Its det
 
 A100 GPU clocks varied by arm under the observed policy. These are resident results for a fixed short synthetic fixture. Equivalent-quality speed, longer-run convergence, streaming performance and task accuracy remain open.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/b2923981b7cb938852999459b19c968e5fbeb37f/benchmarks
+Evidence: benchmarks/evidence/resident-lora-stack-comparison-a100-2026-10-14/ (source commit b2923981b7cb)

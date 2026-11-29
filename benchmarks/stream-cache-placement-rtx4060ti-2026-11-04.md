@@ -51,4 +51,4 @@ The synthetic pilot stopped before timings because its shard output was outside 
 
 Settings, models and precision differ across cohorts. The results cover short controlled jobs. End-to-end returns on longer dense jobs, training quality and generalization to other hardware remain open.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/stream-cache-placement-rtx4060ti-2026-11-04/ (source commit 96df4325d422)

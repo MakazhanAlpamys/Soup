@@ -46,4 +46,4 @@ benchmarks/harness/l2l_ticket11_campaign.py
 
 The October 28 overlay hosts could not establish foreign-read validity. GPU clocks also varied across runs. The follow-up on a verified volume completed 56 admitted runs in seven blocks, two blocks short of the repeat rule. It provides a separate observation on the RTX 5070 Ti, and the October 28 timings remain descriptive. The changed batch ordering in the largest-batch arm prevented a matched-loss comparison. The study does not establish quality, spill performance or the batch capacity of larger checkpoints.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks
+Evidence: benchmarks/evidence/l2l-sft-batch-capacity-rtx5070ti-2026-10-29/ (source commit 96df4325d422)

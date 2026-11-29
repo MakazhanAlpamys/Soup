@@ -40,4 +40,4 @@ The native replay supersedes the CUDA portion of an earlier hook-based experimen
 
 An October 21 dropout-free pilot on a separate RTX 3060 passed the windows 1, 2 and 4 with both dense and NF4 base weights. It used driver 595.91.07, the same CUDA 13.0 build and bitsandbytes 0.50.2. Native replay with dropout was measured on dense weights only. Logits and hidden states were not directly compared. The full CUDA trainer with a real collator and data loader, two GPUs, varying-length dropout windows and larger models remain unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results
+Evidence: benchmarks/evidence/l2l-dropout-replay-rtx3060-2026-10-22/ (source commit 96df4325d422)
