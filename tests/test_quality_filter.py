@@ -396,6 +396,21 @@ class TestFilterMissingField:
         assert "is absent from every row" in output
         assert not (tmp_path / "d_scored.jsonl").exists()
 
+    def test_field_null_in_every_row_is_refused(self, tmp_path, monkeypatch):
+        self._no_perplexity(monkeypatch)
+        rows = [{**row, "output": None} for row in FIELD_ROWS]
+        result, output = self._run(
+            tmp_path, monkeypatch, rows,
+            "--perplexity", "100", "--field", "output", "-o", "f.jsonl",
+        )
+        assert result.exit_code == 1, output
+        assert (
+            "--field 'output' is absent from every row; choose a field present in the dataset."
+            in output
+        )
+        assert "Scoring" not in output
+        assert not (tmp_path / "f.jsonl").exists()
+
     def test_row_without_the_field_is_removed_and_counted(self, tmp_path, monkeypatch):
         from soup_cli.utils.quality import compute_coherence_score
 
