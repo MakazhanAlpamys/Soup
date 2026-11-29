@@ -738,7 +738,9 @@ def filter_data(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
-    if field and not any(field in row for row in data):
+    # A null value counts as missing, so a field that is null in every row
+    # is refused too, before any scorer (or the perplexity model) loads.
+    if field and not any(row.get(field) is not None for row in data):
         console.print(
             f"--field {field!r} is absent from every row; "
             "choose a field present in the dataset.",
