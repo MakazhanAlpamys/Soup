@@ -1360,7 +1360,11 @@ class LoraLayersConfig(BaseModel):
     k: Optional[int] = Field(default=None, ge=1)
     probe_rows: Optional[int] = Field(default=None, ge=1)
     interval_steps: Optional[int] = Field(default=None, ge=1)
-    seed: Optional[int] = Field(default=None, ge=0)
+    seed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Seed of the random generator that draws trainable layers; unset uses 0.",
+    )
 
     @field_validator("k", "probe_rows", "interval_steps", "seed", mode="before")
     @classmethod
