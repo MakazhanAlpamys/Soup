@@ -65,8 +65,9 @@ def test_all_failed_generations_have_no_score(
         assert not baseline.exists()
 
 
-def test_baseline_omits_unscored_benchmark_when_another_task_succeeds(
-    suite: Path, monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("covered", [False, True], ids=["fresh", "covered"])
+def test_baseline_write_when_only_another_task_succeeds(
+    suite: Path, monkeypatch: pytest.MonkeyPatch, covered: bool,
 ) -> None:
     monkeypatch.setitem(
         MINI_BENCHMARKS, "mini_arithmetic", [{"question": "Control?", "answer": "Paris"}],
@@ -81,13 +82,23 @@ def test_baseline_omits_unscored_benchmark_when_another_task_succeeds(
 
     monkeypatch.setattr("soup_cli.eval.quant_check.make_model_generator", lambda _model: generate)
     baseline = suite.with_name("baseline.json")
+    original = b'{"bench":0.75,"control":1.0}\n'
+    if covered:
+        baseline.write_bytes(original)
+    monkeypatch.setattr(eval_command, "console", Console(width=140))
     result = CliRunner().invoke(app, [
         "eval", "gate", "--suite", str(suite), "--model", "synthetic",
         "--write-baseline", str(baseline),
     ])
 
     assert result.exit_code == 2, (result.output, result.exception)
-    assert json.loads(baseline.read_text(encoding="utf-8"))["scores"] == {"control": 1.0}
+    output = " ".join(strip_ansi(result.output).split())
+    if covered:
+        assert "bench not scored this run" in output
+        assert "Wrote stamped baseline" not in output
+        assert baseline.read_bytes() == original
+    else:
+        assert json.loads(baseline.read_text(encoding="utf-8"))["scores"] == {"control": 1.0}
 
 
 @pytest.mark.parametrize(

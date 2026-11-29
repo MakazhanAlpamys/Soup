@@ -7,10 +7,11 @@ Top-level CLI command (NOT a sub-group) — operators type:
     soup diagnose <run-id> --badge diagnose.svg
     soup diagnose <run-id> --output diagnose.json --attach-to-registry <id>
 
-Since v0.71.7 (#165) the six probe runners (forgetting / refusal / format /
-mode_collapse / memorization / contamination) run LIVE when ``--base-model``
-is supplied: the model (+ optional ``--adapter`` LoRA path, ``--dataset``,
-``--tokenizer``) is loaded and each probe is fed real generator output via
+Since v0.71.7 (#165) the probe runners (forgetting / refusal / format /
+mode_collapse / memorization / contamination, and citation since v0.71.10)
+run LIVE when ``--base-model`` is supplied: the model (+ optional
+``--adapter`` LoRA path, ``--dataset``, ``--tokenizer``) is loaded and
+each probe is fed real generator output via
 ``soup_cli.utils.diagnose.live.run_live_diagnose``. Without ``--base-model``
 the command computes scores from ``--evidence`` JSON or defaults to neutral OK.
 """
@@ -288,15 +289,17 @@ def diagnose(
         "--base-model",
         help=(
             "Base model id to LOAD for a live diagnose run (e.g. "
-            "HuggingFaceTB/SmolLM2-135M). When set, the 6 probes run live "
-            "against the model instead of emitting neutral scores."
+            "HuggingFaceTB/SmolLM2-135M). When set, the report's probes run "
+            "live against the model instead of emitting neutral scores; "
+            "format, mode_collapse, memorization and citation need --dataset, "
+            "and citation only RAFT-shaped rows."
         ),
     ),
     dataset: Optional[str] = typer.Option(
         None,
         "--dataset",
-        help="Training JSONL for live format / memorization / citation "
-        "probes (must stay under cwd).",
+        help="Training JSONL for live format / mode_collapse / memorization / "
+        "citation probes (must stay under cwd).",
     ),
     holdout: Optional[str] = typer.Option(
         None,
@@ -329,6 +332,14 @@ def diagnose(
             "Without it such a run exits 3."
         ),
     ),
+    require_all_modes: bool = typer.Option(
+        False,
+        "--require-all-modes",
+        help=(
+            "With --evidence: a mode missing from the file is NOT_RUN instead of a "
+            "neutral OK, so the run exits 3 unless --allow-not-run (#1525)."
+        ),
+    ),
     shuffle_seed: Optional[int] = typer.Option(
         None,
         "--shuffle-seed",
@@ -338,9 +349,9 @@ def diagnose(
         ),
     ),
 ) -> None:
-    """Compute a 6-mode FailureReport for a completed run.
+    """Compute a 7-mode FailureReport for a completed run.
 
-    With ``--base-model`` the six probes run LIVE against the loaded model
+    With ``--base-model`` the report's probes run LIVE against the loaded model
     (+ optional ``--adapter`` LoRA path, ``--dataset``, ``--holdout``, ``--tokenizer``).
     Without it, scores come from ``--evidence`` JSON or default to neutral OK.
     """
@@ -348,6 +359,13 @@ def diagnose(
         raise typer.BadParameter("run_id must be a non-empty string")
     if "\x00" in run_id or len(run_id) > 512:
         raise typer.BadParameter("run_id has a null byte or is too long")
+
+    if require_all_modes and (not evidence_path or base_model is not None):
+        console.print(
+            "[red]Error:[/] --require-all-modes only applies to --evidence runs "
+            "(not with --base-model)."
+        )
+        raise typer.Exit(code=EXIT_USAGE_ERROR)
 
     # v0.71.17 #254 — validate the citation style up front (a typo surfaces
     # before any model load). Reuses the closed allowlist validator.
@@ -423,9 +441,10 @@ def diagnose(
                 raise typer.Exit(code=1)
             extras[key_s[:256]] = value_s[:256]
 
-    # Fill missing modes with neutral OK + advisory.
-    for mode in FAILURE_MODES:
-        scores.setdefault(mode, neutral_score(mode, "no evidence"))
+    # Fill missing modes with neutral OK + advisory (NOT_RUN with --require-all-modes).
+    if not require_all_modes:
+        for mode in FAILURE_MODES:
+            scores.setdefault(mode, neutral_score(mode, "no evidence"))
 
     report = build_report(
         run_id=run_id,
@@ -434,6 +453,7 @@ def diagnose(
         scores=scores,
         soup_version=__version__,
         extras=extras,
+        missing_as_not_run=require_all_modes,
     )
     _emit_report(report, output=output, badge=badge, attach_to_registry=attach_to_registry)
     _exit_for(report, allow_not_run)
