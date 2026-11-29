@@ -634,6 +634,17 @@ sent afterwards, and so is a request to a model whose generation config sets bea
 `"stream": true` follows the same rules (see [Anthropic Messages Endpoint](#anthropic-messages-endpoint)).
 Use `--backend vllm` for token streaming with speculative decoding.
 
+When serving a LoRA adapter with `--backend vllm`, Soup uses the `hub_commit`
+in the adapter's `soup_run.json` if its base ID matches the selected Hugging Face
+base and `adapter_config.json` has no conflicting revision. The commit pins
+the engine's model and tokenizer and Soup's base-tokenizer
+fallback for chat templates. An adapter-local tokenizer still has priority for
+the chat template. For an older adapter with no matching recorded commit, a local
+base, a different `--base` override, or a ModelScope base, startup reports the
+base revision as unknown and uses the existing loaders.
+If vLLM cannot load the recorded commit, server startup fails without retrying
+at the current Hub revision. Cache that exact commit before serving offline.
+
 Compatible with OpenAI SDK:
 ```python
 from openai import OpenAI
@@ -1156,7 +1167,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 184 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 185 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 - **Export & Deploy** — export fine-tuned models or LoRA adapters to GGUF and register them directly with local Ollama, with first-reply verification
@@ -1166,7 +1177,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (184 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (185 recipes), config schema API for dynamic form generation
 - **Export to Ollama** — UI deployment flow to convert models/adapters to GGUF, register them with Ollama, and test first reply
 
 Gradient norm is nullable: backends or steps that do not report it store and

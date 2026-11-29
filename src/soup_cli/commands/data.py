@@ -244,9 +244,11 @@ def _validate_data(
             ))
 
     load_issues = SkippedRows()
+    row_numbers: list[int] = []
     try:
         data = load_raw_data(
             file_path, issues=load_issues, diagnostics=output if preview else None,
+            row_numbers=row_numbers,
         )
     except (OSError, ValueError, ImportError, CsvError) as exc:
         if not preview:
@@ -284,7 +286,7 @@ def _validate_data(
                 fix="Supply the correct explicit format and check the file.",
             ), warnings=warnings)
 
-    result = validate_and_stats(data, expected_format=fmt)
+    result = validate_and_stats(data, expected_format=fmt, row_numbers=row_numbers or None)
     if preview and result["issues"] and (data or not skipped):
         warnings.append(ResultReason(
             code="soup.data.validation_warnings",
@@ -691,10 +693,15 @@ def filter_data(
     ),
     perplexity: float = typer.Option(
         None, "--perplexity", "--ppl",
+        min=0.0,
+        callback=refuse_nan,
         help="Max perplexity threshold (rows above this are removed)",
     ),
     coherence: float = typer.Option(
         None, "--coherence", "--min-coherence",
+        min=0.0,
+        max=1.0,
+        callback=refuse_nan,
         help="Min coherence threshold 0.0-1.0 (rows below this are removed)",
     ),
     perplexity_model: str = typer.Option(
@@ -733,15 +740,44 @@ def filter_data(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
+    # A null value counts as missing, so a field that is null in every row
+    # is refused too, before any scorer (or the perplexity model) loads.
+    if field and not any(row.get(field) is not None for row in data):
+        console.print(
+            f"--field {field!r} is absent from every row; "
+            "choose a field present in the dataset.",
+            markup=False, highlight=False, emoji=False,
+        )
+        raise typer.Exit(1)
+
     console.print(f"[dim]Scoring {len(data)} rows...[/]")
 
-    # Extract texts for scoring
+    # A row without --field (or with a null there) is not scored on its
+    # other fields: it is left out, counted, and named in a warning (#3437).
+    scored_idx = [
+        idx for idx, row in enumerate(data)
+        if not field or row.get(field) is not None
+    ]
+    missing = len(data) - len(scored_idx)
     texts = []
-    for row in data:
-        if field and field in row:
+    for idx in scored_idx:
+        row = data[idx]
+        if field:
             texts.append(str(row[field]))
         else:
             texts.append(" ".join(str(v) for v in row.values() if v))
+    if missing:
+        fate = "their scores are null" if score_only else "they are not in the output"
+        console.print(
+            f"{missing} of {len(data)} rows have no {field!r} and were not scored; {fate}.",
+            style="yellow", markup=False, highlight=False, emoji=False,
+        )
+
+    def _by_row(scores: list[float]) -> list[Optional[float]]:
+        out: list[Optional[float]] = [None] * len(data)
+        for idx, score in zip(scored_idx, scores):
+            out[idx] = score
+        return out
 
     # Compute coherence scores (lightweight, always computed)
     from soup_cli.utils.quality import compute_coherence_score
@@ -765,14 +801,18 @@ def filter_data(
             )
             raise typer.Exit(1) from None
 
+    coherence_by_row = _by_row(coherence_scores)
+    perplexity_by_row = None if perplexity_scores is None else _by_row(perplexity_scores)
+
     if score_only:
         # Add scores to each row and write output
         scored_data = []
         for idx, row in enumerate(data):
             scored_row = dict(row)
-            scored_row["_coherence_score"] = coherence_scores[idx]
-            if perplexity_scores is not None:
-                scored_row["_perplexity_score"] = round(perplexity_scores[idx], 2)
+            scored_row["_coherence_score"] = coherence_by_row[idx]
+            if perplexity_by_row is not None:
+                ppl = perplexity_by_row[idx]
+                scored_row["_perplexity_score"] = None if ppl is None else round(ppl, 2)
             scored_data.append(scored_row)
 
         if output is None:
@@ -794,11 +834,13 @@ def filter_data(
     kept = []
     removed = []
     for idx, row in enumerate(data):
-        remove = False
-        if perplexity is not None and perplexity_scores is not None:
-            if perplexity_scores[idx] > perplexity:
+        remove = coherence_by_row[idx] is None  # not scored: no --field value
+        if perplexity is not None and perplexity_by_row is not None:
+            ppl = perplexity_by_row[idx]
+            if ppl is not None and ppl > perplexity:
                 remove = True
-        if coherence is not None and coherence_scores[idx] < coherence:
+        coh = coherence_by_row[idx]
+        if coherence is not None and coh is not None and coh < coherence:
             remove = True
 
         if remove:
@@ -816,15 +858,20 @@ def filter_data(
         raise typer.Exit(1)
     _write_jsonl(out_path, kept)
 
+    unscored = ""
+    if missing:
+        verb = "has" if missing == 1 else "have"
+        unscored = f"; {missing} {verb} no {for_terminal(repr(field))}"
     console.print(
         f"[green]Filter complete:[/] {len(data)} -> {len(kept)} rows "
-        f"([red]-{len(removed)}[/] removed)\n"
+        f"([red]-{len(removed)}[/] removed{unscored})\n"
         f"Output: [bold]{for_terminal(out_path)}[/]"
     )
-    if perplexity is not None and perplexity_scores is not None:
+    # Averages are over the scored rows only.
+    if perplexity is not None and perplexity_scores:
         avg_ppl = sum(perplexity_scores) / len(perplexity_scores)
         console.print(f"Avg perplexity: [bold]{avg_ppl:.1f}[/] (threshold: {perplexity})")
-    if coherence is not None:
+    if coherence is not None and coherence_scores:
         avg_coh = sum(coherence_scores) / len(coherence_scores)
         console.print(f"Avg coherence:  [bold]{avg_coh:.3f}[/] (threshold: {coherence})")
 
@@ -1345,6 +1392,18 @@ def split_data(
         output_msg += f"\n  Test:  {len(test_data)} -> [bold]{for_terminal(test_path)}[/]"
 
     console.print(output_msg)
+
+    # A split file this run did not write may be left from an earlier run,
+    # and its rows can now be in the train file. Name it; never delete it.
+    for split_rows, suffix in ((val_data, "val"), (test_data, "test")):
+        leftover = parent / f"{stem}_{suffix}.jsonl"
+        if not split_rows and leftover.exists():
+            console.print(
+                f"[yellow]Warning: {for_terminal(leftover)} is from an earlier run "
+                "and was not updated by this one; it may hold rows that are now in "
+                f"{for_terminal(train_path)}. Move or delete it before using it as "
+                "a held-out set.[/]"
+            )
 
 
 def _random_split(
@@ -2468,7 +2527,7 @@ def from_traces_cmd(
         trace_iter = parse_soup_serve(str(logs_path))
     else:
         if logs_path.is_file():
-            with logs_path.open("r", encoding="utf-8") as fh:
+            with logs_path.open("r", encoding="utf-8-sig") as fh:
                 for line_no, line in enumerate(fh, start=1):
                     if line_no > max_trace_lines:
                         console.print(
@@ -5003,20 +5062,41 @@ def leakage(
     evaluation: str = typer.Option(..., "--eval", help="Evaluation JSONL under cwd."),
     samples: int = typer.Option(5, "--samples", min=0, max=20, help="Maximum example pairs."),
     as_json: bool = typer.Option(False, "--json", help="Print a machine-readable JSON report."),
+    near_duplicates: bool = typer.Option(
+        False, "--near-duplicates",
+        help="Look for lexical near-duplicates with the optional data extra.",
+    ),
+    threshold: Optional[str] = typer.Option(
+        None, "--threshold", metavar="FLOAT",
+        help="Minimum Jaccard score, greater than 0 and at most 1 (default 0.8).",
+    ),
+    permutations: Optional[str] = typer.Option(
+        None, "--permutations", metavar="INT",
+        help="MinHash permutations, 16 to 256 (default 128).",
+    ),
+    seed: Optional[str] = typer.Option(
+        None, "--seed", metavar="INT", help="MinHash seed, 0 to 4294967295 (default 1).",
+    ),
 ):
     """Check input-text overlap without writing datasets.
 
     Exit 0 when clean, 2 on overlap and 3 on unusable input.
     """
-    from soup_cli.utils.data_leakage import check_leakage
+    from soup_cli.utils.data_leakage import NearDuplicateOptions, check_leakage, load_near_rows
     from soup_cli.utils.data_score import load_jsonl_rows
 
     try:
-        report = check_leakage(
-            load_jsonl_rows(train, strict=True),
-            load_jsonl_rows(evaluation, strict=True),
-            samples=samples,
-        )
+        if near_duplicates:
+            near = NearDuplicateOptions.from_cli(threshold, permutations, seed)
+            train_rows = load_near_rows(train, "--train")
+            eval_rows = load_near_rows(evaluation, "--eval")
+        else:
+            if any(value is not None for value in (threshold, permutations, seed)):
+                raise ValueError("--threshold, --permutations and --seed require --near-duplicates")
+            near = None
+            train_rows = load_jsonl_rows(train, strict=True)
+            eval_rows = load_jsonl_rows(evaluation, strict=True)
+        report = check_leakage(train_rows, eval_rows, samples=samples, near=near)
     except (TypeError, ValueError, OSError) as error:
         console.print(f"[red]Leakage input error: {for_terminal(error)}[/]", emoji=False)
         raise typer.Exit(EXIT_USAGE_ERROR) from error
@@ -5031,10 +5111,13 @@ def leakage(
         table.add_row("Eval records", str(report["eval_rows"]))
         table.add_row("Matched eval records", str(report["overlap_eval_rows"]))
         table.add_row("Overlap", f"{report['overlap_percent']:.2f}%")
+        if near is not None:
+            table.add_row("Matching", f"Exact + lexical, Jaccard ≥ {near.threshold:g}")
         console.print(table)
         for pair in report["samples"]:
+            match = f" ({pair['method']}, score {pair['score']:.3f})" if near is not None else ""
             console.print(
-                f"Train record {pair['train_row']} / eval record {pair['eval_row']}: "
+                f"Train record {pair['train_row']} / eval record {pair['eval_row']}{match}: "
                 f"{for_terminal(pair['prompt_preview'])}", emoji=False,
             )
     if report["overlap_eval_rows"]:
