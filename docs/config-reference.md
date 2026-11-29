@@ -396,12 +396,12 @@ Sections:
 
 | Key | Type | Default | Constraints | Description |
 |---|---|---|---|---|
-| `training.lora_layers.method` | `str` | **required** | one of `"fixed"`, `"random"`, `"grad"`, `"angular"`, `"lisa"`, `"progressive"` |  |
-| `training.lora_layers.layers` | `list[int] \| null` | `null` |  |  |
-| `training.lora_layers.k` | `int \| null` | `null` | `>= 1` |  |
-| `training.lora_layers.probe_rows` | `int \| null` | `null` | `>= 1` |  |
-| `training.lora_layers.interval_steps` | `int \| null` | `null` | `>= 1` |  |
-| `training.lora_layers.seed` | `int \| null` | `null` | `>= 0` |  |
+| `training.lora_layers.method` | `str` | **required** | one of `"fixed"`, `"random"`, `"grad"`, `"angular"`, `"lisa"`, `"progressive"` | How trainable decoder layers are chosen: fixed (the listed layers), random (k layers drawn once), grad or angular (top k by probe score), lisa (k layers re-drawn every interval_steps), or progressive (freeze the bottom layers on a schedule or by the norm-change rule). |
+| `training.lora_layers.layers` | `list[int] \| null` | `null` |  | Zero-based decoder layer indices to train; required for method='fixed'. |
+| `training.lora_layers.k` | `int \| null` | `null` | `>= 1` | Decoder layers to train; required for random, grad, angular and lisa. |
+| `training.lora_layers.probe_rows` | `int \| null` | `null` | `>= 1` | Prepared training rows the grad and angular probes use; unset uses 64. |
+| `training.lora_layers.interval_steps` | `int \| null` | `null` | `>= 1` | Optimizer steps between lisa re-draws or progressive rule windows; unset uses 20. |
+| `training.lora_layers.seed` | `int \| null` | `null` | `>= 0` | Seed of the random generator that draws trainable layers; unset uses 0. |
 | `training.lora_layers.freeze_step` | `int \| null` | `null` | `>= 1` | Scheduled optimizer step after which the bottom freezes. |
 | `training.lora_layers.freeze_below` | `int \| null` | `null` | `>= 1`, `<= 1024` | Freeze adapted layer indices below this cutoff. |
 | `training.lora_layers.freeze_threshold` | `float \| null` | `null` | `> 0.0`, `< 1.0` | Relative norm change allowed by the rule (0.10). |
