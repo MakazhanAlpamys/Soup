@@ -830,33 +830,42 @@ def test_actual_public_training_and_sweep_dispatch(native, local_base, tmp_path,
     cfg.experiment_name = "tracking-name"
     path = tmp_path / "config.yaml"
     path.write_text(yaml.safe_dump(cfg.model_dump(mode="json")))
+    output_root = tmp_path / "output"
     if entry == "train":
         command = [sys.executable, "-m", "soup_cli", "train", "--config", str(path), "--yes"]
-        output = tmp_path / "output"
+        outputs = [output_root]
     else:
         command = [sys.executable, "-c", (
-            "import json,sys; from pathlib import Path; "
-            "from soup_cli.config.loader import load_config; "
-            "from soup_cli.commands.sweep import _run_single; "
-            "r=_run_single(load_config(Path(sys.argv[1])),{'lr':.005},'native',"
-            "Path(sys.argv[1])); "
-            "assert r['total_steps'] > 0; "
-            "assert not any(x in sys.modules for x in ('torch','peft','trl')); "
-            "print(json.dumps({'steps':r['total_steps'],'output':r['output_dir']}))"
-        ), str(path)]
-        output = tmp_path / "output" / "native"
+            "import sys; from soup_cli.cli import app; "
+            "app(standalone_mode=False); "
+            "assert not any(x in sys.modules for x in ('torch','peft','trl'))"
+        ), "sweep", "--config", str(path), "--param", "lr=0.005,0.01", "--name", "native", "--yes"]
+        outputs = [output_root / "native_1", output_root / "native_2"]
     result = subprocess.run(command, cwd=tmp_path, text=True, capture_output=True, timeout=90,
                             env={**os.environ, "HF_HUB_OFFLINE": "1", "TRANSFORMERS_OFFLINE": "1",
                                  "PYTHONPATH": str(Path(__file__).parents[1] / "src")})
     assert result.returncode == 0, result.stdout + result.stderr
-    loaded = load_embedding_encoder(output)
-    assert loaded.metadata["completed_updates"] > 0
-    assert encode_texts(loaded, ["a", "b c"]).shape == (2, 8)
+    encoders = [load_embedding_encoder(output) for output in outputs]
+    for encoder in encoders:
+        assert encoder.metadata["completed_updates"] > 0
+        assert encode_texts(encoder, ["a", "b c"]).shape == (2, 8)
     if entry == "train":
         assert "load_embedding_encoder / encode_texts" in result.stdout
         assert "Quick test:" not in result.stdout
         assert "Push to HF:" not in result.stdout
         assert "Export GGUF:" not in result.stdout
+    else:
+        from soup_cli.experiment.tracker import ExperimentTracker
+
+        run_ids = [json.loads((output / "soup_run.json").read_text())["run_id"]
+                   for output in outputs]
+        assert len(set(run_ids)) == 2
+        tracker = ExperimentTracker()
+        for output, run_id in zip(outputs, run_ids):
+            tracked = tracker.get_run(run_id)
+            assert tracked is not None and tracked["status"] == "completed"
+            assert Path(tracked["output_dir"]) == output
+        assert [encoder.metadata["training"]["peak_lr"] for encoder in encoders] == [0.005, 0.01]
 
 
 @pytest.mark.parametrize("damage", ["wrong-base", "adapter-bytes", "tokenizer-bytes",
