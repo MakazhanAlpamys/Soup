@@ -1355,12 +1355,37 @@ class LoraLayersConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    method: Literal["fixed", "random", "grad", "angular", "lisa"]
-    layers: Optional[List[int]] = None
-    k: Optional[int] = Field(default=None, ge=1)
-    probe_rows: Optional[int] = Field(default=None, ge=1)
-    interval_steps: Optional[int] = Field(default=None, ge=1)
-    seed: Optional[int] = Field(default=None, ge=0)
+    method: Literal["fixed", "random", "grad", "angular", "lisa"] = Field(
+        description=(
+            "How trainable decoder layers are chosen: fixed (the listed layers), random "
+            "(k layers drawn once), grad or angular (top k by probe score), or lisa (k layers "
+            "re-drawn every interval_steps)."
+        ),
+    )
+    layers: Optional[List[int]] = Field(
+        default=None,
+        description="Zero-based decoder layer indices to train; required for method='fixed'.",
+    )
+    k: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Number of decoder layers to train; required for every method except fixed.",
+    )
+    probe_rows: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Prepared training rows the grad and angular probes use; unset uses 64.",
+    )
+    interval_steps: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description="Optimizer steps between lisa re-draws; unset uses 20.",
+    )
+    seed: Optional[int] = Field(
+        default=None,
+        ge=0,
+        description="Seed of the random generator that draws trainable layers; unset uses 0.",
+    )
 
     @field_validator("k", "probe_rows", "interval_steps", "seed", mode="before")
     @classmethod
