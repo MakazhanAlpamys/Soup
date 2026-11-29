@@ -49,4 +49,4 @@ The accepted fresh-process run superseded the short-warmup and interrupted slow-
 
 Dropout was zero and optimization was outside the benchmark. Only the final output and gradients of each timed arm were checked. The allocation figures exclude driver overhead, and the fixtures do not measure full-model training, NF4 timing or task quality.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/b2923981b7cb938852999459b19c968e5fbeb37f/benchmarks/evidence/d2-rtx3090-20261013
+Evidence: benchmarks/evidence/fast-lora-dense-timing-rtx3090-2026-10-13/ (source commit b2923981b7cb)

@@ -53,4 +53,4 @@ The CUDA-event pass superseded the first synchronized profile, which missed the 
 
 The repeat rule requested a fifth block on every host. The four observed blocks per host are descriptive, with unknown power and stall validity checks. CPU, GPU and transfer bandwidth varied together, and the earlier 72.3 tok/s GA result was not reproduced. Loss was outside the qualification criteria. Disk, spill and quality were unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/l2l-ticket10
+Evidence: benchmarks/evidence/l2l-accumulation-host-spread-rtx3090-2026-10-27/ (source commit 96df4325d422)

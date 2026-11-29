@@ -42,6 +42,6 @@ The recorded arm values are `peft`, `soup`, `nora-control`, `nora`, `liger` and 
 
 ## 4. Superseded runs and limits
 
-No measured arm was superseded. The two hardware requests both yielded T4s, so the planned BF16 calibration remains open. The medians are single-calibration observations without paired timing repeats or a supervisor. The numerical gate stopped the full campaign before convergence training or validation/test scoring. Exact match and F1 remain unmeasured. The evidence retains snapshot digests and per-update records. Full tensor files are outside the public bundle.
+No measured arm was superseded. The two hardware requests both yielded T4s, so the planned BF16 calibration remains open. The medians are single-calibration observations without paired timing repeats or a supervisor. The numerical gate stopped the full campaign before convergence training or validation/test scoring. Exact-match and F-score metrics remain unmeasured. The evidence retains snapshot digests and per-update records. Full tensor files are outside the public bundle.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/d2-squad-fp16-20261110
+Evidence: benchmarks/evidence/resident-squad-fp16-calibration-t4-2026-11-10/ (source commit 96df4325d422)

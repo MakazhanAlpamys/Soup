@@ -1,0 +1,28 @@
+{
+  "format": "d2-quality-model-v1",
+  "smoke": false,
+  "rank": 16,
+  "dtype": "float16",
+  "seeds": [
+    792
+  ],
+  "files": {
+    "seed-792.safetensors": "43490e8e861e6cefd95947c8df02d8bce0fd932eda2d7604b209bcb5e4022585",
+    "base-hashes.json": "3fbfb329270915d6a3914768677bb8c8cd9e6a4b7136df78de25903205828b79",
+    "base/generation_config.json": "a07e5d97b81abd9a323d37546bf154371943afd743350e1efa2773e2e6f925f2",
+    "base/special_tokens_map.json": "82d96d7a9e6ced037f12394b7ea6a5b02e6ca87e0d11edaa8d60d9be857ce7db",
+    "base/config.json": "6b802041034e0030078268b4919a1675770f8d2502a1dc793311bd16da414397",
+    "base/tokenizer.json": "bcd04f0eadf90287bd26e1a183ac487d8a141b09b06aecb7725bbdd343640f2e",
+    "base/tokenizer_config.json": "7b41ba7d0eb91e77914ca3dafde559ea3e19878769b7e68409e89bed5222e77a",
+    "base/tokenizer.model": "9e556afd44213b6bd1be2b850ebbbd98f5481437a8021afaf58ee7fb1818d347",
+    "base/model.safetensors": "30b53e1e9697f742d67fed7ac94efabfc664786a596f7b0fd5764a32727d1b64"
+  },
+  "environment": {
+    "torch": "2.11.0+cu130",
+    "transformers": "5.17.0",
+    "peft": "0.20.0",
+    "safetensors": "0.8.0",
+    "liger-kernel": "0.8.4",
+    "unsloth": "2026.10.4"
+  }
+}

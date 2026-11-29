@@ -41,4 +41,4 @@ The follow-up superseded the first probe for tolerance and path accounting. The 
 
 The BF16 floor changes the attention backend within GA and leaves the projection-path difference unisolated. These synthetic runs establish a finite arithmetic tolerance, with quality and training on real data unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/l2l-mistral7b-a3-vast-rtx3060-ticket07
+Evidence: benchmarks/evidence/l2l-nf4-arithmetic-rtx3060-2026-10-24/ (source commit 96df4325d422)

@@ -53,4 +53,4 @@ The corrected matrix superseded the pilot's numerical verdict. The pilot replay 
 
 All 240 raw timing arms per dtype in the corrected run failed the peer-process guard. The pilot timing remains descriptive. The operator fixtures leave pretrained-model quality, full-training performance and standalone memory savings unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/b2923981b7cb938852999459b19c968e5fbeb37f/benchmarks/evidence/d2-rtx3090-20261012-v7
+Evidence: benchmarks/evidence/fast-lora-nf4-operators-rtx3090-2026-10-12/ (source commit b2923981b7cb)

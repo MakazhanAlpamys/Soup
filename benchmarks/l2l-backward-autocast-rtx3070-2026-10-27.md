@@ -48,4 +48,4 @@ The corrected imports superseded the first MPS run, which loaded a different che
 
 The CUDA repeat recorded 165.2 tok/s for GA and 153.0 tok/s for layer-major execution, a difference of 12.2 tok/s (95% interval 10.7 to 13.7). All 20 runs had unknown power and stall validity checks, so these rates are descriptive. Later parameter tensors, quality and the corrected RTX 3090 trajectory remain unverified. The public snapshot retains comparison receipts and hashes in place of the full CUDA tensor files.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/l2l-ticket08-loss-divergence
+Evidence: benchmarks/evidence/l2l-backward-autocast-rtx3070-2026-10-27/ (source commit 96df4325d422)

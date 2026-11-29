@@ -47,4 +47,4 @@ The five-block repeat supersedes the original GA versus early-capture timing for
 
 The effect applies to zero-dropout capture. Bucket padding was dropped after the loss and activation-store changes. Its noise floor was unmeasured. The recipe leaves task quality, disk streaming and spill unmeasured.
 
-Evidence: https://github.com/SoupTeam/soup-rnd/tree/96df4325d422397384d21bb21d492843c67fb84e/benchmarks/results/l2l-capture-ticket09
+Evidence: benchmarks/evidence/l2l-layer-call-capture-rtx3090-2026-10-27/ (source commit 96df4325d422)
