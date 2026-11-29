@@ -124,8 +124,11 @@ def require_arms(arms: list[str]) -> None:
         if problem := schema_problem(arm, TrainingConfig.model_fields):
             raise ValueError(problem)
     try:
+        # l2l_step is not on main yet, so its first-party status would flip the sort order.
+        # isort: off
         from soup_cli.utils.l2l_step import L2LStep
         from soup_cli.utils.layer_stream_runtime import build_streamed_model
+        # isort: on
     except ModuleNotFoundError as exc:
         if exc.name == "soup_cli.utils.l2l_step":
             raise ValueError("This Soup checkout does not provide L2LStep.") from exc
@@ -533,12 +536,15 @@ def run_one(args: argparse.Namespace) -> Row:
     if args.kind != "speed":
         os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
+    # l2l_step is not on main yet, so its first-party status would flip the sort order.
+    # isort: off
     import torch
     from peft import LoraConfig, TaskType
     from transformers import AutoTokenizer
 
     from soup_cli.utils.l2l_activations import ActivationStore
     from soup_cli.utils.l2l_step import L2LStep, capture_layer_call, label_tokens
+    # isort: on
     from soup_cli.utils.layer_shard import read_shard_index
     from soup_cli.utils.layer_stream_runtime import build_streamed_model
 

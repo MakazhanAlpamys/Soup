@@ -14,6 +14,11 @@ from benchmarks.harness import mbr_campaign_analyze as analysis
 from benchmarks.harness import mbr_measure as measure
 
 
+def _plain(text: str) -> str:
+    """Drop Rich styling (ANSI escapes) and collapse whitespace before matching output."""
+    return " ".join(" ".join(line.plain for line in AnsiDecoder().decode(text)).split())
+
+
 def test_main_refuses_missing_mbr_before_touching_inputs_or_output(tmp_path, capsys, monkeypatch):
     from soup_cli.config import schema
 
@@ -39,7 +44,7 @@ def test_main_refuses_missing_mbr_before_touching_inputs_or_output(tmp_path, cap
         )
         == 2
     )
-    output = "\n".join(line.plain for line in AnsiDecoder().decode(capsys.readouterr().err))
+    output = _plain(capsys.readouterr().err)
     assert "ordered requires training.l2l, which is absent from this Soup checkout." in output
     assert not out.exists()
 
@@ -52,7 +57,7 @@ def test_gate_refusal_starts_no_child(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(campaign, "run_process", refused)
     args = SimpleNamespace(gate=["health-check"], timeout=2)
     assert campaign.sweep(args, measure.speed_plan(blocks=1), tmp_path) is False
-    output = "\n".join(line.plain for line in AnsiDecoder().decode(capsys.readouterr().err))
+    output = _plain(capsys.readouterr().err)
     assert "Health gate refused run 1 (exit 1)." in output
     assert not (tmp_path / "rows.jsonl").exists()
 
