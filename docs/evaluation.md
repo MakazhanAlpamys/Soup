@@ -1547,7 +1547,8 @@ Every field is validated on read: an unknown key, a wrong type or a score outsid
 [0, 1] (including an integer too large for a float) is refused with a message naming
 the key and the type found. The ledger, control files and `--output` must stay under
 the working directory and not be symlinks, the ledger is capped at 4 MiB, 1000 tasks and
-1000 versions, and `--output` may not be the ledger or a control file.
+1000 versions, and `--output` may not alias the ledger, a control file, the
+`--config` file or a local `--adapter` file.
 
 **Two runs at once.** A run takes minutes. Right before `--record` writes, the ledger
 is read again; if it changed since this run read it (another run recorded a version),
