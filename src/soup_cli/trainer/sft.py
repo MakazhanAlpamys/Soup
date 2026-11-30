@@ -2855,7 +2855,10 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             if l2l_recipe is not None:
                 write_run_recipe(self._output_dir, l2l_recipe)
             use_frozen_prefix_cache = getattr(tcfg, "frozen_prefix_cache", False)
-            if use_frozen_prefix_cache:
+            if use_frozen_prefix_cache and tcfg.stream_layers and layer_select is not None:
+                train_ctx.callback(layer_select.close_prefix_cache)
+            resident_prefix_cache = use_frozen_prefix_cache and not tcfg.stream_layers
+            if resident_prefix_cache:
                 from soup_cli.utils.frozen_prefix_forward import frozen_prefix_session
 
                 # The cache is keyed per batch: with a larger batch the data order
@@ -2930,7 +2933,7 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
                 manual_save_context(self.trainer),
             ):
                 self.trainer.train(resume_from_checkpoint=resume_from_checkpoint)
-            if use_frozen_prefix_cache:
+            if resident_prefix_cache:
                 lookups = prefix_runner.hits + prefix_runner.misses
                 console.print(
                     "[green]Frozen-prefix cache:[/] "
