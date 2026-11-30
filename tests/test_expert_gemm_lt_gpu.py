@@ -10,6 +10,21 @@ def _bits(tensor):
     return tensor.contiguous().view(torch.int32 if tensor.dtype == torch.float32 else torch.int16)
 
 
+def _require_build_tools():
+    """Skip only when a build tool is absent; a failed compile still fails the test."""
+    from torch.utils import cpp_extension
+
+    from soup_cli.utils.expert_gemm_lt import _build_spec
+
+    absent = ("no C++ compiler found", "Ninja is required", "nvcc was not found")
+    try:
+        _build_spec(cpp_extension, str(torch.version.cuda), kernels=True)
+    except RuntimeError as exc:
+        if str(exc) in absent:
+            pytest.skip(f"lt_fused needs a local CUDA build: {exc}")
+        raise
+
+
 @pytest.fixture
 def runtime():
     from soup_cli.utils.expert_gemm_lt import FusedExpert, check_supported
@@ -19,6 +34,7 @@ def runtime():
     if torch.__version__.split(".")[:2] != ["2", "14"]:
         pytest.skip("lt_fused needs PyTorch 2.14.x")
     check_supported("cuda")
+    _require_build_tools()
     return FusedExpert("cuda", strict=True)
 
 
