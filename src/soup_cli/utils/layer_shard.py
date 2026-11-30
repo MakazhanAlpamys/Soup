@@ -638,6 +638,8 @@ def contained_leaf(root: str, name: str) -> str:
     ``name`` must be a bare file name. The check is on the RESOLVED leaf (``realpath`` of the
     file, then ``commonpath`` against the resolved root), not on its directory, so a shard
     that is a symlink to a file outside the store is refused too.
+    Callers do not treat the refusal as a cache miss: re-sharding would replace a link the
+    user made, so the run stops instead.
     """
     if (
         not isinstance(name, str)
@@ -653,7 +655,10 @@ def contained_leaf(root: str, name: str) -> str:
     except ValueError:  # different drives on Windows
         inside = False
     if not inside or real_leaf == real_root:
-        raise ValueError(f"shard file {name!r} resolves outside the store root {root!r}")
+        raise ValueError(
+            f"shard file {name!r} resolves outside the store root {root!r}: nothing was read or "
+            "rewritten. Move the file into the store, or delete the link to re-shard it."
+        )
     return path
 
 
