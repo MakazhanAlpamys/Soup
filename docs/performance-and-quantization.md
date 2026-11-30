@@ -1252,6 +1252,20 @@ on: the measurement stays the authority there and the dense arm is left to it (a
 then points at this arm). The choice is made by the pre-flight every streamed trainer shares (SFT,
 DPO, KTO, ORPO, SimPO, BCO and IPO); only `stream_vram_probe` is SFT-only.
 
+**Cut Cross-Entropy under streaming.** `use_cut_ce: true` with `stream_layers: true` (task
+`sft`) replaces the loss by `cut_cross_entropy.linear_cross_entropy` on the hidden states and
+the streamed output head; the logits are never built. It runs through the same hook as
+`stream_loss_chunk`, so it returns no logits and the `entropy` and `mean_token_accuracy`
+columns are not logged, and the rewind log is off for the run (the kernel returns no per-token
+losses; a notice says so). The pre-flight charges one chunk of logits. The kernel needs the
+`cut_cross_entropy` package and a card its Triton kernel supports; it is not exercised on CPU.
+Use `stream_loss_chunk` where it does not run.
+
+**With `training.l2l`.** The L2L window's head runs the same chunked loss when
+`stream_loss_chunk` is set (the forward hook is not installed there, because the window does
+not go through the model's forward). The step equals gradient accumulation with the chunked
+loss, bit for bit on CPU.
+
 **Refused.** At config load, as listed under "Rejected at config load" below: without
 `stream_layers`, for a task other than `sft`, with `data.format: raft`, and beside
 `use_cut_ce`. When the model is built, with the reason: a trainable output head, a model
@@ -1359,7 +1373,7 @@ establish CPU correctness, not CUDA performance or memory measurements.
 - `lora.use_dora` / `lora.use_vera` / `lora.init_strategy` other than `random` → these initialise from the real base weight, which is on the meta device under streaming
 - `moe_expert_quant` → expert quantization runs only in the resident model-construction path and would otherwise be silently ignored
 - `unfrozen_parameters`, `lisa_enabled`, `packing`, `multipack`, `use_fsdp2_compile`, `train_router_only`, `expand_layers` → each independently rewrites or re-freezes the same layers
-- `use_cut_ce` is refused with `stream_layers` (#1206): streamed setup does not install the resident CCE patch. Disable CCE to stream with the conservative full-logits budget, or disable streaming to use resident CCE. A tiny local streamed Llama was exercised through sharding, forward/loss and backward on CPU; this is no CUDA memory measurement.
+- `use_cut_ce` with `stream_layers` runs Cut Cross-Entropy on the streamed output head instead of the resident patch (see "Cut Cross-Entropy under streaming" above). It is `task: sft` only and refused beside `data.format: raft`, `training.l2l` and `stream_loss_chunk`
 - `use_flash_attn` → **not reached at all** under streaming (#1692): it is handed to `from_pretrained` as `attn_implementation` by the *resident* setup, and a streamed model is built by `from_config` with no attention argument. It is refused rather than dropped. On every task outside `{sft, tts}` it is already refused at config load (#806). `use_liger` is accepted under streaming on Llama text SFT only; see [Liger inside streamed SFT](#liger-inside-streamed-sft-experimental).
 - `stream_source` / `stream_ngram_source` / `stream_buffers` / `stream_read_ahead` / `stream_vram_override` / `stream_vram_probe` / `stream_nf4_scale_cache` / `stream_recompute` / `stream_resident_layers` / `stream_ram_cache_mb` / `stream_cache_profile` / `stream_cache_profile_mode` / `stream_partial_ram` / `stream_expert_layout` / `stream_disk_kind` / `stream_pin` / `stream_loss_chunk` set while `stream_layers: false` → a footgun, refused
 - `stream_expert_layout: per_expert` with `moe_lora` → refused: a routed expert streamed one at a time has nowhere to keep an adapter. On a base that is not `model_type: deepseek_v3` → refused at setup, before the weights are resolved
@@ -1377,7 +1391,7 @@ establish CPU correctness, not CUDA performance or memory measurements.
 - more than 8 distinct layer shapes in one shard index → refused. Staging is allocated per shape and a shape with one member takes a full slot at any depth, so an index whose every layer differed would hold most of the model in staging at once — page-locked when the box allows it and `stream_pin` is not false, a loud pageable fallback otherwise, and a refusal only under `stream_pin: true` on a CUDA target — which is what the disk tier exists to avoid. A real model has one to three
 - `stream_vram_probe` on any task other than `sft` → the probe runs a plain causal-LM step, which *is* the SFT step but is not a preference loss. Measured at one matching shape it is conservative there too (6.02 GB against a real DPO step's 5.30 GB, +13.5%), but one shape is not a validation, so it is not offered for `dpo`/`orpo`/`simpo`/`kto` yet
 - `stream_loss_chunk` on any task other than `sft`, or with `data.format: raft` → the chunked step rebuilds the causal-LM cross-entropy and returns no logits. A preference loss reduces the logits to per-token log-probs instead, and RAFT's weighted loss reads all of them (#1693)
-- `stream_loss_chunk` beside `use_cut_ce` → each replaces how the loss over the logits is computed. Refused before the `use_cut_ce` refusal above, with a message that names both fields (#1693)
+- `stream_loss_chunk` beside `use_cut_ce` → each replaces how the loss over the logits is computed. The message names both fields (#1693)
 - an architecture outside the supported list (llama / qwen2 / qwen3, including qwen3_5_moe text aliases / qwen4_exp text / mistral / gemma / gemma2 / gemma3_text / phi / phi3 / deepseek_v3) → named explicitly. `deepseek_v3` is the DeepSeek-V3 family (MLA attention, routed experts plus a shared expert); a Kimi K2 checkpoint uses the same decoder under `model_type: kimi_k2` and is admitted through the guard in "Kimi K2" above. Under `quantization: 4bit` its attention, shared-expert and dense-MLP projections are NF4 while the routed experts stay at the stream dtype: they are 3-D parameters, not `nn.Linear` modules, so a DeepSeek-V3 layer streams most of its bytes unquantised
 - a Kimi K2 config (`model_type: kimi_k2`) that transformers' DeepSeek-V3 class would compute differently from K2's own code → refused before any weight is resolved, naming every such field and its value (Kimi-K2-Thinking: `quantization_config.quant_method='compressed-tensors'`). The fields, and why each matters, are under "Kimi K2" above
 
@@ -1566,7 +1580,7 @@ L2L using the same GEMM on the same GPU and software stack. Set
 `CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting the process and enable
 `torch.use_deterministic_algorithms(True)` for the rest of the model.
 
-- **Scope.** Llama and Mistral models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU, bf16 or fp32 (not fp16: the step runs backward itself, so the grad scaler would never see the loss). A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l` is refused beside `data.format: raft`, `prefix_tree`, `multipack` and `stream_loss_chunk`, which build their own trainer or loss, and with any task but `sft`.
+- **Scope.** Llama and Mistral models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU, bf16 or fp32 (not fp16: the step runs backward itself, so the grad scaler would never see the loss). A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft`. With `stream_loss_chunk` the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; `use_cut_ce` is refused beside `l2l`.
 - **Automatic window.** For DeepSeek-V3 per-expert SFT on CPU FP32 or CUDA BF16, set
   `l2l_auto_k: true` and leave `l2l_spill_dir` unset. Soup measures host RAM after the weight
   buffers are live and reserves a RAM-only window for activations and routing. Startup fails if

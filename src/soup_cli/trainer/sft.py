@@ -154,6 +154,7 @@ def rewind_skip_reason(
     audio: bool,
     prefix_tree: bool = False,
     l2l: bool = False,
+    cut_ce: bool = False,
 ) -> str:
     """Why this run takes no rewind recorder, in words a user can act on.
 
@@ -176,6 +177,11 @@ def rewind_skip_reason(
         return "audio runs a custom collator"
     if l2l:
         return "L2L runs the layers outside the loss path the recorder wraps"
+    if cut_ce:
+        return (
+            "Cut Cross-Entropy under layer streaming returns neither logits nor "
+            "per-token losses, which the recorder reads"
+        )
     if task != "sft":
         return f"the recorder is SFT-only and this is task {task!r}"
     return "this run does not take the recording trainer path"
@@ -1118,10 +1124,10 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         # TRL's `compute_loss` reads for its metrics. The schema keeps the
         # option to the two branches below that build `sft_cls`.
         sft_cls = SFTTrainer
+        stream_hook = getattr(self, "_stream_loss_chunk_hook", None)
+        cut_ce_hook = stream_hook is not None and getattr(stream_hook, "impl", None) == "cce"
         # ... and so does training.packed_lora (the packed step returns the loss and no logits).
-        chunk_hook = getattr(self, "_stream_loss_chunk_hook", None) or getattr(
-            self, "_packed_lora_hook", None
-        )
+        chunk_hook = stream_hook or getattr(self, "_packed_lora_hook", None)
         if chunk_hook is not None:
             from soup_cli.utils.stream_loss_chunk import (
                 HOOK_ATTR,
@@ -1237,6 +1243,7 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             self.trainer = self._build_l2l_trainer(sft_cls, trainer_kwargs, training_args)
         elif (
             tcfg.rewind_log
+            and not cut_ce_hook
             and cfg.task == "sft"
             and pretok is None
             and not use_vision
@@ -1274,6 +1281,7 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
                         audio=use_audio,
                         prefix_tree=use_prefix_tree,
                         l2l=tcfg.l2l,
+                        cut_ce=cut_ce_hook,
                     )
                 )
 
