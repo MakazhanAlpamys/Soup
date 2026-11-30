@@ -279,6 +279,9 @@ artifacts = [
   "src/soup_cli/data/_fixtures/gate/*.jsonl",
   "src/soup_cli/utils/expert_gemm_lt.cpp",
   "src/soup_cli/utils/expert_gemm_lt.cu",
+  # Ship sources for explicit native builds.
+  "src/soup_cli/utils/native_expert_reader/*.cpp",
+  "src/soup_cli/utils/native_expert_reader/*.cu",
 ]
 
 # Package the 17 canonical reference guides from docs/ (outside src/soup_cli)
