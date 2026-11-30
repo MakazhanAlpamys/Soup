@@ -245,10 +245,12 @@ def _qkv_function() -> Any:
                 dh = torch.cat(dh_parts, dim=-1)
                 a_cat = torch.cat([adapters[i][0] for i in ctx.present], dim=0)
                 grad_a_cat = _flatten(dh).t() @ _as_dtype(_flatten(x), dh.dtype)
-                grad_x = torch.add(
-                    grad_x,
-                    torch.matmul(_as_dtype(dh, grad_x.dtype), _as_dtype(a_cat, grad_x.dtype)),
+                # Every output grad None leaves no base term to add onto.
+                adapter_dx = torch.matmul(
+                    _as_dtype(dh, x.dtype if grad_x is None else grad_x.dtype),
+                    _as_dtype(a_cat, x.dtype if grad_x is None else grad_x.dtype),
                 )
+                grad_x = adapter_dx if grad_x is None else torch.add(grad_x, adapter_dx)
                 cursor = 0
 
                 for i in ctx.present:
