@@ -925,13 +925,14 @@ of the logits term alone; the measured peaks are at the end of this section. The
 takes an explicit number of tokens from 16 to 8192; there is no default and no `true`, and
 unset is off.
 
-**What it costs.** Two `[batch, seq, hidden]` tensors in the stream dtype, which the
-pre-flight adds to its estimate: the gradient on the hidden states, filled chunk by chunk in
-the forward and handed to the backward, and its product with the incoming gradient. At
-2048 tokens, hidden 4096 and bf16 that charge is 34 MB for the two. They are not live at the
-same time as a chunk's logits, so charging both beside the logits term errs high. And a loop
-over the head, one matmul per chunk instead of one over the sequence; what that does to speed
+**What it costs.** The pre-flight adds two `[batch, seq, hidden]` tensors in the stream dtype
+to its estimate. The usual path fills the hidden-state gradient in forward and multiplies it
+by the incoming gradient in backward. With FP16 head logits, backward holds the hidden states
+and fills their gradient by recomputing the head one chunk at a time. That extra pass applies
+loss scaling before rounding to FP16 and keeps the live logits bounded by the chunk width.
+Recomputing the head adds backward compute. The end-to-end GPU training throughput impact
 has not been measured.
+At batch size 1, 2048 tokens and hidden size 4096, two 16-bit tensors cost about 34 MB.
 
 **What it gives up.**
 
@@ -1196,6 +1197,32 @@ output: ./output
 - **The prediction is not equally trustworthy at every sequence length.** Measured on a 4 GB RTX 3050 with SmolLM2-135M streamed in bf16 at batch 1, the formula over-predicts by 8% at seq 4352 (safe) and then **under-predicts — 0.934x the real peak at seq 5120 and 0.787x at 6144**. The grid it was fitted on only ever varied batch size, at seq 256 and 512, so long-context streaming is exactly where it has the least evidence behind it. If you are streaming at multi-thousand-token sequences, turn on `stream_vram_probe`. Record: [`benchmarks/gate-v0.73.1-measured-vram-fit.md`](../benchmarks/gate-v0.73.1-measured-vram-fit.md).
 - **The pre-flight reports the whole card on a capped or shared GPU** — `torch.cuda.mem_get_info()` is a device-level driver query and cannot see `set_per_process_memory_fraction`, a MIG slice, or another process on the same card. Set `training.stream_vram_override` to what your process may actually use; the check then refuses configurations that would exceed *that*, which is also how you rehearse a 4 GB card on a 16 GB one.
 - **Slower than you expected** — layer streaming trades time for memory. If the model already fits resident on your card, do not enable it.
+
+### Layer-to-layer execution (`training.l2l`, BETA)
+
+A streamed run with `gradient_accumulation_steps: k` reads every layer once per micro-batch, so k times per optimizer step. `training.l2l: true` runs the step layer-major instead: each streamed layer is loaded once and runs all k micro-batches, the micro-batch activations wait in host memory between layers, and the backward walks the layers in reverse. The loss, the gradients and the random stream are those of gradient accumulation; only the number of weight reads changes. `l2l: false` (the default) leaves a `stream_layers` run exactly as it was.
+
+```yaml
+training:
+  stream_layers: true
+  l2l: true
+  batch_size: 1
+  gradient_accumulation_steps: 8      # k micro-batches per layer load
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `l2l` | `false` | Layer-major step. Needs `stream_layers: true` and `task: sft` on the transformers text path. A bool only (`1` and `yes` are refused). |
+| `l2l_spill_dir` | `null` | Where activations that do not fit the host-RAM budget are spilled. Default: `_l2l_spill` in the run's output directory. |
+| `l2l_activation_codec` | `none` | How activations are stored between layers. Only `none` launches. |
+| `l2l_auto_k` | `false` | Let a memory planner choose k. Refused for now: it plans the window of a MoE model. |
+
+- **Scope.** Llama and Mistral models on a single GPU, bf16 or fp32 (not fp16: the step runs backward itself, so the grad scaler would never see the loss). A MoE model is refused with `L2L on a MoE model needs per-expert streaming parity (not yet in this version)`. `l2l` is refused beside `data.format: raft`, `prefix_tree`, `multipack` and `stream_loss_chunk`, which build their own trainer or loss, and with any task but `sft`.
+- **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
+- **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
+- **`fp8_e4m3` is closed.** The activation store has an FP8 codec, but it is lossy and its gradients are not yet checked against the accumulation baseline, so `soup train` refuses it before the model loads: `training.l2l_activation_codec='fp8_e4m3' is not available yet: the launch supports 'none'. Set it to 'none'.`
+- **Recipe and resume.** The run writes `l2l_recipe.json` (requested and effective k, codec) to its output directory. A resume whose k or codec differs from the checkpoint's is refused, because a different k moves the optimizer-step boundaries.
+- **k = 1** behaves like plain streaming.
 
 ### Preference losses over streaming (v0.72.4)
 
@@ -1920,7 +1947,7 @@ Three TrainingConfig bools extend the v0.28.0 FP8 menu. `fp8_attention` and `nvf
 torchao converters as of v0.71.21 (hardware-gated):
 
 - `fp8_attention: true` — requires `quantization_aware: fp8` AND a non-MLX, non-Unsloth backend (incompatible with `stream_layers: true`). Converts the attention projections (q/k/v/o and fused variants) to torchao float8 training on Ada or newer GPUs (the same gate as `quantization_aware: fp8`). A card, OS or torch build the gate refuses stops the run at setup, and so does a missing torchao (#835); a conversion-phase failure raises an honest "model may be PARTIALLY converted" error instead of training on a half-converted model, and a model with no attention projections stops too, instead of training on as a no-op (#1152).
-- `nvfp4: true` — FP4 training, SM 10.0 / 10.3 only, via torchao `NVFP4TrainingConfig` + `quantize_`, which replaces `nn.Linear` with `NVFP4Linear` and quantises the forward **and backward** GEMMs. (Through v0.75.0 Soup asked for `NVFP4Config`, a name torchao has never exported, so the flag degraded to a yellow advisory and a bf16 run — #826.) Gated to supported tasks (rejected on `task: distill` and tasks without v0.28 speed/memory wiring) + non-MLX, non-Unsloth + `modality: text` (incompatible with `stream_layers: true`); the card check fires at trainer construction. NVFP4 training runs on SM 10.0 (B200/GB200) and SM 10.3 (B300/GB300) only: torchao's backward pass rounds the gradients stochastically (`cvt.rs`), which the other Blackwell parts do not have, so on an RTX 50-series, RTX PRO Blackwell or DGX Spark card (SM 12.x) the first backward fails to compile (#2867). Any other capability is refused too: SM 10.1 and 11.0 were not measured, so they are not enabled. On those cards, as on a pre-Blackwell one, the flag prints a yellow `NVFP4:` line naming the card and the run trains in bf16, and `soup doctor` reports `NVFP4: hardware=no`. The fix makes the flag **reach** NVFP4 training — the linears really are replaced by `NVFP4Linear`. A training step on top of that has torchao's own requirements, which Soup does not check for you: the kernels are triton, and `nvfp4_mm_triton` raises `ValueError: requires M, K, N all divisible by 128` for a shape it cannot serve (`torchao/prototype/moe_training/nvfp4_training/nvfp4_linear.py`), so a model whose hidden/intermediate sizes are not multiples of 128 will fail there rather than train slowly.
+- `nvfp4: true` — FP4 training, SM 10.0 / 10.3 only, via torchao `NVFP4TrainingConfig` + `quantize_`, which replaces `nn.Linear` with `NVFP4Linear` and quantises the forward **and backward** GEMMs. (Through v0.75.0 Soup asked for `NVFP4Config`, a name torchao has never exported, so the flag degraded to a yellow advisory and a bf16 run — #826.) Gated to supported tasks (rejected on `task: distill` and tasks without v0.28 speed/memory wiring) + non-MLX, non-Unsloth + `modality: text` (incompatible with `stream_layers: true`); the card check runs at setup, when the trainer converts the model after the LoRA adapter is attached; `soup train --dry-run` does not ask it. NVFP4 training runs on SM 10.0 (B200/GB200) and SM 10.3 (B300/GB300) only: torchao's backward pass rounds the gradients stochastically (`cvt.rs`), which the other Blackwell parts do not have, so on an RTX 50-series, RTX PRO Blackwell or DGX Spark card (SM 12.x) the first backward fails to compile (#2867). Any other capability is refused too: SM 10.1 and 11.0 were not measured, so they are not enabled. On those cards, as on a pre-Blackwell one or a machine with no Blackwell device, **the run stops at setup** with the reason, and `soup doctor` reports `NVFP4: hardware=no`. A missing torchao, or one without `NVFP4TrainingConfig`, stops it the same way, and so does a `quantize_` that leaves the model partly converted: one that raises partway, or one that returns with fewer `NVFP4Linear` modules than it had `nn.Linear` targets (torchao leaves `nn.MultiheadAttention`'s `out_proj` out on purpose, so it is not counted). Every one of these messages ends with the way on: remove `training.nvfp4` to train in bf16, or run on SM 10.0 (B200/GB200) or SM 10.3 (B300/GB300). Until this release the flag printed a yellow `NVFP4:` line and the run trained in bf16 (#3249). The fix makes the flag **reach** NVFP4 training — the linears really are replaced by `NVFP4Linear`. A training step on top of that has torchao's own requirements, which Soup does not check for you: the kernels are triton, and `nvfp4_mm_triton` raises `ValueError: requires M, K, N all divisible by 128` for a shape it cannot serve (`torchao/prototype/moe_training/nvfp4_training/nvfp4_linear.py`), so a model whose hidden/intermediate sizes are not multiples of 128 will fail there rather than train slowly.
 - `unsloth_bnb_4bit: true` — promotes "Unsloth Dynamic 4-bit" from an implicit `backend=unsloth + quantization=4bit` combo to a named flag. Mutual rejection of inconsistent combos at config load.
 
 Cross-validator ordering picks the most actionable error: `quantization_aware='fp8'` prerequisite fires before the MLX rejection on `fp8_attention`, and task compatibility checks fire at config load before runtime trainer construction.
