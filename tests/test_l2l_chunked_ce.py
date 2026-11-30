@@ -228,12 +228,12 @@ def test_the_forward_hook_is_installed_under_l2l_for_forwards_outside_the_window
 
     wrapper, _, _ = _build_streamed_wrapper(
         tmp_path, monkeypatch, task="sft", n_layers=2, device="cpu",
-        stream_loss_chunk=CHUNK, l2l=True, gradient_accumulation_steps=2,
+        stream_loss_chunk=16, l2l=True, gradient_accumulation_steps=2,
     )
     try:
         hook = wrapper._stream_loss_chunk_hook
-        assert hook is not None and hook.impl == "chunked" and hook.chunk == CHUNK
-        ids = torch.arange(8)[None] % 5
+        assert hook is not None and hook.impl == "chunked" and hook.chunk == 16
+        ids = torch.arange(40)[None] % 5
         wrapper.model.eval()
         with torch.no_grad():
             outputs = wrapper.model(input_ids=ids, labels=ids)
@@ -304,7 +304,7 @@ def test_evaluation_by_the_l2l_trainer_never_runs_the_head_on_a_full_sequence(
     rows = [{"input_ids": ids[0], "labels": ids[0]} for ids in _micro_batches(2)]
     args = TrainingArguments(
         output_dir=str(tmp_path), per_device_eval_batch_size=1, use_cpu=True, report_to=[],
-        disable_tqdm=True,
+        disable_tqdm=True, remove_unused_columns=False,
     )
     cls = make_l2l_trainer_class(make_chunked_loss_trainer_class(Trainer))
     causal = model_parts(model)[0]
