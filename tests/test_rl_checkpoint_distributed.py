@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import faulthandler
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -382,6 +384,25 @@ def _worker(rank, directory, case):
         distributed.destroy_process_group()
 
 
+def _abort_hung_worker(process):
+    """Ask a hung worker to dump its Python traceback before it is killed.
+
+    The worker runs with faulthandler enabled (Soup #3539), so SIGABRT
+    makes it write its traceback to its log before dying — without this
+    the watchdog SIGKILLs the hung worker and nobody knows where it hung.
+    If the abort does not kill the process (or the platform cannot send
+    SIGABRT), the caller's SIGKILL still applies.
+    """
+    try:
+        process.send_signal(signal.SIGABRT)
+    except (ValueError, OSError):
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_workers(tmp_path, case):
     import torch
 
@@ -424,6 +445,7 @@ def _run_workers(tmp_path, case):
                 deadline = time.monotonic() + 45
             if time.monotonic() >= deadline:
                 failure = f"Gloo worker {pending_rank} timed out for {case}"
+                _abort_hung_worker(processes[pending_rank])
                 break
             time.sleep(0.05)
     finally:
@@ -469,6 +491,29 @@ def test_callback_setup_failure_is_reported_while_peer_is_running(tmp_path, monk
     assert path_context in str(error.value)
     assert "timed out" not in str(error.value)
     peer.kill.assert_called_once()
+
+
+def test_watchdog_aborts_hung_worker_before_killing_it(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    hung = Mock()
+    hung.poll.return_value = None
+    peer = Mock()
+    peer.poll.return_value = None
+
+    def start_worker(command, *, stdout, **_kwargs):
+        return hung if command[2] == "0" else peer
+
+    # First call sets the 45 s deadline, the next one is already past it.
+    monotonic = iter([0.0, 1000.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(monotonic, 1000.0))
+    monkeypatch.setattr(subprocess, "Popen", start_worker)
+    with pytest.raises(pytest.fail.Exception) as error:
+        _run_workers(tmp_path, "mock_flags")
+
+    assert "Gloo worker 0 timed out" in str(error.value)
+    hung.send_signal.assert_called_once_with(signal.SIGABRT)
+    hung.kill.assert_called_once()
 
 
 @pytest.mark.parametrize("case", ["restore", "unequal_grpo", "unequal_ppo", "mock_flags",
@@ -672,4 +717,7 @@ def test_other_mitigation_modes_do_not_enter_pid_collectives(tmp_path, monkeypat
 
 
 if __name__ == "__main__":
+    # Dump the Python traceback if the watchdog aborts a hung worker
+    # (Soup #3539): the timeout used to SIGKILL the worker silently.
+    faulthandler.enable(all_threads=True)
     _worker(int(sys.argv[1]), sys.argv[2], sys.argv[3])
