@@ -334,6 +334,33 @@ def test_constructor_ring_failure_releases_file_and_partial_buffers(
     assert all(ref() is None for ref in buffers)
 
 
+def test_a_get_waiting_for_a_chunk_stops_when_the_store_closes(tmp_path, monkeypatch):
+    import threading
+
+    store = _store(tmp_path)
+    asked = threading.Event()
+    monkeypatch.setattr(store, "_request", lambda key: asked.set())  # the chunk never arrives
+    failures = []
+
+    def read():
+        try:
+            store.get(0, 0)
+        except RuntimeError as exc:
+            failures.append(str(exc))
+
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    assert asked.wait(timeout=10)
+    store.close()
+    reader.join(timeout=10)
+    assert not reader.is_alive()
+    message = "the activation store was closed while a chunk was still being read"
+    assert failures == [message]
+    for layer in (0, 1):  # spilled, resident
+        with pytest.raises(RuntimeError, match=message):
+            store.get(layer, 0)
+
+
 @pytest.mark.parametrize("spill_layers", [0, 1], ids=["resident", "spilled"])
 def test_close_releases_allocations_while_store_reference_remains(
     tmp_path, monkeypatch, spill_layers
