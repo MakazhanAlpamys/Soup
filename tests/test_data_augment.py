@@ -213,5 +213,97 @@ class TestStrategyValidation:
         assert result.exit_code != 0
 
 
+# ---------------------------------------------------------------------------
+# Provider pacing (--requests-per-minute)
+# ---------------------------------------------------------------------------
+
+class TestAugmentProviderPacing:
+    """`--requests-per-minute` must pace provider calls, as in `data generate`.
+
+    The option was accepted and never applied: `_load_augment_provider`
+    ignored `rpm`, so a run could hammer the provider without any pacing.
+    """
+
+    def test_two_requests_at_60rpm_are_at_least_one_second_apart(self):
+        from soup_cli.commands.data import _AugmentProvider
+
+        now = 0.0
+        seen: list[float] = []
+
+        def fake_clock() -> float:
+            return now
+
+        def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        def fake_fn(prompt: str) -> dict[str, str]:
+            seen.append(fake_clock())
+            return {"text": "ok"}
+
+        provider = _AugmentProvider(
+            fake_fn, requests_per_minute=60, clock=fake_clock, sleep=fake_sleep
+        )
+        provider.generate("one")
+        provider.generate("two")
+
+        assert len(seen) == 2
+        assert seen[1] - seen[0] >= 1.0
+
+    def test_no_delay_once_the_interval_has_elapsed(self):
+        from soup_cli.commands.data import _AugmentProvider
+
+        now = 0.0
+        sleeps: list[float] = []
+
+        def fake_clock() -> float:
+            return now
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+
+        provider = _AugmentProvider(
+            lambda prompt: {"text": "ok"},
+            requests_per_minute=60,
+            clock=fake_clock,
+            sleep=fake_sleep,
+        )
+        provider.generate("one")
+        now = 5.0
+        provider.generate("two")
+
+        assert sleeps == []
+
+    def test_load_augment_provider_passes_rpm_through(self, monkeypatch):
+        from soup_cli.commands.data import _load_augment_provider
+
+        now = 0.0
+        seen: list[float] = []
+
+        def fake_clock() -> float:
+            return now
+
+        def fake_sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        def fake_fn(prompt: str) -> dict[str, str]:
+            seen.append(fake_clock())
+            return {"text": "ok"}
+
+        monkeypatch.setattr(
+            "soup_cli.utils.data_forge.make_judge_provider_fn",
+            lambda provider, **kwargs: fake_fn,
+        )
+        provider = _load_augment_provider(
+            "ollama", 60, clock=fake_clock, sleep=fake_sleep
+        )
+        provider.generate("one")
+        provider.generate("two")
+
+        assert len(seen) == 2
+        assert seen[1] - seen[0] >= 1.0
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

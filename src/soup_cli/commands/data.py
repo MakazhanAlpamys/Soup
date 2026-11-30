@@ -12,7 +12,7 @@ from csv import Error as CsvError
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from time import monotonic
+from time import monotonic, sleep
 from typing import Annotated, Any, Iterator, NoReturn, Optional
 
 import typer
@@ -2422,14 +2422,29 @@ class _AugmentProvider:
     ``make_judge_provider_fn`` (SSRF-validated, env-only Anthropic key) and
     unwraps its ``{"text": ...}`` reply to the ``.generate`` contract the
     augment strategies expect.
+
+    Requests are paced at ``requests_per_minute``, the same
+    ``60.0 / requests_per_minute`` minimum interval ``data generate`` uses,
+    so the option is actually applied instead of accepted and ignored.
+    ``clock`` / ``sleep`` are injectable for tests with a fake clock.
     """
 
-    def __init__(self, fn) -> None:
+    def __init__(self, fn, requests_per_minute: int = 60, *, clock=monotonic, sleep=sleep) -> None:
         self._fn = fn
+        self._min_interval = 60.0 / max(1, requests_per_minute)
+        self._clock = clock
+        self._sleep = sleep
+        self._last_request_time: float | None = None
 
     def generate(self, prompt: str) -> str:
         from collections.abc import Mapping as _Mapping
 
+        if self._last_request_time is not None:
+            elapsed = self._clock() - self._last_request_time
+            if elapsed < self._min_interval:
+                self._sleep(self._min_interval - elapsed)
+        # Stamp before the call, so even a failed request paces the next one.
+        self._last_request_time = self._clock()
         reply = self._fn(prompt)
         if isinstance(reply, _Mapping):
             text = reply.get("text", "")
@@ -2450,6 +2465,8 @@ def _load_augment_provider(
     *,
     model: str = "",
     base_url: str = "",
+    clock=monotonic,
+    sleep=sleep,
 ):
     """Construct an LLM provider instance with a ``generate(prompt)`` method."""
     from soup_cli.utils.data_forge import JUDGE_PROVIDERS, make_judge_provider_fn
@@ -2465,7 +2482,7 @@ def _load_augment_provider(
         base_url=base_url or None,
         raise_on_error=True,
     )
-    return _AugmentProvider(fn)
+    return _AugmentProvider(fn, requests_per_minute=rpm, clock=clock, sleep=sleep)
 
 
 @app.command(name="register")
