@@ -229,9 +229,14 @@ embedding matrix in-place:
   $\Delta V \times D \times \text{sizeof(dtype)}$ bytes for tied embeddings (doubled for untied models).
   For example, adding 100 tokens to a 4096-dim bf16 model takes only 800 KB of parameters.
 - **Artifacts:** Checkpoints save adapter weights in standard `adapters.safetensors` (cleaned
-  of new vocabulary weights) alongside `added_tokens.safetensors` and `added_tokens_info.json`.
-  Downstream inference (`soup infer`, `soup chat`) and merge (`soup merge`) currently refuse
-  expanded vocabulary MLX checkpoints until consumer loading is unified ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
+  of new vocabulary weights) alongside `added_tokens.safetensors`, `added_tokens_info.json`
+  and tokenizer files. `soup chat --backend mlx`, `soup infer --backend mlx` (text), and
+  `soup merge --backend mlx` can read those files for dense tied and untied Llama bases
+  trained with ordinary linear LoRA. Keep the complete adapter directory. The merged model
+  contains the enlarged embeddings and tokenizer and reloads independently of the adapter.
+  Expanded adapters remain unsupported in serve, export and evaluation.
+  Quantized bases, DoRA and adaptation of the vocabulary modules themselves are outside this
+  loading path ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
 
 #### DPO on MLX
 
