@@ -52,6 +52,15 @@ base, a non-Hugging-Face source or a legacy adapter keeps its existing loading
 behavior and prints the revision as unknown; Soup does not query today's Hub
 head to fill missing training history.
 
+Standard Transformers merge and the shared live-evaluation loader reconstruct
+vocabulary-expanded PEFT adapters on unquantized bases. Keep the saved tokenizer
+and full embedding/head weights beside the adapter: Soup checks existing token
+IDs and tensor dimensions, resizes the base, then loads the saved weights.
+Incomplete or incompatible expanded artifacts fail before merged output is written.
+Quantized-base reconstruction is refused; it never falls back to a different
+precision. This support does not extend to `--low-memory`, native MLX (#3089),
+or the separate `chat`, `diff`, `infer`, `serve` and `export` loaders (#3425).
+
 `--low-memory` reads the base `.safetensors` files and writes the merged files
 one tensor at a time, so peak RAM is about one shard (the largest `.safetensors`
 file; a single-file model is memory-mapped as a whole, so it saves little). The
@@ -634,6 +643,17 @@ sent afterwards, and so is a request to a model whose generation config sets bea
 `"stream": true` follows the same rules (see [Anthropic Messages Endpoint](#anthropic-messages-endpoint)).
 Use `--backend vllm` for token streaming with speculative decoding.
 
+When serving a LoRA adapter with `--backend vllm`, Soup uses the `hub_commit`
+in the adapter's `soup_run.json` if its base ID matches the selected Hugging Face
+base and `adapter_config.json` has no conflicting revision. The commit pins
+the engine's model and tokenizer and Soup's base-tokenizer
+fallback for chat templates. An adapter-local tokenizer still has priority for
+the chat template. For an older adapter with no matching recorded commit, a local
+base, a different `--base` override, or a ModelScope base, startup reports the
+base revision as unknown and uses the existing loaders.
+If vLLM cannot load the recorded commit, server startup fails without retrying
+at the current Hub revision. Cache that exact commit before serving offline.
+
 Compatible with OpenAI SDK:
 ```python
 from openai import OpenAI
@@ -995,9 +1015,27 @@ curl -X POST http://localhost:8000/v1/adapters/load \
 - **The path must be inside `--adapter-dir`.** A relative path is resolved against the server's working directory; a `..` or a symlink that leaves the directory is refused with 403. At the 16-adapter cap the OLDEST loaded runtime adapter that is not in use is unloaded to make room (never the active one, nor what `loop.yaml` names as production, its rollback target or the canary); when every one is in use the load answers `409 runtime adapter limit reached (16)`. **Known limit:** after a server restart a promoted adapter is not loaded again by the server (`soup loop` does not replay `loop.yaml`), so the stable side is the base model until the loop deploys the next version or the adapter is loaded by hand with `POST /v1/adapters/load`. On Windows a UNC path (`\\host\share\x`) or a drive-relative one (`C:x`) is refused with 403 without being resolved. `--adapter-dir` itself may not be a filesystem root (`/`, a drive root, a share root): the server refuses to start (exit 2, naming the flag), as every path would be inside it. The directory must hold an `adapter_config.json` (400 otherwise). Adapters stored as pickle (`adapter_model.bin`) are refused: use safetensors.
 - **Loading does not activate.** The adapter shows up in `GET /v1/adapters`; select it with `POST /v1/adapters/activate/v2` or the `adapter` field of a request.
 - **Name rules:** the pattern above, at most 64 characters; a name that is already loaded (at startup or at runtime, or the `default` adapter of a `--model` that is itself an adapter) answers 409.
-- **At most 16 adapters** are loaded this way at once per server process (adapters given with `--adapters` do not count). The 17th load unloads the oldest unused one first (see the cap rule under the path check above) and answers 409 only when none can be unloaded: every loaded adapter is the active one, production, its rollback target or the canary, the unload fails, or `loop.yaml` cannot be read.
-- A load that fails answers 400 `adapter could not be loaded` (the cause goes to the server log) and leaves the server as it was.
+- **At most 16 adapters** are loaded this way at once per server process (adapters given with `--adapters` do not count). The 17th load unloads the oldest unused one first (see the cap rule under the path check above) and answers 409 when none can be unloaded: every loaded adapter is reserved by a queued/running request or is the active one, production, its rollback target or the canary, the unload fails, or `loop.yaml` cannot be read. A busy-cache refusal names queued/running reservations; retry after requests finish or keep fewer adapters loaded.
+- A load that fails answers 400 `adapter could not be loaded` (the cause goes to the server log). The failed name is not published; at the cap, an unused victim may already have been evicted. Reserved adapters remain loaded.
 - **Transformers backend only.** `--adapter-dir` with `--backend vllm`, `sglang` or `mii`, or together with `--mole`, is refused at startup (exit 2); on a server started with `--bank` the route answers 409.
+
+Each request captures its adapter once, including an automatic canary or active-adapter
+choice. Runtime adapters remain reserved through queuing and generation, so subsequent
+activation or canary changes apply to later requests. The internal stable-base sentinel
+reserves nothing; an omitted or empty public `adapter` field keeps normal routing.
+Startup `--adapters` names are never runtime eviction candidates.
+
+If the captured adapter is unavailable, the server refuses before generation: HTTP 409
+before headers, or an SSE error after streaming headers, with
+`Selected adapter is no longer available; retry with a loaded adapter`. OpenAI streams
+close without `[DONE]`; Anthropic streams send an `error` event without `message_stop`.
+No conversation record or canary outcome is written for this refusal. Retry with an
+adapter listed by `GET /v1/adapters`. Other generation errors retain their existing
+`Internal server error` message. A token-stream disconnect preserves its partial
+conversation record only if generation started, and keeps the reservation until the
+worker exits; cancelling before generation starts leaves no conversation record.
+Activation is ordered with eviction: activation that completes first protects the name;
+activation after its eviction receives the existing unknown-adapter 404.
 
 ### Multi-Tenant Vector Bank (`soup serve --bank`)
 
@@ -1138,7 +1176,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 184 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 186 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1147,7 +1185,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (184 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (186 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false

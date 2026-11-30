@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import csv
 import json
+import ntpath
 import os
 import re
 import shlex
@@ -23,6 +24,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
+from soup_cli import __version__
 from soup_cli.mcp_server.execution import (
     ExecutionError,
     ExecutionManager,
@@ -85,6 +87,8 @@ LEVEL_READ = "read"
 LEVEL_PLAN = "plan"
 LEVEL_EXECUTE = "execute"
 LEVELS = (LEVEL_READ, LEVEL_PLAN, LEVEL_EXECUTE)
+ENGINE_DESCRIBE = "engine_describe"
+TOOL_CONTRACT_VERSION = 1
 
 # ANNOTATIONS are MCP hints about side effects, with MCP's meaning: ``readOnlyHint`` true
 # is a promise that the tool does not modify its environment, so it is set only for a tool
@@ -540,10 +544,54 @@ def tool_recipes_show(args: dict) -> dict:
     }
 
 
+_RUN_SUMMARY_FIELDS = (
+    "run_id",
+    "experiment_name",
+    "created_at",
+    "status",
+    "task",
+    "run_kind",
+    "device",
+    "device_name",
+    "gpu_memory",
+    "initial_loss",
+    "final_loss",
+    "loss_summary_kind",
+    "total_steps",
+    "duration_secs",
+    "output_dir",
+    "base_model",
+    "base_revision",
+    "base_revision_source",
+    "training_data_sha256",
+    "code_commit",
+    "code_dirty",
+    "cost_usd",
+    "cost_gpu_label",
+    "cost_history_eligible",
+    "exit_code",
+)
+
+
+def _run_summary(row: dict) -> dict:
+    """Select the run fields offered by the MCP tools."""
+    from soup_cli.utils.paths import sanitize_run_output_dir
+
+    summary = {name: row[name] for name in _RUN_SUMMARY_FIELDS if name in row}
+    if "output_dir" in summary:
+        summary["output_dir"] = sanitize_run_output_dir(summary["output_dir"])
+    base_model = summary.get("base_model")
+    if isinstance(base_model, str) and (
+        base_model.startswith(("/", "\\")) or ntpath.splitdrive(base_model)[0]
+    ):
+        summary["base_model"] = sanitize_run_output_dir(base_model)
+    summary["has_error"] = bool(row.get("error_message"))
+    return summary
+
+
 def tool_runs_list(args: dict) -> dict:
     """`soup runs` — recent experiment runs."""
     from soup_cli.experiment.tracker import ExperimentTracker
-    from soup_cli.utils.paths import sanitize_run_row
 
     limit = _opt_int(args, "limit", 50, lo=1, hi=500)
     tracker = ExperimentTracker()
@@ -551,13 +599,12 @@ def tool_runs_list(args: dict) -> dict:
         runs = tracker.list_runs(limit=limit)
     finally:
         tracker.close()
-    return {"runs": [sanitize_run_row(run) for run in runs], "count": len(runs)}
+    return {"runs": [_run_summary(run) for run in runs], "count": len(runs)}
 
 
 def tool_runs_show(args: dict) -> dict:
-    """`soup runs show` — one run's full record."""
+    """`soup runs show` — one run's summary."""
     from soup_cli.experiment.tracker import ExperimentTracker, run_lookup_failure
-    from soup_cli.utils.paths import sanitize_run_row
 
     run_id = _require_str(args, "run_id")
     tracker = ExperimentTracker()
@@ -568,7 +615,7 @@ def tool_runs_show(args: dict) -> dict:
             if tracker.count_run_id_matches(run_id) > 1:
                 raise McpToolError(run_lookup_failure(tracker, run_id, markup=False))
             raise McpToolError("run not found")
-        return sanitize_run_row(run)
+        return _run_summary(run)
     finally:
         tracker.close()
 
@@ -1167,7 +1214,7 @@ def _readonly_specs() -> list[ToolSpec]:
         ToolSpec(
             name="runs_list",
             title="List runs",
-            description="Recent experiment runs from the local tracker.",
+            description="Summaries of recent experiment runs.",
             input_schema={
                 "type": "object",
                 "properties": {"limit": {"type": "integer", "minimum": 1, "maximum": 500}},
@@ -1183,7 +1230,7 @@ def _readonly_specs() -> list[ToolSpec]:
         ToolSpec(
             name="runs_show",
             title="Show run",
-            description="One run's full record (config, metrics summary). Accepts an id prefix.",
+            description="Run status, metrics and error indication. Accepts an id prefix.",
             input_schema={
                 "type": "object",
                 "properties": {"run_id": {"type": "string"}},
@@ -1427,8 +1474,47 @@ def _mutating_specs(
     return specs
 
 
+def _engine_describe_spec(
+    specs: Iterable[ToolSpec], *, allow_mutating: bool, allow_execute: bool, transport: str | None,
+) -> ToolSpec:
+    enabled: dict[str | None, bool] = {
+        LEVEL_READ: True,
+        LEVEL_PLAN: allow_mutating,
+        LEVEL_EXECUTE: allow_execute,
+    }
+    entries = [(spec.name, spec.level) for spec in specs if enabled.get(spec.level, False)]
+    entries.append((ENGINE_DESCRIBE, LEVEL_READ))
+    tools = tuple(sorted(entries))
+
+    def describe(arguments: dict) -> dict:
+        if not isinstance(arguments, dict) or arguments:
+            raise McpToolError("soup.engine.invalid_arguments: expected an empty object.")
+        result = {
+            "contract_version": TOOL_CONTRACT_VERSION,
+            "soup_version": __version__,
+            "gates": {"mutating": allow_mutating, "execute": allow_execute},
+            "tools": [{"name": name, "level": level} for name, level in tools],
+        }
+        if transport is not None:
+            result["transport"] = transport
+        return result
+
+    return ToolSpec(
+        name=ENGINE_DESCRIBE,
+        title="Describe Soup engine",
+        description="Report Soup's tool contract, effective startup gates and enabled tools.",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        handler=describe,
+        **level_fields(LEVEL_READ),
+    )
+
+
 def build_registry(
-    *, allow_mutating: bool, allow_execute: bool = False, execution: ExecutionManager | None = None
+    *,
+    allow_mutating: bool,
+    allow_execute: bool = False,
+    execution: ExecutionManager | None = None,
+    transport: str | None = None,
 ) -> list[ToolSpec]:
     """Assemble the MCP tool table.
 
@@ -1442,17 +1528,20 @@ def build_registry(
     :func:`level_fields`; a table holding one that does not is refused with ``ValueError``
     (:func:`_require_level_and_hints`).
     """
+    if transport not in (None, "stdio", "sse", "http"):
+        raise ValueError("Expected a supported MCP transport.")
     allow_mutating = allow_mutating or allow_execute
     if allow_execute and execution is None:
         execution = ExecutionManager()
-    return _require_level_and_hints(
-        _readonly_specs()
-        + _mutating_specs(
-            allow_mutating=allow_mutating,
-            allow_execute=allow_execute,
-            execution=execution,
-        )
+    specs = _readonly_specs() + _mutating_specs(
+        allow_mutating=allow_mutating, allow_execute=allow_execute, execution=execution,
     )
+    if any(spec.name == ENGINE_DESCRIBE for spec in specs):
+        raise ValueError(f"{ENGINE_DESCRIBE!r} is reserved for engine discovery.")
+    specs.append(_engine_describe_spec(
+        specs, allow_mutating=allow_mutating, allow_execute=allow_execute, transport=transport,
+    ))
+    return _require_level_and_hints(specs)
 
 
 def call_tool(
@@ -1514,7 +1603,10 @@ def call_tool(
         # stdout. Serialization stays inside the try in the server so a
         # non-serializable result also becomes a sanitized error.
         with redirect_stdout(sys.stderr):
-            result = spec.handler(arguments or {})
+            if name == ENGINE_DESCRIBE:
+                result = spec.handler({} if arguments is None else arguments)
+            else:
+                result = spec.handler(arguments or {})
         return sanitize(result)
     except McpToolError as exc:
         # sanitize the message too, so the C0/ESC guarantee is structural rather than a

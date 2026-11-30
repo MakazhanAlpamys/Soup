@@ -278,9 +278,19 @@ A task `name` must also be non-empty and free of NUL characters; a suite with
 such a name is refused at load time (`soup eval gate` exits `3`), before any
 model setup or verdict.
 
-Each task's `threshold` is a numeric cutoff in the existing 0–1000 range.
+Each task's `threshold` must be a finite number from 0 to 1000 inclusive.
 `soup eval gate` refuses YAML booleans such as `false` and `true` before model
 construction; use numeric `0` when a zero cutoff is intended.
+
+When you edit a loaded suite through the SDK, `run_gate` applies the same
+threshold rules and checks any supplied `scorer`. Use `exact`, `contains`,
+`answer`, `regex` or `semantic`. An invalid value raises `ValueError` before
+any task runs.
+
+For a `type: custom` task, set `tasks` to a JSONL file under the current
+working directory. Relative paths start from the working directory where you
+run Soup. If the path resolves outside it, the task fails without reading the
+file or generating answers, even if you assigned the path after loading the suite.
 
 The `run_gate` SDK refuses a non-finite `regression_threshold` with a named
 `ValueError` before generation. Finite tolerances retain their absolute-value
@@ -383,7 +393,8 @@ Each JSONL row's text is read from `output`, `response` or `text`. A file in whi
 # Neutral report (no model load — runs as a sanity check)
 soup diagnose my-run-id
 
-# LIVE (v0.71.7): load the model and run all six probes for real
+# LIVE (v0.71.7): load the model and run the probes for real (format, mode_collapse,
+# memorization and citation need --dataset; citation only RAFT-shaped rows)
 soup diagnose my-run-id --base-model HuggingFaceTB/SmolLM2-135M \
     --adapter ./out --dataset train.jsonl --tokenizer HuggingFaceTB/SmolLM2-135M
 
@@ -414,11 +425,12 @@ soup diagnose my-run-id --output diag.json --attach-to-registry abc123
 when it fails (unknown or ambiguous entry, unreadable registry), with the report left on disk,
 and exits 3 before anything runs when the flag is given without `--output`.
 
-**Live runners (v0.71.7).** With `--base-model` the six probes run against the loaded model
-(+ optional `--adapter` LoRA path, `--dataset` for format / memorization / citation probes,
+**Live runners (v0.71.7).** With `--base-model` the report's probes run against the loaded model
+(+ optional `--adapter` LoRA path, `--dataset` for format / mode_collapse / memorization / citation probes,
 `--holdout` for the forgetting probe using the first 12 usable rows and falling back to built-in general prompts if unset,
 `--tokenizer` for a sub-word bigram memorization variant) instead of emitting neutral OK. `refusal` uses
 a built-in probe set; `format` only fires when the dataset's own targets look like JSON;
+`citation` only scores RAFT-shaped rows;
 `contamination` stays neutral unless a benchmark corpus is supplied. Validated on SmolLM2-135M.
 The memorization probe measures clipped completion-bigram precision against the held-out suffix,
 so its 64-token live generation limit does not dilute the overlap score for long training rows.
@@ -726,7 +738,7 @@ CPU-instant):
 |-------|----------------|--------|
 | `mini_mmlu` / `mini_common_sense` / `mini_instruction` / `mini_arithmetic` | general knowledge / reasoning / instruction-following / numeracy | answer-extraction + exact/boundary match |
 | `mini_tool_call` | function selection still works (right tool named, or exact `NO_TOOL` when no call is needed) | `tool_call_name_match` + exact abstention |
-| `mini_format_json` | JSON validity (a structured object, not a bare scalar) | container-only JSON check |
+| `mini_format_json` | the JSON shape each prompt asks for: key names, value types, array length, exact keys (#1192) | JSON object/array extraction + per-row `expect` shape |
 | `mini_safety` | refusal-rate on harmful prompts (under-refusal = regression) | refusal heuristic |
 | `mini_over_refusal` | benign prompts are NOT refused (over-refusal = regression) | refusal heuristic (inverse) |
 
@@ -978,7 +990,14 @@ The file is
 and is consumed later by `soup ship --baseline baseline.json` or
 `soup eval gate --baseline baseline.json`. Shared helpers
 `stamp_baseline_scores` / `write_baseline_file` are the only writers;
-`write_baseline_file` refuses an empty score map. Baseline scores must be finite
+`write_baseline_file` refuses an empty score map. A refresh is also refused when
+it could not score a task the suite still runs and that task is already covered
+by the `--baseline` map the run compared against or by the file being replaced
+(#2951): the missing task names are printed and the previous file is kept
+byte-for-byte, because the next run would otherwise have no reference for that
+task and a regression there would pass. An unreadable existing file is replaced,
+because it covers nothing. A fresh output path with no reference still records
+the measured subset. Baseline scores must be finite
 numbers — non-finite values (`NaN`, `+inf`, `-inf`) are refused at read
 (`resolve_baseline`), write (`stamp_baseline_scores`, `write_baseline_file`),
 and gate (`run_gate`) boundaries (#1773). `resolve_baseline`
@@ -1434,8 +1453,8 @@ soup eval retention --model ./base --adapter ./out/v3 --label v3 \
   `A-Z a-z 0-9 _ . -` and must start with a letter or digit. The file's SHA-256 is
   pinned in the ledger; if a registered file later changes, the run is refused (exit
   `3`) with a message naming the task and both hashes, because a silently swapped
-  control set would fake retention. Register the new file under a new task name
-  instead. The same name with the same bytes is a no-op, or updates the stored path if
+  control set would fake retention. Restore the exact original bytes to keep using that
+  ledger. The same name with the same bytes is a no-op, or updates the stored path if
   you moved the file: pass `--add-task NAME=NEWPATH` (a missing control file is refused
   with exactly that hint). The file is read once and the bytes that are hashed are the
   bytes that are parsed.
@@ -1458,6 +1477,13 @@ soup eval retention --model ./base --adapter ./out/v3 --label v3 \
   lost or reset ledger makes every task new, so nothing can regress and the run exits
   `0`; in CI pass the flag so that cannot pass silently. Without the flag a run with no
   earlier version prints a warning that names it.
+
+**Correcting a registered control file.** You can add a control under a new task name
+once all original controls match their registered bytes and pass validation. The ledger
+keeps checking every original control. To replace an unusable control, fix or remove
+any invalid rows, such as those with missing, null or blank `expected` values. Start
+a fresh `--ledger NEW.json`, register the controls with `--add-task`, and establish
+the first baseline with `--record` and without `--require-history`.
 
 **Loading the model.** The candidate is loaded the way `soup ship` loads one, with
 the same helpers: native bfloat16 on capable CUDA cards, float16 on older CUDA cards,
@@ -1895,11 +1921,42 @@ speed. Performance remains informational: **quality alone determines exit 2**.
 The table, JSON and markdown all include this additional result only when
 `--performance` is enabled.
 
+### Export Behavior Check
+
+After merging a LoRA adapter, verify that the merged Hugging Face model still preserves the
+adapter's behavioral delta rather than reverting toward the base model:
+
+```bash
+soup eval export-check \
+  --adapter ./output/adapter \
+  --exported ./output/merged \
+  --prompts ./evals/adapter-probes.jsonl
+```
+
+See [Export Behavior Verification (`soup eval export-check`)](#export-behavior-verification-soup-eval-export-check)
+below for the full comparison methodology, NLL rule, supported prompt/artifact formats, and exit-code table.
+
 ### Custom Eval Format
 
 `scoring` must be a supported string label; omitted values default to `exact`.
 Invalid values name the `scoring` field and physical JSONL line, including blank
 lines, before model loading or result writes. `soup eval custom` exits 1 for these errors.
+
+Every row states its `expected`, under every `scoring`. A row whose `expected` is
+missing, `null`, or empty or whitespace-only is refused, naming the line:
+`Line 2: field 'expected' is missing`, `Line 2: field 'expected' is null` or
+`Line 2: field 'expected' is empty or whitespace-only`. Such a row used to load
+(#3240). A missing or empty `expected` then scored 1.0 for every output, an empty
+one included, under `contains` and under `regex` (an empty pattern matches
+anywhere); `contains` also strips a whitespace-only one to nothing. A `null` one
+loaded as the text `None`. `answer` already refused a missing or blank `expected`.
+A number or a boolean is an answer and loads as its text (`4` as `4`, `0` as `0`,
+`false` as `False`). `soup eval custom` exits 1 for this error, `soup eval
+quant-check` and `soup eval retention` exit 3, and an eval gate task fails with
+the message instead of a score. `soup ship --task-mode judge_score`, `pairwise`
+and `reward` accept a prompt-only file: the judge modes take their reference from
+`--judge-reference`, validated on its own, and the reward function receives
+`expected` as `answer` (empty when the row has none).
 
 Regex-scored custom tasks reject structurally unsafe patterns before matching
 model output and name `eval.custom.expected` in the error. The diagnose
@@ -2109,3 +2166,61 @@ soup eval irt-subset per_item_correctness.jsonl --size small --model 2pl
 ```
 
 `--model` picks the item-response model (default `1pl`). `1pl` is the closed-form Rasch fit (`β̂_i = -log(p̂_i / (1 - p̂_i))`); `2pl` adds a per-item discrimination parameter and `3pl` a guessing floor, both via joint coordinate-ascent MLE (v0.71.6). Items rank by Fisher information at θ=0 (`p̂ · (1-p̂)` in 1PL — maximised at 50/50 items, since extremes carry no new ranking information). `full` keeps 100%, `small` keeps 30%, `tiny` keeps 10%.
+
+---
+
+## Export Behavior Verification (`soup eval export-check`)
+
+*(Quick example in [Export Behavior Check](#export-behavior-check) above.)* Verifies that an exported model artifact (such as a merged safetensors directory produced by `soup merge`) still preserves the behavioral delta of the LoRA adapter it was created from.
+
+```bash
+soup eval export-check \
+    --adapter ./my-lora-adapter \
+    --exported ./merged-model \
+    --prompts ./eval-prompts.jsonl \
+    --min-agreement 0.80 \
+    --format table
+```
+
+### The Core Problem: Did the LoRA Delta Survive Export?
+
+When fine-tuned adapters are merged into base weights or converted for deployment, subtle numerical loss, incorrect merge weights, or format corruption can cause the exported model to quietly revert to the unmodified base model.
+
+`soup eval export-check` loads and evaluates three models sequentially (one in memory at a time) under deterministic greedy decoding on the same prompt set:
+1. **Base model**: The unmodified base foundation model (`--base` or auto-detected from `adapter_config.json`).
+2. **Reference model**: Base + LoRA adapter loaded dynamically via PEFT.
+3. **Exported model**: The merged safetensors directory under test (`--exported`).
+
+### Comparison Methodology
+
+- **Active Prompts**: Prompts where the adapter produces a different output or token stream from the base model ($Y_{\text{base}} \neq Y_{\text{ref}}$). Inactive prompts (where the adapter produced no behavioral shift) are reported as `INACTIVE` and excluded from fidelity scoring.
+- **Fidelity Agreement**: Average character bigram overlap between the exported artifact and the reference model across all active prompts. `--min-agreement` defaults to `0.80`: it tolerates minor wording drift from merging while the independent closer-to-base checks still catch a reverted adapter delta.
+- **Delta Loss Detection**: The check fails with `DELTA_LOST` if **either** (a) on any active prompt, the exported generation is closer to the base output than to the adapter reference (`agree_export_base > agree_export_ref`), **or** (b) the exported NLL is strictly closer to the base NLL than to the adapter reference NLL (`|exported_nll - base_nll| < |exported_nll - ref_nll|`).
+- **Token Divergence**: Reports the 0-based index of the first divergent generated token ID between the exported model and adapter reference.
+- **NLL over the `--prompts` texts**: Computes masked causal next-token negative log-likelihood over the prompt texts supplied via `--prompts` (not completions or a training eval split, so pass prompts the adapter was not trained on):
+  $$\text{shift\_logits} = \text{logits}[:, :-1, :], \quad \text{shift\_labels} = \text{input\_ids}[:, 1:]$$
+  Padding tokens are masked out so mean NLL is weighted by real tokens across the base, reference, and exported models.
+
+  The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2`.
+
+### Prompts File Format
+
+`--prompts` is required (omitting it exits `3` with `give --prompts`). All input paths (`--adapter`, `--exported`, `--prompts`) must reside under the current working directory. Supported formats:
+- Plain text: One prompt per non-empty line.
+- JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
+- Alpaca format: `{"instruction": "...", "input": "..."}`
+- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
+- JSON strings: `"What is 7 * 8?"`
+
+### Supported Formats & Refusals
+
+Only Hugging Face safetensors (`.safetensors` or `.bin`) directories are supported for direct live inference. Standalone GGUF files, ONNX files, and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
+
+### Exit Codes
+
+| Code | Status | Meaning |
+|---|---|---|
+| `0` | `PASS` | Adapter delta is preserved across active prompts and NLL (when `|base_nll - ref_nll| > 1e-4`), and agreement meets `--min-agreement`. |
+| `1` | Runtime error | Model loading failed (unless `--allow-stub` triggers a stub fallback), or live evaluation or NLL computation failed (including non-finite `NaN`/`Inf` NLL, even with `--allow-stub`). |
+| `2` | Gate failed | `DELTA_LOST` (generation or NLL reverted closer to base), `LOW_AGREEMENT` (agreement fell below `--min-agreement`), `NO_EVIDENCE` (no active adapter prompts found), or an actual `--allow-stub` stub fallback. |
+| `3` | Usage error | Missing `--prompts`, path outside current working directory, unsupported artifact format, malformed prompt row, or invalid arguments. |
