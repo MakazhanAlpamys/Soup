@@ -253,7 +253,7 @@ def test_hf_l2l_updates_match_disk_only(tmp_path, monkeypatch, device):
     from tests.test_l2l_trainer_labels import _MaskedRows
     from tests.test_v07200 import _tiny_llama_dir, _tiny_lora
 
-    cuda = device.startswith("cuda")
+    cuda = device.startswith("cuda")  # The gpu marker on the parameter gates availability.
     hermetic_ram(monkeypatch, tmp_path)
     weights, _, _ = _tiny_llama_dir(tmp_path, n_layers=4, tie=False)
     shards = str(tmp_path / "shards")
