@@ -14,6 +14,7 @@ from .conftest import strip_ansi
 runner = CliRunner()
 BASE = "Qwen/Qwen3.8-27B"
 DPO_RECIPE = "qwen3.8-27b-dpo"
+GRPO_RECIPE = "qwen3.8-27b-grpo"
 
 
 def test_qwen38_27b_recipe_has_expected_text_sft_shape() -> None:
@@ -41,25 +42,37 @@ def test_qwen38_27b_recipe_is_searchable() -> None:
     assert get_recipe("qwen3.8-27b-sft") in matches
 
 
-def test_qwen38_27b_dpo_metadata() -> None:
-    recipe = get_recipe(DPO_RECIPE)
+@pytest.mark.parametrize(
+    ("name", "task", "tags"),
+    [
+        (DPO_RECIPE, "dpo", {"alignment", "preference"}),
+        (GRPO_RECIPE, "grpo", {"reasoning", "thinking"}),
+    ],
+)
+def test_qwen38_27b_variant_metadata(name: str, task: str, tags: set[str]) -> None:
+    recipe = get_recipe(name)
     assert recipe is not None
     assert recipe.model == BASE
-    assert recipe.task == "dpo"
+    assert recipe.task == task
     assert recipe.size == "27B"
-    assert {"qwen", "qwen3.8", "dpo", "alignment", "preference", "text"} <= set(recipe.tags)
-    assert recipe in search_recipes(query="qwen3.8", task="dpo", size="27b")
+    expected_tags = {"qwen", "qwen3.8", task, "text"} | tags
+    assert expected_tags <= set(recipe.tags)
+    assert recipe in search_recipes(query="qwen3.8", task=task, size="27b")
 
 
-def test_qwen38_27b_dpo_inherits_qwen35_27b_settings() -> None:
-    config = load_config_from_string(RECIPES[DPO_RECIPE].yaml_str)
-    donor = load_config_from_string(RECIPES["qwen3.5-27b-dpo"].yaml_str)
+@pytest.mark.parametrize(("name", "task"), [(DPO_RECIPE, "dpo"), (GRPO_RECIPE, "grpo")])
+def test_qwen38_27b_variant_inherits_qwen35_27b_settings(name: str, task: str) -> None:
+    config = load_config_from_string(RECIPES[name].yaml_str)
+    donor = load_config_from_string(RECIPES[f"qwen3.5-27b-{task}"].yaml_str)
 
     assert config.base == BASE
     assert config.model_dump(exclude={"base"}) == donor.model_dump(exclude={"base"})
 
 
-@pytest.mark.parametrize(("name", "task"), [("qwen3.8-27b-sft", "sft"), (DPO_RECIPE, "dpo")])
+@pytest.mark.parametrize(
+    ("name", "task"),
+    [("qwen3.8-27b-sft", "sft"), (DPO_RECIPE, "dpo"), (GRPO_RECIPE, "grpo")],
+)
 def test_qwen38_27b_recipe_show_and_use(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
