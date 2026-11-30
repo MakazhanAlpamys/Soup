@@ -555,6 +555,43 @@ def test_writer_refuses_a_codec_that_breaks_its_contract(tmp_path, monkeypatch, 
     assert not (tmp_path / "x.safetensors").exists()
 
 
+def test_writer_refuses_nf4_metadata_that_differs_between_experts(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    dtypes = iter(["float32", "float32", "bfloat16", "bfloat16"])
+    base = _fake_quantiser()
+
+    def fake(tensor, **kwargs):
+        sidecars, spec, code, nested = base(tensor, **kwargs)
+        return sidecars, replace(spec, dtype=next(dtypes)), code, nested
+
+    with pytest.raises(ValueError, match="expert 1 .* has inconsistent NF4 metadata"):
+        _write_nf4(tmp_path, monkeypatch, fake, count=2)
+    assert not (tmp_path / "x.safetensors").exists()
+
+
+@pytest.mark.parametrize(
+    "blocksize,nested,nested_blocksize", [(0, False, 0), (4097, False, 0), (64, True, 0)]
+)
+def test_an_nf4_spec_with_an_impossible_block_size_is_refused(blocksize, nested, nested_blocksize):
+    from soup_cli.utils.expert_shard import _expected_tensors
+    from soup_cli.utils.layer_shard import NF4WeightSpec
+
+    spec = NF4WeightSpec(
+        shape=(6, 4), dtype="float32", blocksize=blocksize, quant_type="nf4",
+        nested=nested, nested_blocksize=nested_blocksize,
+    )
+    with pytest.raises(ValueError, match="0.gate_up: NF4 spec has an impossible block size"):
+        _expected_tensors("0.gate_up", (6, 4), spec)
+
+
+def test_an_unsupported_stored_dtype_is_refused():
+    from soup_cli.utils.expert_shard import _stored_torch_dtype
+
+    with pytest.raises(ValueError, match="experts file stores unsupported dtype 'I64'"):
+        _stored_torch_dtype("I64")
+
+
 def test_writer_refuses_nf4_code_tables_that_differ_between_experts(tmp_path, monkeypatch):
     shifts = iter(range(100))
 
@@ -593,6 +630,18 @@ def test_a_duplicate_key_in_the_shard_index_is_refused(tmp_path):
     path.write_text(text.rstrip()[:-1] + ', "expert_count": 1}')
     with pytest.raises(ValueError, match="duplicate key 'expert_count'"):
         read_shard_index(str(out))
+
+
+@pytest.mark.parametrize(
+    "raw,message",
+    [(bytes([0xFF, 0xFE]) + b"{}", "is not valid UTF-8"), (b"{not json", "is not valid JSON")],
+)
+def test_a_shard_index_that_cannot_be_decoded_is_refused(tmp_path, raw, message):
+    from soup_cli.utils.layer_shard import read_shard_index
+
+    (tmp_path / "index.json").write_bytes(raw)
+    with pytest.raises(ValueError, match=message):
+        read_shard_index(str(tmp_path))
 
 
 def test_a_shard_index_that_is_not_an_object_is_refused(tmp_path):
