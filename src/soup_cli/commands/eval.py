@@ -92,7 +92,8 @@ def benchmark(
     ),
     batch_size: int = typer.Option(
         8, "--batch-size",
-        help="Batch size for evaluation",
+        min=1,
+        help="Batch size for evaluation (at least 1)",
     ),
     run_id: Optional[str] = typer.Option(
         None, "--run-id",
@@ -1383,6 +1384,7 @@ def gate_cmd(
 
     from soup_cli.eval.gate import (
         load_suite,
+        lost_baseline_coverage,
         resolve_baseline,
         run_gate,
         write_baseline_file,
@@ -1465,6 +1467,27 @@ def gate_cmd(
             for row in result.task_results
             if row.score is not None
         }
+        # #2951 — a run that could not score a task must not replace, or be
+        # written beside, a baseline that already covered it: the next run would
+        # have nothing to compare that task with. An empty map is left to the
+        # writer, which refuses it.
+        lost = lost_baseline_coverage(
+            scores,
+            required={task.name for task in eval_suite.tasks},
+            reference=baseline_scores,
+            output=write_baseline,
+        )
+        if lost:
+            if Path(write_baseline).exists():
+                outcome = f"keeping {quote_path(write_baseline)} as it was"
+            else:
+                outcome = f"not writing {quote_path(write_baseline)}"
+            console.print(
+                "[red]Cannot write --write-baseline:[/] "
+                f"{for_terminal(', '.join(lost))} not scored this run; "
+                f"{outcome}"
+            )
+            raise typer.Exit(EXIT_GATE_FAILED)
         try:
             written = write_baseline_file(write_baseline, scores)
         except (OSError, ValueError, TypeError) as exc:
@@ -1682,12 +1705,18 @@ def quant_check_cmd(
             after_gen = stub_generator("after")
             is_stub = True
 
-        result = run_quant_check(
-            before_gen=before_gen,
-            after_gen=after_gen,
-            tasks=pre_tasks,
-            stub=is_stub,
-        )
+        try:
+            result = run_quant_check(
+                before_gen=before_gen,
+                after_gen=after_gen,
+                tasks=pre_tasks,
+                stub=is_stub,
+            )
+        except (OSError, ValueError, ImportError, RuntimeError) as exc:
+            console.print(
+                f"[red]Quantization comparison failed: {for_terminal(str(exc))}[/]"
+            )
+            raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
     rendered = render(result, fmt=fmt)
     if fmt == "table":
         console.print(rendered)
@@ -1762,3 +1791,8 @@ _register_v07110(app, console)
 from soup_cli.commands._eval_retention import register as _register_retention  # noqa: E402
 
 _register_retention(app, console)
+
+# Register v0.78.x subcommand (eval export-check — #2048)
+from soup_cli.commands._eval_export_check import register as _register_export_check  # noqa: E402
+
+_register_export_check(app, console)
