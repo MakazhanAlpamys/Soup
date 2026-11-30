@@ -322,6 +322,25 @@ Generator = Callable[[str], str]
 
 
 @dataclass(frozen=True)
+class CorrectionEditScore:
+    """Per-edit paraphrase hit counts recorded by check 1 for replayable evidence."""
+
+    edit_id: str
+    old_hits: int
+    new_hits: int
+    n_paraphrases: int
+
+
+@dataclass(frozen=True)
+class HeldOutEditScore:
+    """Per-edit added-word recall recorded by check 2 for replayable evidence."""
+
+    edit_id: str
+    old_recall: float
+    new_recall: float
+
+
+@dataclass(frozen=True)
 class CorrectionsCheck:
     """``verdict.corrections`` of the loop iteration format."""
 
@@ -332,6 +351,7 @@ class CorrectionsCheck:
     n_paraphrases: int
     p_value: Optional[float]
     outcome: str  # pass | fail | insufficient | not_applicable
+    edits: Tuple[CorrectionEditScore, ...] = ()
 
     def to_dict(self) -> Dict[str, object]:
         return {
@@ -368,6 +388,7 @@ class HeldOutCheck:
     p_value: Optional[float]
     outcome: str  # pass | fail | weak | not_measured
     style: Optional[StyleNote] = None
+    edits: Tuple[HeldOutEditScore, ...] = ()
 
     def to_dict(self) -> Dict[str, object]:
         found: Dict[str, object] = {
@@ -380,7 +401,7 @@ class HeldOutCheck:
 
 
 def corrections_check(fixed: int, broken: int, ties: int, n_paraphrases: int, *,
-                      rows: int) -> CorrectionsCheck:
+                      rows: int, edits: Tuple[CorrectionEditScore, ...] = ()) -> CorrectionsCheck:
     """Check 1 from its counts. ``rows`` is how many corrections the file held.
 
     ``not_applicable`` when there are none; ``insufficient`` when fewer than ``MIN_DISCORDANT`` of
@@ -396,12 +417,13 @@ def corrections_check(fixed: int, broken: int, ties: int, n_paraphrases: int, *,
     else:
         outcome = "pass" if p_value is not None and p_value < SIGNIFICANT else "fail"
     return CorrectionsCheck(
-        fixed, broken, ties, fixed + broken + ties, n_paraphrases, p_value, outcome,
+        fixed, broken, ties, fixed + broken + ties, n_paraphrases, p_value, outcome, edits,
     )
 
 
 def held_out_check(
     better: int, worse: int, ties: int, style: Optional[StyleNote] = None,
+    edits: Tuple[HeldOutEditScore, ...] = (),
 ) -> HeldOutCheck:
     """Check 2 from its counts: ``not_measured`` below 5 edits, ``fail`` when the new version is
     significantly worse, ``weak`` below 10 edits, ``pass`` otherwise. ``style`` never decides."""
@@ -413,7 +435,38 @@ def held_out_check(
         outcome = "fail"
     else:
         outcome = "weak" if total < WEAK_BELOW else "pass"
-    return HeldOutCheck(better, worse, ties, total, p_value, outcome, style)
+    return HeldOutCheck(better, worse, ties, total, p_value, outcome, style, edits)
+
+
+def corrections_from_edits(edits: Sequence[CorrectionEditScore]) -> CorrectionsCheck:
+    """Recompute check 1 directly from per-edit hit counts."""
+    fixed = broken = ties = n_paraphrases = 0
+    for item in edits:
+        if item.new_hits > item.old_hits:
+            fixed += 1
+        elif item.new_hits < item.old_hits:
+            broken += 1
+        else:
+            ties += 1
+        n_paraphrases += item.n_paraphrases
+    return corrections_check(
+        fixed, broken, ties, n_paraphrases, rows=len(edits), edits=tuple(edits),
+    )
+
+
+def held_out_from_edits(
+    edits: Sequence[HeldOutEditScore], *, style: Optional[StyleNote] = None,
+) -> HeldOutCheck:
+    """Recompute check 2 directly from per-edit recall values."""
+    better = worse = ties = 0
+    for item in edits:
+        if item.new_recall > item.old_recall:
+            better += 1
+        elif item.new_recall < item.old_recall:
+            worse += 1
+        else:
+            ties += 1
+    return held_out_check(better, worse, ties, style=style, edits=tuple(edits))
 
 
 def check_corrections(old_gen: Generator, new_gen: Generator,
@@ -431,16 +484,26 @@ def check_corrections(old_gen: Generator, new_gen: Generator,
         [added_recall_hit(edit.expected, edit.original, new_gen(q)) for q in edit.paraphrases]
         for edit in edits
     ]
-    fixed = broken = ties = 0
-    for before, after in zip(old_hits, new_hits):
-        if sum(after) > sum(before):
-            fixed += 1
-        elif sum(after) < sum(before):
-            broken += 1
-        else:
-            ties += 1
-    n_paraphrases = sum(len(edit.paraphrases) for edit in edits)
-    return corrections_check(fixed, broken, ties, n_paraphrases, rows=len(edits))
+    edit_scores = tuple(
+        CorrectionEditScore(
+            edit_id=edit.edit_id,
+            old_hits=sum(before),
+            new_hits=sum(after),
+            n_paraphrases=len(edit.paraphrases),
+        )
+        for edit, before, after in zip(edits, old_hits, new_hits)
+    )
+    return corrections_from_edits(edit_scores)
+
+
+def style_note(preferred_new: int, preferred_old: int) -> Optional[StyleNote]:
+    """Build a :class:`StyleNote` from pairwise preference counts, or ``None`` if unmeasured."""
+    total = preferred_new + preferred_old
+    if total < 1:
+        return None
+    tail = sign_test(max(preferred_new, preferred_old), total)
+    p_val = None if tail is None else min(1.0, 2 * tail)
+    return StyleNote(preferred_new, preferred_old, total, p_val)
 
 
 def style_from_win_rate(win_rate: object, n: int) -> Optional[StyleNote]:
@@ -455,9 +518,7 @@ def style_from_win_rate(win_rate: object, n: int) -> Optional[StyleNote]:
     if not 0 <= win_rate <= 1 or n < 1:
         return None
     new = min(n, int(win_rate * n + 0.5 + 1e-9))
-    old = n - new
-    tail = sign_test(max(new, old), n)  # n >= 1 here, so this is a number
-    return StyleNote(new, old, n, None if tail is None else min(1.0, 2 * tail))
+    return style_note(new, n - new)
 
 
 def check_held_out(old_gen: Generator, new_gen: Generator, edits: Sequence[HeldOutEdit], *,
@@ -472,22 +533,20 @@ def check_held_out(old_gen: Generator, new_gen: Generator, edits: Sequence[HeldO
     words = [added_words(edit.expected, edit.original) for edit in edits]
     old_answers = [old_gen(edit.prompt) for edit in edits]
     new_answers = [new_gen(edit.prompt) for edit in edits]
-    better = worse = ties = 0
-    for edit_words, before, after in zip(words, old_answers, new_answers):
-        held_before = words_present(before, edit_words)
-        held_after = words_present(after, edit_words)
-        if held_after > held_before:
-            better += 1
-        elif held_after < held_before:
-            worse += 1
-        else:
-            ties += 1
+    edit_scores = tuple(
+        HeldOutEditScore(
+            edit_id=edit.edit_id,
+            old_recall=(words_present(before, edit_words) / len(edit_words)) if edit_words else 0.0,
+            new_recall=(words_present(after, edit_words) / len(edit_words)) if edit_words else 0.0,
+        )
+        for edit, edit_words, before, after in zip(edits, words, old_answers, new_answers)
+    )
     style = None
     if judge_rate is not None and edits:
         triples = [(edit.prompt, before, after)
                    for edit, before, after in zip(edits, old_answers, new_answers)]
         style = style_from_win_rate(judge_rate(triples), len(edits))
-    return held_out_check(better, worse, ties, style)
+    return held_out_from_edits(edit_scores, style=style)
 
 
 # ---------------------------------------------------------------------------
