@@ -182,11 +182,12 @@ def init(
         receipt_text = Text.assemble(
             ("Config saved to ", "bold green"),
             terminal_text(output_path, style="bold green"),
-            "\n\nNext step:\nProvide training data at ",
-            (str(train_path), "bold"),
-            " (or edit data.train in the config) before running:\n",
+            "\n\nNext step: ",
             ("soup train --config ", "bold"),
             terminal_text(output_path, style="bold"),
+            "\n\nProvide training data at ",
+            (str(train_path), "bold"),
+            " (or edit data.train in the config) before running.",
         )
     else:
         receipt_text = Text.assemble(
