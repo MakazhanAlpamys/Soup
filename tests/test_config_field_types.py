@@ -18,7 +18,15 @@ WRONG_VALUES = [0, True, "false", [], {}, 1.5]
 REQUIRED = {
     "SoupConfig": {"base": "Qwen/Qwen2.5-0.5B-Instruct", "data": {"train": "train.jsonl"}},
     "DataConfig": {"train": "train.jsonl"},
+    # A list gives alternatives for models whose required fields depend on a mode: a default
+    # round-trips when it validates under at least one of them.
+    "LoraLayersConfig": [{"method": "fixed", "layers": [0]}, {"method": "random", "k": 1}],
 }
+
+
+def _required_alternatives(model):
+    required = REQUIRED.get(model.__name__, {})
+    return required if isinstance(required, list) else [required]
 
 
 def _reachable_models(annotation, found):
@@ -53,7 +61,7 @@ def test_walk_reaches_every_section():
 @pytest.mark.parametrize(("model", "name"), FIELDS)
 def test_wrong_typed_value_is_a_validation_error(model, name):
     for value in WRONG_VALUES:
-        payload = {**REQUIRED.get(model.__name__, {}), name: value}
+        payload = {**_required_alternatives(model)[0], name: value}
         try:
             model.model_validate(payload)
         except ValidationError:
@@ -65,8 +73,14 @@ def test_default_value_still_validates(model, name):
     field = model.model_fields[name]
     if field.is_required() or field.default_factory is not None:
         pytest.skip("no plain default to round-trip")
-    payload = {**REQUIRED.get(model.__name__, {}), name: field.default}
-    model.model_validate(payload)
+    errors = []
+    for required in _required_alternatives(model):
+        try:
+            model.model_validate({**required, name: field.default})
+            return
+        except ValidationError as exc:
+            errors.append(exc)
+    raise errors[0]
 
 
 @pytest.mark.parametrize(
