@@ -293,3 +293,43 @@ def test_resume_source_reads_the_step_from_trainer_state(tmp_path, monkeypatch):
     assert checkpoint_step(run / "last") == 4
     write_recipe(run, dataclasses.replace(resolve_l2l_recipe(_tcfg()), start_step=4))
     assert validate_resume_source(run / "last", None) is None
+
+
+@pytest.mark.requires_symlink
+def test_publishing_a_recipe_does_not_write_through_a_checkpoint_link(tmp_path, monkeypatch):
+    from soup_cli.utils.l2l_recipe import write_run_recipe
+
+    monkeypatch.chdir(tmp_path)
+    run, other = tmp_path / "run", tmp_path / "other" / "checkpoint-3"
+    (run / "checkpoint-4").mkdir(parents=True)
+    other.mkdir(parents=True)
+    (run / "checkpoint-3").symlink_to(other, target_is_directory=True)
+    write_recipe(run, resolve_l2l_recipe(_tcfg(gradient_accumulation_steps=4)))
+
+    write_run_recipe(run, resolve_l2l_recipe(_tcfg()))
+
+    assert load_recipe(run / "checkpoint-4").effective_k == 4
+    assert list(other.iterdir()) == []
+    assert load_recipe(run).effective_k == 8
+
+
+@pytest.mark.parametrize("should_save", [True, False])
+def test_only_the_saving_process_records_a_checkpoint(tmp_path, monkeypatch, should_save):
+    pytest.importorskip("transformers")
+    from soup_cli.utils.l2l_recipe import checkpoint_recipe_context
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "run" / "checkpoint-2").mkdir(parents=True)
+    callbacks = []
+    trainer = SimpleNamespace(
+        add_callback=callbacks.append, remove_callback=callbacks.remove
+    )
+    recipe = resolve_l2l_recipe(_tcfg())
+    with checkpoint_recipe_context(trainer, str(tmp_path / "run"), recipe):
+        callbacks[0].on_save(
+            SimpleNamespace(should_save=should_save, output_dir=str(tmp_path / "run")),
+            SimpleNamespace(global_step=2),
+            None,
+        )
+    assert callbacks == []
+    assert (tmp_path / "run" / "checkpoint-2" / RECIPE_NAME).is_file() is should_save
