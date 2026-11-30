@@ -2039,7 +2039,12 @@ class StreamingSetupMixin:
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "
             f"{effective_k} micro-batch(es)"
-            + (f", split over {split_gpus} GPUs" if devices else "")
+            + (
+                f", split over {min(split_gpus, effective_k)} GPUs (one per micro-batch; "
+                "the VRAM pre-flight measured the primary GPU only)"
+                if devices
+                else ""
+            )
         )
         return trainer
 

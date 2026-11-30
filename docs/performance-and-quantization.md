@@ -1225,8 +1225,12 @@ training:
   `soup train`. Leave out `--gpus` and start one process. Each layer is read into the
   primary GPU's pool and copied to the other GPU, and the GPUs run alternating
   micro-batches. The primary runs the embedding and loss and receives the adapter
-  gradients for one optimizer update. Each participating GPU needs room for a decoder
-  layer and its share of the compute. Split windows require `lora.dropout: 0`, zero model
+  gradients for one optimizer update. Each GPU takes whole micro-batches, so
+  `l2l_split_gpus` may not exceed `gradient_accumulation_steps` (refused at config load),
+  and a short last window uses fewer GPUs. Each participating GPU needs room for a decoder
+  layer and its share of the compute. The VRAM pre-flight and its measured probe run on
+  the primary GPU only: a secondary GPU's capacity is not checked before the first
+  window, so check it yourself. Split windows require `lora.dropout: 0`, zero model
   dropout and a frozen embedding. Routed experts, reference passes and frozen-prefix
   caching are refused.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.

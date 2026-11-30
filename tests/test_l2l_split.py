@@ -76,6 +76,12 @@ def test_split_gpu_count_outside_bounds(value, message):
             "training.l2l_split_gpus requires training.lora.dropout=0 for SFT.",
         ),
         (
+            {"gradient_accumulation_steps": 1},
+            "training.l2l_split_gpus=2 needs at least that many micro-batches per window: "
+            "an L2L window runs training.gradient_accumulation_steps=1, one device per "
+            "micro-batch. Raise gradient_accumulation_steps or lower l2l_split_gpus.",
+        ),
+        (
             {"stream_loss_chunk": 16},
             "training.l2l cannot be combined with training.stream_loss_chunk: each builds "
             "its own trainer or replaces how the loss is computed (the L2L loss bypasses "

@@ -4171,8 +4171,10 @@ class TrainingConfig(BaseModel):
         le=8,
         description=(
             "BETA. Split a dense SFT L2L window across this many visible CUDA devices in "
-            "one process. Values above 1 require training.l2l=true and zero dropout. "
-            "Launch without --gpus."
+            "one process. Values above 1 require training.l2l=true and zero dropout, and "
+            "at most gradient_accumulation_steps (one device per micro-batch; a short last "
+            "window uses fewer). Launch without --gpus. The VRAM pre-flight measures the "
+            "primary GPU only."
         ),
     )
     l2l_activation_codec: Literal["none", "fp8_e4m3"] = Field(
@@ -8576,6 +8578,15 @@ class SoupConfig(BaseModel):
             )
         if tcfg.l2l_split_gpus > 1 and tcfg.lora.dropout:
             raise ValueError("training.l2l_split_gpus requires training.lora.dropout=0 for SFT.")
+        if tcfg.l2l_split_gpus > tcfg.gradient_accumulation_steps:
+            # Devices take whole micro-batches, so a window of k uses at most k of them.
+            raise ValueError(
+                f"training.l2l_split_gpus={tcfg.l2l_split_gpus} needs at least that many "
+                "micro-batches per window: an L2L window runs "
+                f"training.gradient_accumulation_steps={tcfg.gradient_accumulation_steps}, "
+                "one device per micro-batch. Raise gradient_accumulation_steps or lower "
+                "l2l_split_gpus."
+            )
         own_trainer = [
             name
             for name, is_set in (
