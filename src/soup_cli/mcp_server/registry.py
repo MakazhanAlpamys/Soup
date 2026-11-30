@@ -814,9 +814,10 @@ def tool_ship_evidence(args: dict) -> dict:
 
     payload = _read_json_under_cwd(_require_str(args, "evidence"), "evidence")
     threshold = args.get("forgetting_threshold", DEFAULT_FORGETTING_THRESHOLD)
+    gate = args.get("gate")
     try:
         verdict = verdict_from_evidence(
-            payload, forgetting_threshold=threshold
+            payload, forgetting_threshold=threshold, gate=gate,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         raise McpToolError(_evidence_error_message(exc)) from exc
@@ -1359,6 +1360,11 @@ def _readonly_specs() -> list[ToolSpec]:
                         "type": "number",
                         "minimum": 0,
                         "maximum": 1,
+                    },
+                    "gate": {
+                        "type": "string",
+                        "description": "Optional decision gate (e.g. loop-v2) matching the "
+                        "evidence file.",
                     },
                 },
                 "required": ["evidence"],

@@ -48,6 +48,9 @@ _FILE_FLAG_NO_BUFFERING = 0x20000000
 _RAW_IO_MAX_BYTES = (1 << 31) - 1
 
 
+_CLOSED_WHILE_READING = "the activation store was closed while a chunk was still being read"
+
+
 def sector_round_up(nbytes: int) -> int:
     """``nbytes`` rounded up to a whole number of sectors."""
     return -(-int(nbytes) // SECTOR_BYTES) * SECTOR_BYTES
@@ -684,6 +687,8 @@ class ActivationStore:
     def get(self, layer: int, mb: int) -> Any:
         """The stored activation as a NEW tensor on the store's device, in its put shape."""
         self._raise_if_failed()
+        if self._closing:
+            raise RuntimeError(_CLOSED_WHILE_READING)
         key = (layer, mb)
         shape = self._shapes.get(key, self.mb_shapes[mb])
         if not self.is_spilled(layer):
@@ -694,13 +699,17 @@ class ActivationStore:
         started = time.perf_counter()
         with self._cond:
             while key not in self._ready:
-                if self._error is not None:
+                if self._error is not None or self._closing:
                     break
                 self._cond.wait(0.5)
+            # The workers stop on close, so a chunk still missing here never arrives.
+            closing = self._closing
             buf = self._ready.pop(key, None)
             self._requested.discard(key)
         self.stats.get_wait_s += time.perf_counter() - started
         self._raise_if_failed()
+        if closing:
+            raise RuntimeError(_CLOSED_WHILE_READING)
         out = self._typed(buf, shape).to(self.device, non_blocking=self.is_cuda, copy=True)
         self._read_ring.release(buf, self._record())
         return out
