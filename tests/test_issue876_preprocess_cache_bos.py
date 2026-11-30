@@ -113,7 +113,7 @@ def _run_preprocess(tmp_path, monkeypatch, tok, *, messages, max_length=2048):
 
     @contextmanager
     def normalized_rows(*args, **kwargs):
-        yield [{"messages": messages}]
+        yield {"train": [{"messages": messages}]}
 
     monkeypatch.setattr("soup_cli.data.preprocess.preprocessing_rows", normalized_rows)
     result = CliRunner().invoke(app, ["data", "preprocess", "soup.yaml", "--yes"])

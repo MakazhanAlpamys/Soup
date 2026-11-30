@@ -297,7 +297,7 @@ class TestPreprocessCachePathEOS:
 
         @contextmanager
         def normalized_rows(*args, **kwargs):
-            yield rows
+            yield {"train": rows}
 
         monkeypatch.setattr("soup_cli.data.preprocess.preprocessing_rows", normalized_rows)
         result = CliRunner().invoke(app, ["data", "preprocess", "soup.yaml", "--yes"])

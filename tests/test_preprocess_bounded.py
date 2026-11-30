@@ -39,11 +39,14 @@ def _invoke():
 
 
 def _cache(tmp_path):
-    from datasets import load_from_disk
+    from datasets import DatasetDict, load_from_disk
 
     path, = [entry for entry in (tmp_path / ".soup-tokenized").iterdir() if entry.is_dir()]
     metadata = json.loads((path / "metadata.json").read_text())
-    return path, load_from_disk(str(path)).to_list(), metadata
+    loaded = load_from_disk(str(path))
+    if isinstance(loaded, DatasetDict):
+        loaded = loaded["train"]
+    return path, loaded.to_list(), metadata
 
 
 @pytest.mark.parametrize("pool_size,ratio", [(0, 0.4), (3, 0.001), (3, 0.5), (25, 0.4),
@@ -74,9 +77,10 @@ def test_split_and_replay_match_existing_loader(
             with preprocessing_rows(cfg.data, cfg.task):
                 pass
         return
-    expected = load_dataset(cfg.data)["train"]
+    expected = load_dataset(cfg.data)
     with preprocessing_rows(cfg.data, cfg.task) as actual:
-        assert list(actual) == expected
+        assert set(actual) == set(expected)
+        assert {name: list(rows) for name, rows in actual.items()} == expected
 
 
 @pytest.mark.parametrize("task,fmt,rows", [
@@ -101,7 +105,7 @@ def test_public_cli_rows_and_metadata_match_eager_path(tmp_path, monkeypatch, ta
 
     @contextmanager
     def eager_rows(config, task):
-        yield load_dataset(config)["train"]
+        yield load_dataset(config)
 
     monkeypatch.setattr(preprocess, "preprocessing_rows", eager_rows)
     result = _invoke()
@@ -126,7 +130,7 @@ def test_reader_and_formatter_diagnostics_match_eager_loader(tmp_path, monkeypat
     expected = load_dataset(cfg.data)["train"]
     expected_output = " ".join(strip_ansi(capsys.readouterr().out).split())
     with preprocessing_rows(cfg.data, cfg.task) as rows:
-        assert list(rows) == expected
+        assert list(rows["train"]) == expected
     assert " ".join(strip_ansi(capsys.readouterr().out).split()) == expected_output
 
 
@@ -141,7 +145,7 @@ def test_unsupported_replay_format_keeps_media_validation(tmp_path, monkeypatch)
     cfg = _config(tmp_path, monkeypatch, extra="  replay: replay.jsonl\n")
     expected = load_dataset(cfg.data)["train"]
     with preprocessing_rows(cfg.data, cfg.task) as rows:
-        assert list(rows) == expected
+        assert list(rows["train"]) == expected
 
 
 def test_batches_and_shards_finish_before_the_last_row(tmp_path, monkeypatch):
@@ -370,9 +374,17 @@ def test_cli_split_replay_matches_eager_full_corpus_oracle(tmp_path, monkeypatch
     assert actual == expected
     assert metadata["row_count"] == len(expected) == 12
     assert metadata["dataset_key"]["val_split"] == 0.3
+    from datasets import load_from_disk
+
+    cache = load_from_disk(str(_cache(tmp_path)[0]))
+    expected_val = list(data._tokenize_cache_rows(
+        load_dataset(cfg.data)["val"], _tokenizer(),
+        preprocess_mask_mode(cfg.data, cfg.training), 64, False, cfg.base,
+    ))
+    assert cache["val"].to_list() == expected_val
 
 
-def _measure_cli_working_set(tmp_path):
+def _measure_cli_working_set(tmp_path, val_split):
     import gc
     import tracemalloc
 
@@ -380,10 +392,12 @@ def _measure_cli_working_set(tmp_path):
 
     _config(tmp_path, monkeypatch)
     yaml = tmp_path / "soup.yaml"
-    yaml.write_text(yaml.read_text().replace("max_length: 64", "max_length: 512"))
+    yaml.write_text(yaml.read_text().replace("max_length: 64", "max_length: 512").replace(
+        "val_split: 0.0", f"val_split: {val_split}",
+    ))
     row = {"messages": [{"role": "user", "content": "What ?"},
                         {"role": "assistant", "content": "Paris " * 256}]}
-    _write(tmp_path / "data.jsonl", [row])
+    _write(tmp_path / "data.jsonl", [row, row])
     assert _invoke().exit_code == 0
     peaks = []
     for count in (400, 6400):
@@ -402,21 +416,22 @@ def _measure_cli_working_set(tmp_path):
     return peaks
 
 
-def _memory_worker(root, output):
+def _memory_worker(root, output, val_split):
     try:
-        output.put((_measure_cli_working_set(Path(root)), None))
+        output.put((_measure_cli_working_set(Path(root), val_split), None))
     except Exception as error:
         output.put((None, repr(error)))
         raise
 
 
-def test_full_cli_python_working_set_is_bounded(tmp_path):
+@pytest.mark.parametrize("val_split", [0.0, 0.5])
+def test_full_cli_python_working_set_is_bounded(tmp_path, val_split):
     import multiprocessing
 
     # A fresh interpreter excludes tracer state and background work from other tests.
     context = multiprocessing.get_context("spawn")
     output = context.Queue()
-    process = context.Process(target=_memory_worker, args=(str(tmp_path), output))
+    process = context.Process(target=_memory_worker, args=(str(tmp_path), output, val_split))
     process.start()
     try:
         process.join(timeout=300)
@@ -540,7 +555,7 @@ def test_spooled_diagnostic_path_cannot_emit_terminal_controls(tmp_path, monkeyp
     cfg.data.train = "bad\x1b[2J.jsonl"
     _write(tmp_path / cfg.data.train, [{}, _ROW])
     with preprocessing_rows(cfg.data, cfg.task) as rows:
-        assert list(rows) == [_ROW]
+        assert list(rows["train"]) == [_ROW]
     output = capsys.readouterr().out
     assert "rows dropped" in output
     assert "\x1b" not in output
@@ -561,8 +576,108 @@ def test_replayed_diagnostics_remove_rendering_escapes(tmp_path, monkeypatch, ca
     expected = capsys.readouterr().out
     assert "\x1b[" in expected
     with preprocessing_rows(cfg.data, cfg.task) as rows:
-        assert list(rows) == [_ROW]
+        assert list(rows["train"]) == [_ROW]
     actual = capsys.readouterr().out
     assert "\x1b" not in actual
     assert actual.endswith("\n")
     assert actual == strip_ansi(expected)
+
+
+@pytest.mark.parametrize("damage", [
+    None, "manifest", "wrong_manifest", "duplicate_manifest", "train_metadata", "val_count",
+    "val_schema", "split_path",
+])
+def test_split_validation_reads_both_splits_and_closes_handles(tmp_path, monkeypatch, damage):
+    import pyarrow as arrow
+
+    from soup_cli.utils import preprocess_arrow
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(preprocess_arrow, "_BATCH_ROWS", 1)
+    monkeypatch.setattr(preprocess_arrow, "_SHARD_ROWS", 1)
+    row = {"input_ids": [1, 2], "labels": [-100, 2], "attention_mask": [1, 1]}
+    splits = {}
+    for name in ("train", "val"):
+        folder = tmp_path / name
+        folder.mkdir()
+        splits[name] = preprocess_arrow.PreparedDataset(iter([row] * 2), folder)
+    prepared = preprocess_arrow.PreparedDatasetDict(splits)
+    staging = tmp_path / "staging"
+    prepared.save_to_disk(str(staging))
+    handles = []
+    real_open = arrow.OSFile
+
+    def open_file(*args, **kwargs):
+        assert all(handle.closed for handle in handles)
+        handle = real_open(*args, **kwargs)
+        handles.append(handle)
+        return handle
+
+    monkeypatch.setattr(arrow, "OSFile", open_file)
+    with patch("datasets.load_from_disk", side_effect=AssertionError("whole-cache load")):
+        preprocess_arrow.validate_staged_arrow(staging, 2, prepared.features, prepared.split_counts)
+        assert len(handles) == 4 and all(handle.closed for handle in handles)
+        if damage == "manifest":
+            (staging / "dataset_dict.json").write_text('{"splits": ["train"]}')
+        elif damage == "wrong_manifest":
+            (staging / "dataset_dict.json").write_text('{"splits": ["train", "other"]}')
+        elif damage == "duplicate_manifest":
+            (staging / "dataset_dict.json").write_text('{"splits": ["train", "val", "val"]}')
+        elif damage == "val_count":
+            prepared.split_counts["val"] += 1
+        elif damage == "val_schema":
+            path = staging / "val" / "dataset_info.json"
+            info = json.loads(path.read_text())
+            del info["features"]["labels"]
+            path.write_text(json.dumps(info))
+        elif damage == "split_path":
+            (staging / "val").rename(tmp_path / "outside")
+            prepared.split_counts["../outside"] = prepared.split_counts.pop("val")
+            (staging / "dataset_dict.json").write_text('{"splits": ["train", "../outside"]}')
+        if damage:
+            message = "inside staging" if damage == "split_path" else "does not match"
+            with pytest.raises(ValueError, match=message):
+                preprocess_arrow.validate_staged_arrow(
+                    staging, 3 if damage == "train_metadata" else 2,
+                    prepared.features, prepared.split_counts,
+                )
+    assert all(handle.closed for handle in handles)
+    staging.rename(tmp_path / "renamed")
+
+
+@pytest.mark.parametrize("fault", ["tokenization", "validation"])
+def test_validation_split_failure_preserves_previous_cache(tmp_path, monkeypatch, fault):
+    from datasets import load_from_disk
+
+    from soup_cli.commands import data
+    from soup_cli.utils import preprocess_arrow
+
+    _write(tmp_path / "data.jsonl", [_ROW] * 10)
+    _config(tmp_path, monkeypatch)
+    yaml = tmp_path / "soup.yaml"
+    yaml.write_text(yaml.read_text().replace("val_split: 0.0", "val_split: 0.5"))
+    assert _invoke().exit_code == 0
+    cache, _, metadata = _cache(tmp_path)
+    previous = {name: split.to_list() for name, split in load_from_disk(str(cache)).items()}
+    tokenize, validate = data._tokenize_cache_rows, preprocess_arrow.validate_staged_arrow
+
+    def fail_tokens(*args, **kwargs):
+        if kwargs.get("split_label") == "Val":
+            raise ValueError("injected validation tokenization failure")
+        yield from tokenize(*args, **kwargs)
+
+    def fail_validation(path, *args, **kwargs):
+        validate(path, *args, **kwargs)
+        if path.name == "val":
+            raise ValueError("injected validation shard failure")
+
+    if fault == "tokenization":
+        monkeypatch.setattr(data, "_tokenize_cache_rows", fail_tokens)
+    else:
+        monkeypatch.setattr(preprocess_arrow, "validate_staged_arrow", fail_validation)
+    result = _invoke()
+    assert result.exit_code == 1
+    assert "injected validation" in str(result.exception)
+    assert {name: split.to_list() for name, split in load_from_disk(str(cache)).items()} == previous
+    assert json.loads((cache / "metadata.json").read_text()) == metadata
+    assert not list(cache.parent.glob(".tmp_*"))

@@ -37,7 +37,10 @@ class PreparedDataset:
 
         def write_batch():
             nonlocal writer, shard_bytes, shard_rows, batch_tokens
-            dataset = Dataset.from_list(batch, features=self.features)
+            dataset = (
+                Dataset.from_list(batch, features=self.features) if batch
+                else Dataset.from_dict({name: [] for name in self.features}, features=self.features)
+            )
             if not files:
                 dataset.info.write_to_directory(str(folder))
             if writer is None:
@@ -69,7 +72,7 @@ class PreparedDataset:
                 batch_tokens += len(row["input_ids"])
                 if len(batch) >= _BATCH_ROWS or batch_tokens >= _BATCH_TOKENS:
                     write_batch()
-            if batch:
+            if batch or not files:
                 write_batch()
             if writer is not None:
                 writer.finalize()
@@ -87,12 +90,44 @@ class PreparedDataset:
         shutil.copytree(self.folder, path, dirs_exist_ok=True)
 
 
-def validate_staged_arrow(staging: Path, row_count: int, features) -> None:
+class PreparedDatasetDict:
+    """The upstream train/val layout, backed by independently prepared split shards."""
+
+    def __init__(self, splits: dict[str, PreparedDataset]) -> None:
+        self.splits = splits
+        self.num_rows = splits["train"].num_rows
+        self.features = splits["train"].features
+        self.split_counts = {name: dataset.num_rows for name, dataset in splits.items()}
+
+    def save_to_disk(self, path: str) -> None:
+        folder = Path(path)
+        folder.mkdir(parents=True, exist_ok=True)
+        for name, dataset in self.splits.items():
+            dataset.save_to_disk(str(folder / name))
+        with (folder / "dataset_dict.json").open("w", encoding="utf-8") as handle:
+            json.dump({"splits": list(self.splits)}, handle)
+
+
+def validate_staged_arrow(staging: Path, row_count: int, features, split_counts=None) -> None:
     """Read record batches with ordinary file handles, never whole-cache memory maps."""
     import pyarrow as arrow
     from datasets import DatasetInfo
 
     from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
+
+    if split_counts is not None:
+        with (staging / "dataset_dict.json").open(encoding="utf-8") as handle:
+            names = json.load(handle)["splits"]
+        if (set(names) != set(split_counts) or len(names) != len(split_counts)
+                or split_counts.get("train") != row_count):
+            raise ValueError("preprocess staged Arrow does not match")
+        for name, count in split_counts.items():
+            split = staging / name
+            enforce_under_cwd_and_no_symlink(str(split), "preprocess staged split")
+            if split.parent != staging:
+                raise ValueError("preprocess staged split must be inside staging")
+            validate_staged_arrow(split, count, features)
+        return
 
     info = DatasetInfo.from_directory(str(staging))
     with (staging / "state.json").open(encoding="utf-8") as handle:

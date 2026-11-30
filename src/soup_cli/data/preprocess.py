@@ -7,7 +7,7 @@ import math
 import random
 import sqlite3
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -111,7 +111,7 @@ def preprocessing_rows(config, task: str):
                 and Path(path).suffix.lower() == ".jsonl" for path in paths)
     )
     if not eligible:
-        yield loader.load_dataset(config).get("train", [])
+        yield loader.load_dataset(config)
         return
 
     with TemporaryDirectory(prefix="soup-preprocess-rows-") as folder:
@@ -174,7 +174,7 @@ def preprocessing_rows(config, task: str):
                 )
                 raise
             if not supported:
-                yield loader.load_dataset(config).get("train", [])
+                yield loader.load_dataset(config)
                 return
             diagnostics = captured.get()
             loader.console.print(
@@ -193,13 +193,21 @@ def preprocessing_rows(config, task: str):
             if config.replay:
                 _mix_replay(connection, train_count, counts[1], config)
             connection.commit()
-            with closing(connection.execute(
-                "SELECT rows.data FROM ordering JOIN rows "
-                "ON rows.source = ordering.source AND rows.position = ordering.row_position "
-                "ORDER BY ordering.position"
-            )) as cursor:
-                rows = (json.loads(data) for (data,) in cursor)
+            with ExitStack() as stack:
+                cursor = stack.enter_context(closing(connection.execute(
+                    "SELECT rows.data FROM ordering JOIN rows "
+                    "ON rows.source = ordering.source AND rows.position = ordering.row_position "
+                    "ORDER BY ordering.position"
+                )))
+                rows = {"train": (json.loads(data) for (data,) in cursor)}
+                if config.val_split > 0:
+                    validation = stack.enter_context(closing(connection.execute(
+                        "SELECT data FROM rows WHERE source = 0 AND position >= ? "
+                        "ORDER BY position", (train_count,),
+                    )))
+                    rows["val"] = (json.loads(data) for (data,) in validation)
                 try:
                     yield rows
                 finally:
-                    rows.close()
+                    for split in rows.values():
+                        split.close()
