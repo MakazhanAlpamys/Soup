@@ -340,6 +340,20 @@ def test_reader_refuses_a_file_with_a_tensor_the_index_does_not_name(tmp_path):
         _reader(path, info)
 
 
+def test_reader_refuses_a_tensor_that_is_not_aligned_to_its_dtype(tmp_path):
+    import struct
+
+    path, info = _written(tmp_path)
+    raw = Path(path).read_bytes()
+    size = struct.unpack("<Q", raw[:8])[0]
+    header, data = raw[8 : 8 + size].rstrip(), raw[8 + size :]
+    # One header byte off a float32 boundary: every tensor starts misaligned in the file.
+    header += b" " * ((1 - len(header)) % 4)
+    Path(path).write_bytes(struct.pack("<Q", len(header)) + header + data)
+    with pytest.raises(ValueError, match="'0.gate_up' is not aligned to its dtype"):
+        _reader(path, info)
+
+
 def test_reader_refuses_nf4_specs_for_only_one_part(tmp_path):
     from soup_cli.utils.layer_shard import NF4WeightSpec
 
@@ -638,6 +652,30 @@ def test_a_symlinked_layer_file_pointing_outside_the_store_is_refused(tmp_path):
     os.symlink(outside, leaf)
     with pytest.raises(ValueError, match="layer_000.safetensors' resolves outside the store"):
         layer_paths(str(out), index)
+
+
+@pytest.mark.requires_symlink
+@pytest.mark.parametrize("name", ["layer_000.safetensors", "experts_000.safetensors"])
+def test_inspecting_a_cache_with_an_outside_link_stops_and_touches_nothing(tmp_path, name):
+    import os
+
+    from soup_cli.utils.layer_shard import inspect_shard_cache
+
+    _, out, index = _main_cache(tmp_path)
+    leaf = out / name
+    outside = tmp_path / "elsewhere.safetensors"
+    outside.write_bytes(leaf.read_bytes())
+    leaf.unlink()
+    os.symlink(outside, leaf)
+    before = outside.read_bytes()
+    with pytest.raises(ValueError) as caught:
+        inspect_shard_cache(
+            str(out), index.dtype, index.source_fingerprint, index.source_files, index.quant,
+            index.double_quant, index.quant_device, expert_layout=index.expert_layout,
+        )
+    assert "resolves outside the store root" in str(caught.value)
+    assert "Move the file into the store, or delete the link" in str(caught.value)
+    assert leaf.is_symlink() and outside.read_bytes() == before
 
 
 @pytest.mark.requires_symlink
