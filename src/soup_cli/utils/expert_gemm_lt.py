@@ -5,7 +5,6 @@ from __future__ import annotations
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import sysconfig
@@ -16,6 +15,8 @@ from hashlib import sha256
 from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
+
+from soup_cli.utils.tool_paths import find_tool
 
 FIELD = "training.stream_expert_gemm='lt_fused'"
 MAX_VISIT_ROWS = 128
@@ -261,7 +262,7 @@ def _cuda_roots(cpp: Any) -> tuple[Path, ...]:
     home = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or cpp.CUDA_HOME
     if home:
         roots.append(Path(home))
-    nvcc = shutil.which(NVCC)
+    nvcc = find_tool(NVCC)
     if nvcc:
         roots.append(Path(nvcc).parent.parent)
     spec = find_spec("nvidia")
@@ -281,7 +282,7 @@ class BuildSpec:
 
 def _build_spec(cpp: Any, cuda_version: str, *, kernels: bool) -> BuildSpec:
     compiler = cpp.get_cxx_compiler()
-    if not shutil.which(compiler):
+    if not find_tool(compiler):
         raise RuntimeError("no C++ compiler found")
     if not cpp.is_ninja_available():
         raise RuntimeError("Ninja is required")

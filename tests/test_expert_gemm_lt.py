@@ -122,7 +122,7 @@ def test_strict_build_names_the_missing_tool(monkeypatch, tmp_path, missing, mes
         get_cxx_compiler=lambda: "c++", is_ninja_available=lambda: missing != "ninja",
         CUDA_HOME=None,
     )
-    monkeypatch.setattr(lt.shutil, "which", lambda _: None if missing == "compiler" else "c++")
+    monkeypatch.setattr(lt, "find_tool", lambda _: None if missing == "compiler" else "c++")
     monkeypatch.setattr(lt, "_cuda_roots", lambda _: (tmp_path,))
     (tmp_path / "bin").mkdir()
     if missing != "nvcc":
@@ -140,7 +140,7 @@ def test_cuda_major_mismatch_is_refused_before_jit(monkeypatch, tmp_path):
     from soup_cli.utils import expert_gemm_lt as lt
 
     cpp = SimpleNamespace(get_cxx_compiler=lambda: "c++", is_ninja_available=lambda: True)
-    monkeypatch.setattr(lt.shutil, "which", lambda _: "c++")
+    monkeypatch.setattr(lt, "find_tool", lambda _: "c++")
     monkeypatch.setattr(lt, "_cuda_roots", lambda _: (tmp_path,))
     include = tmp_path / "include"
     include.mkdir()
