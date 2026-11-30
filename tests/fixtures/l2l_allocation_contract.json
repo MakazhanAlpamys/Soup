@@ -17,7 +17,7 @@
       "ring": 1,
       "pin": false,
       "spill_layers": 1,
-      "expected_bytes": 8194
+      "expected_bytes": 16384
     },
     {
       "n_layers": 1,
@@ -53,7 +53,7 @@
       "ring": 8,
       "pin": false,
       "spill_layers": 1,
-      "expected_bytes": 65552
+      "expected_bytes": 131072
     },
     {
       "n_layers": 1,
@@ -305,7 +305,7 @@
       "ring": 1,
       "pin": false,
       "spill_layers": 2,
-      "expected_bytes": 8200
+      "expected_bytes": 16390
     },
     {
       "n_layers": 5,
@@ -314,7 +314,7 @@
       "ring": 1,
       "pin": false,
       "spill_layers": 5,
-      "expected_bytes": 8194
+      "expected_bytes": 16384
     },
     {
       "n_layers": 5,
@@ -359,7 +359,7 @@
       "ring": 8,
       "pin": false,
       "spill_layers": 2,
-      "expected_bytes": 65558
+      "expected_bytes": 131078
     },
     {
       "n_layers": 5,
@@ -368,7 +368,7 @@
       "ring": 8,
       "pin": false,
       "spill_layers": 5,
-      "expected_bytes": 65552
+      "expected_bytes": 131072
     },
     {
       "n_layers": 5,
@@ -737,7 +737,7 @@
       "ring": 1,
       "pin": false,
       "spill_layers": 16,
-      "expected_bytes": 8258
+      "expected_bytes": 16448
     },
     {
       "n_layers": 32,
@@ -746,7 +746,7 @@
       "ring": 1,
       "pin": false,
       "spill_layers": 32,
-      "expected_bytes": 8194
+      "expected_bytes": 16384
     },
     {
       "n_layers": 32,
@@ -791,7 +791,7 @@
       "ring": 8,
       "pin": false,
       "spill_layers": 16,
-      "expected_bytes": 65616
+      "expected_bytes": 131136
     },
     {
       "n_layers": 32,
@@ -800,7 +800,7 @@
       "ring": 8,
       "pin": false,
       "spill_layers": 32,
-      "expected_bytes": 65552
+      "expected_bytes": 131072
     },
     {
       "n_layers": 32,
@@ -1152,6 +1152,294 @@
       "pin": true,
       "spill_layers": 32,
       "expected_bytes": 33554432
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 0,
+      "expected_bytes": 5000
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 1,
+      "expected_bytes": 24576
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 0,
+      "expected_bytes": 8192
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 1,
+      "expected_bytes": 32768
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 0,
+      "expected_bytes": 5000
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 1,
+      "expected_bytes": 196608
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 0,
+      "expected_bytes": 8192
+    },
+    {
+      "n_layers": 1,
+      "k": 1,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 1,
+      "expected_bytes": 262144
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 0,
+      "expected_bytes": 50000
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 2,
+      "expected_bytes": 54576
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 5,
+      "expected_bytes": 24576
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 0,
+      "expected_bytes": 81920
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 2,
+      "expected_bytes": 81920
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 5,
+      "expected_bytes": 32768
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 0,
+      "expected_bytes": 50000
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 2,
+      "expected_bytes": 226608
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 5,
+      "expected_bytes": 196608
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 0,
+      "expected_bytes": 81920
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 2,
+      "expected_bytes": 311296
+    },
+    {
+      "n_layers": 5,
+      "k": 2,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 5,
+      "expected_bytes": 262144
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 0,
+      "expected_bytes": 640000
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 16,
+      "expected_bytes": 344576
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": false,
+      "spill_layers": 32,
+      "expected_bytes": 24576
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 0,
+      "expected_bytes": 1048576
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 16,
+      "expected_bytes": 557056
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 1,
+      "pin": true,
+      "spill_layers": 32,
+      "expected_bytes": 32768
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 0,
+      "expected_bytes": 640000
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 16,
+      "expected_bytes": 516608
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": false,
+      "spill_layers": 32,
+      "expected_bytes": 196608
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 0,
+      "expected_bytes": 1048576
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 16,
+      "expected_bytes": 786432
+    },
+    {
+      "n_layers": 32,
+      "k": 4,
+      "chunk_bytes": 5000,
+      "ring": 8,
+      "pin": true,
+      "spill_layers": 32,
+      "expected_bytes": 262144
     }
   ]
 }
