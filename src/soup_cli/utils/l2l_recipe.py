@@ -20,9 +20,8 @@ RECIPE_NAME = "l2l_recipe.json"
 _ORDINARY_CHECKPOINT = {"l2l": False}
 _CHECKPOINT_NAME = re.compile(r"checkpoint-(\d+)")
 
-#: Codecs the launch accepts. ``fp8_e4m3`` stays closed until its gradients are checked
-#: against the accumulation baseline; the trainer and planner accept it through the API
-#: (``L2LState``), but a ``soup train`` config cannot reach it while it is absent here.
+#: Codecs the launch accepts. FP8 remains available through the Python trainer and planner
+#: while its accuracy against the accumulation baseline is evaluated on this training stack.
 AVAILABLE_CODECS = ("none",)
 
 
