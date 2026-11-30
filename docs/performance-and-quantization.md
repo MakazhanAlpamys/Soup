@@ -689,6 +689,31 @@ expert read buffer in pageable host memory. The pool's plan includes both the di
 buffer and the prefetch buffers in `host_staging_bytes`. Grouped compute through
 `training.stream_experts` is incompatible with this option.
 
+**Giant MoE acceptance benchmark.** Install the training extras and `psutil`. From the
+repository root, use
+`python -m benchmarks.harness.giant_moe_source_plan --revision REVISION --output PLAN_DIR`
+to size the NF4 cache from pinned DeepSeek-V3 safetensors headers. Plan with the same
+compute dtype as the run. Download the full checkpoint separately. On one visible
+8 GB-class CUDA GPU, run `python -m benchmarks.harness.giant_moe_acceptance` with
+`--source SOURCE --cache CACHE --output NEW_RUN --data examples/giant-moe-pilot-data.json
+--revision REVISION`. Pass `--source-plan PLAN_DIR/plan.json` to check the downloaded
+headers and writer layout against the plan. Use `--reuse-cache` for a committed cache
+or `--restart-incomplete-cache` to restart a conversion that has yet to publish an index.
+The cache must be a separate directory, neither inside the source nor containing it. A
+restart is refused when the cache directory holds anything a layer cache does not write.
+
+For a standalone pilot, `--checkpoint-every N` saves optimizer-step checkpoints.
+`--resume PREVIOUS_RUN/checkpoints` requires the same source, committed cache, training
+data, total step count and runtime, with a fresh output directory. For the uninterrupted
+paired evaluation, pass both `--evaluation-protocol` and `--evaluation-data` from the
+[frozen protocol](../benchmarks/protocols/giant-moe-acceptance-2026-10-29/README.md).
+A paired run also requires `--source-plan`: it hashes every downloaded shard against the
+LFS digest the Hub lists for the pinned revision (a version 2 plan), which reads the whole
+checkpoint once. It reuses only a cache built from those verified bytes. The replay verdict
+checks the verified revision and the canonical training-data digest against the protocol.
+Its RAM monitor also takes the runner's `--ram-phase-file` path. The runner records optimizer
+steps, evaluation results and exact adapter reload in `events.jsonl`.
+
 **FP8 block-quantised bases (DeepSeek-V3 family).** Layer streaming keeps a frozen base off the card and streams it in layer by layer (layer-to-layer streaming, L2L: Pudipeddi et al. 2020). DeepSeek-V3 is published as an FP8 block-quantised checkpoint, and Kimi K2 uses the same format. Soup now shards such a checkpoint by dequantising it as it writes the layer cache, instead of refusing it. There is no config key for this: the format is detected from the checkpoint.
 
 What the format is:

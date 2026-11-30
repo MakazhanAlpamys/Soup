@@ -331,6 +331,20 @@ def test_missing_kernel_peak_is_reported_as_unavailable_instead_of_zero():
         ("late_before", ["evaluation arms do not surround training"]),
         ("baseline", ["unadapted zero-B baseline is not established"]),
         ("provenance", ["evaluation protocol/data provenance mismatch"]),
+        (
+            "unverified_source",
+            ["trained source bytes are not verified against the protocol revision"],
+        ),
+        (
+            "other_revision",
+            ["trained source bytes are not verified against the protocol revision"],
+        ),
+        (
+            "no_source_plan",
+            ["trained source bytes are not verified against the protocol revision"],
+        ),
+        ("training_data", ["training data provenance mismatch"]),
+        ("raw_data_digest_only", ["training data provenance mismatch"]),
     ],
 )
 def test_combined_verdict_requires_all_prospective_evidence(defect, failures):
@@ -356,6 +370,19 @@ def test_combined_verdict_requires_all_prospective_evidence(defect, failures):
             data_sha256=protocol["evaluation_data_sha256"],
         ),
         dict(event="unadapted_baseline", unix=3, zero_lora_b_tensors=305),
+        dict(
+            event="source_plan",
+            unix=2,
+            verified_revision=protocol["model_revision"],
+            content_verified=True,
+            source_content_sha256="a" * 64,
+        ),
+        dict(
+            event="data",
+            unix=2,
+            sha256="b" * 64,
+            canonical_sha256=protocol["training_data_canonical_sha256"],
+        ),
     ]
     for i, identity in enumerate(protocol["example_ids"]):
         for stage, timestamp in (("before", 4 + i), ("after", 40 + i)):
@@ -407,6 +434,18 @@ def test_combined_verdict_requires_all_prospective_evidence(defect, failures):
         ] = 0
     elif defect == "provenance":
         extra[0]["protocol_sha256"] = "0" * 64
+    elif defect == "unverified_source":
+        extra[2]["content_verified"] = False
+    elif defect == "other_revision":
+        extra[2]["verified_revision"] = "0" * 40
+    elif defect == "no_source_plan":
+        events.remove(extra[2])
+    elif defect == "training_data":
+        extra[3]["canonical_sha256"] = "0" * 64
+    elif defect == "raw_data_digest_only":
+        # The raw file digest of equivalent JSON is not the canonical training identity.
+        del extra[3]["canonical_sha256"]
+        extra[3]["sha256"] = protocol["training_data_canonical_sha256"]
     answer = acceptance_verdict(events, index, 8151, samples, 0, protocol_path, data_path)
     assert answer["acceptance_measurements_complete"] is (not failures)
     assert answer["failures"] == failures
