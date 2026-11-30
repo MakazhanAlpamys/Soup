@@ -112,6 +112,31 @@ def make_store(tmp_path, budget, **overrides):
     return BudgetedActivationStore(**args)
 
 
+def test_budget_covers_the_staging_bytes_of_a_chunk_that_is_not_whole_sectors(
+    tmp_path, monkeypatch
+):
+    """A spilled chunk is staged as whole sectors, so the lease must charge the rounded slot."""
+    from soup_cli.utils import l2l_activations
+
+    allocated = []
+    real = l2l_activations.aligned_buffer
+
+    def observe(nbytes, **kwargs):
+        allocated.append(nbytes + l2l_activations.SECTOR_BYTES)
+        return real(nbytes, **kwargs)
+
+    monkeypatch.setattr(l2l_activations, "aligned_buffer", observe)
+    budget = HostMemoryBudget(1_000_000)
+    # 1250 fp32 values: 5000 bytes, staged in two 4096-byte sectors.
+    store = make_store(tmp_path, budget, chunk_shape=(1, 10, 125))
+    try:
+        assert store.chunk_bytes == 5000
+        assert allocated == [12288] * 4
+        assert budget.used_bytes == 4 * 5000 + sum(allocated)
+    finally:
+        store.close()
+
+
 def test_spill_and_weights_preserve_activation_priority_and_exact_values(tmp_path):
     import torch
 
