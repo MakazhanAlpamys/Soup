@@ -81,6 +81,15 @@ against your own data, and check what got dropped.
 `--threshold` means Jaccard for MinHash and cosine for `--semantic`. They are
 different scales; a value tuned for one is not meaningful for the other.
 
+Semantic dedup compares with an absolute `1e-6` tolerance for float32 rounding.
+At a positive `--threshold`, a row must have strictly positive cosine and meet
+`cosine >= threshold - 1e-6`; the tolerance never makes an exact zero match.
+At `--threshold 0.0`, the comparison remains inclusive (`cosine >= 0.0`). This
+lets identical nonzero embeddings match at `--threshold 1.0`; audit pairs keep
+the raw measured cosine, rather than rounding it to 1.0. True zero vectors have
+a dot product of zero and stay distinct at every positive threshold. Empty text
+that produces a nonzero embedding follows the same comparison as any other text.
+
 With either backend, a nonempty `--field` must occur in at least one loaded
 row. A field absent from every row is refused before backend work or output
 writes, preserving any existing output. Present-but-empty values and fields
@@ -120,6 +129,8 @@ soup data clean raw_data.jsonl --strip-boilerplate --repair-code --repair-json -
   5. `--drop-invalid-json`: Drops rows with a tool call whose arguments still do not parse as JSON (after `--repair-json`, when both are set).
 
   `--repair-json` and `--drop-invalid-json` read every call the tool-calling loader reads: the row's top-level `tool_calls` and each assistant turn's `tool_calls`, in the documented `{"function": {"name": ..., "arguments": ...}}` shape or flat. Arguments given as a JSON object are left as they are.
+
+Rows the loader skips (a line that is not valid JSON, or a value that is not an object) are counted apart from `Dropped`, as `Skipped: N` in the summary header and `skipped_rows` in the `--json` result (0 when none). The loader prints a warning for each of the first three skipped rows of each kind and one summary line for the rest of that kind (`... and 2 more lines skipped (invalid JSON)`); the count includes every skipped row. When every row is skipped, the command exits 1 with `no object rows remain: N row(s) skipped (listed above)`.
 
 Supports all standard formats: `chatml`, `alpaca`, `sharegpt`, `dpo`, `kto`, and `tool-calling`.
 
@@ -503,7 +514,10 @@ With `--provider server`, `openai` or `vllm`, `--api-base` takes plain HTTP only
 (`localhost`, `127.0.0.1`, `::1`) and HTTPS for any other host; `--provider ollama` stays
 loopback-only. A private, link-local or reserved IP literal is refused on either scheme, so
 address a server on your network by its hostname. A host written only as numbers that is not a
-valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well.
+valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well. When `--api-base` points
+at a second endpoint, `--api-key-env NAME` reads the API key from that environment variable
+instead of `OPENAI_API_KEY`; `OPENAI_API_KEY` is used only when no variable was named.
+A name that is not a valid environment variable name is refused.
 
 ### Multi-Provider Support
 
@@ -1309,6 +1323,14 @@ output: an existing file stays unchanged, and no new file is created.
 `--score-only` requests both perplexity and coherence scores; it does not fall
 back to coherence-only output. `--coherence` alone works without these packages.
 
+`soup data filter --field NAME` scores only that field. A `NAME` that no row
+has, or that is `null` in every row, exits 1 before anything is scored or
+written. A row that lacks `NAME`, or holds `null` there, is not scored on its
+other fields: the command warns with the count, leaves the row out of the
+filtered output and counts it in the summary
+(`3 -> 1 rows (-2 removed; 1 has no 'output')`), and `--score-only` writes it
+with `null` scores. The averages cover the scored rows only.
+
 `soup data validate` exits with code `0` when at least one row is usable and the
 optional minimum valid fraction is met. It exits with code `3` for input errors,
 such as a missing file or an undetectable format, and code `2` when a non-empty
@@ -1330,6 +1352,13 @@ failures emit a receipt and retain exit 1. An interrupt during validation emits
 without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
+
+For converted conversations, `soup data validate` also reports empty assistant
+answers as an advisory issue. It counts affected rows and turns and shows the first
+three source positions, starting at 1. Empty strings, nulls, missing content and
+empty text blocks count as empty after removing control and zero-width characters.
+An assistant turn with a tool call or non-text media content counts as an answer.
+The advisory leaves the valid-row count and exit code unchanged.
 
 Training loads a dataset through the same converters, and a row they reject is
 dropped rather than stopping the run, so one bad line does not abort a load. The
@@ -1440,9 +1469,18 @@ input/standalone loader paths keep their previous tolerant behavior.
 All six quality commands (`score`, `pii`, `toxicity`, `langdetect`, `educational`
 and `decontaminate`) warn with a count when some input rows have no extractable
 text. They fail before reporting metrics or writing output when no row has text.
-Inputs with no rows, including empty files or files containing only blank or
-non-object/non-JSON lines, are refused too.
-Standalone decontamination applies the same rule to its benchmark file; the
+Inputs with no rows, including empty files or files containing only blank lines,
+are refused too. A line that is not valid JSON, or not a JSON object, is skipped
+with the warning `soup data clean` gives (the first three of each kind, then one
+summary line for the rest), and the panel counts it, as in
+`Input: 2 (2 lines skipped)`; the scorecard adds a `Skipped lines` row. When every
+line is skipped, the command refuses with
+`no object rows remain: N row(s) skipped (listed above)`. A file of more than
+1,000,000 records is refused with exit 1 (`file exceeds 1000000 rows`) before any
+output is written; it is never scored or filtered in part.
+Standalone decontamination applies the same rules to its benchmark file (the
+refusals start `--benchmark-file:`, and the `Loaded N operator-supplied benchmark
+texts` line counts its skipped lines); the
 scorecard benchmark file retains the stricter per-row 8-gram validation above.
 The PII and abuse-keyword detectors themselves are unchanged.
 
@@ -1529,8 +1567,30 @@ soup data preprocess soup.yaml --output ./tokenized_cache
 
 SFT and Pretrain trainers short-circuit at schema validation when
 `format: pre_tokenized` + `tokenized_path: ./tokenized_cache` is set, eliminating
-the per-epoch tokenization tax. Cache keys ensure resume safety; partial runs pick
-up from the last completed shard.
+the per-epoch tokenization tax. Cache keys reject incompatible configured inputs.
+
+The writer completes Arrow and `metadata.json` in a unique sibling staging directory,
+then reopens them for validation before changing the target. Rebuilding with `--yes`
+moves the previous cache to a unique sibling backup, installs the complete new cache,
+and removes the backup. A failed install restores the previous cache. Concurrent
+writers stage separately and serialize commit/rollback using a per-key OS lock;
+a writer that waits 30 seconds for the lock fails and can be retried. The hidden
+`.lock_<key>` file remains for reuse; do not remove it while writers are running.
+
+If restoring the backup also fails, the error names the retained `.backup_<key>.*`
+directory. Stop writers and readers, resolve the reported filesystem error, then
+rename that directory back to `<key>` when the target is absent. A backup-cleanup
+warning means the new target is complete and usable; the named backup can be removed
+after confirming that no reader needs it. Cleanup only removes the current writer's
+temporary files. Abandoned `.tmp_<key>.*` directories can be removed once their
+writers have stopped.
+
+This protects against handled publication errors. The two directory renames leave a
+brief interval when the target path is absent, and readers do not pin a cache
+generation. Stop training/readers before rebuilding a cache they use. SIGKILL and
+power loss do not trigger automatic recovery or resume from an intermediate shard;
+inspect any retained backup and rebuild if necessary. The direct-Arrow layout, cache
+key and advisory for external datasets without metadata are unchanged.
 
 **Native MLX text SFT** also consumes this cache with both
 `data.format: pre_tokenized` and `data.tokenized_path` set. Install its optional
@@ -1675,15 +1735,17 @@ soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct
 soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct --show-mask 5
 ```
 
-Eight checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
+Nine checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
 exit 2 on MAJOR): `chat_template` (tokenizer has one), `template_render` (renders
 cleanly on a sample), `generation_markers` (`{% generation %}` support),
 `eos_in_labels` — the **#1 "model never stops generating" bug**: every trained
 assistant turn must actually contain an EOS/EOT token, checked across the *whole*
 trained span, not just the last turn — `bos_duplication` (template + tokenizer both
 prepending BOS), `system_role` (Mistral-style templates that reject a leading system
-turn), `unknown_roles`, and `truncation_risk` (p95 rendered length vs
-`data.max_length`). `--train-on-responses-only` / `--train-on-messages-with-train-field`
+turn), `unknown_roles`, `empty_answers` (MINOR if more than 0% of the converted
+sampled rows contain an empty assistant turn), and `truncation_risk` (p95 rendered
+length vs `data.max_length`). `empty_answers` is advisory at every rate.
+`--train-on-responses-only` / `--train-on-messages-with-train-field`
 select the same masking strategy `soup train` would use, so the report and
 `--show-mask` preview can never disagree about what's actually trained.
 `--mask-history` (default off, matching `data.mask_history`) narrows the
@@ -1753,4 +1815,49 @@ The JSON report includes counts, percentage and up to `--samples` example pairs
 matching train records. Record numbers are one-based logical JSONL records,
 excluding blank lines. Examples use the first matching train record and follow
 eval order. Exit codes: **0** clean, **2** any overlap, **3** unusable input/options.
-There is no automatic training hook or dataset filtering.
+
+Both modes run only on explicit invocation of `soup data leakage`. The command
+reads the two datasets and only reports overlaps.
+
+### Lexical near-duplicates
+
+Install the optional data dependencies and use `--near-duplicates` to include
+similar inputs in the leakage check.
+
+```bash
+pip install "soup-cli[data]"
+soup data leakage --train train.jsonl --eval eval.jsonl --near-duplicates --json
+```
+
+Exact text matches take priority. For other eval rows, MinHash/LSH looks up
+candidates using sets of overlapping three-word shingles. It lowercases text
+and splits on whitespace. A shorter input contributes one shingle with all its
+words. The index **may miss** some near matches. For each candidate the tool
+computes exact Jaccard similarity, the number of shared shingles divided by
+the number of distinct shingles across both inputs.
+
+With `--near-duplicates`, `--threshold` sets the minimum Jaccard score (default
+0.8, greater than 0 and at most 1), `--permutations` sets the size of the MinHash
+signature (default 128, 16–256), and `--seed` fixes the candidate search (default
+1, 0–4294967295). Each eval record counts once. For a near match the sample uses
+the highest-scoring candidate and then the earliest train record to break ties.
+Its `train_matches` counts the candidate train records that passed the threshold.
+In lexical-mode JSON, the report's `matching` text describes both checks, and
+`near_duplicates` records the effective `threshold`, `permutations` and `seed`.
+Samples add `method` (`exact` or `near`) and `score` (1 for an exact match). Empty
+or unusable input still exits 3.
+
+The lexical mode accepts up to 10,000 records and 16 MiB per JSONL file. It
+retains the parsed rows, the train shingles and up to one LSH table per
+permutation. Hashing work scales with the distinct shingles per row times
+the permutation count. The candidate scoring budget across the run is
+50,000,000 shingle comparisons, charged by the smaller shingle set in each
+candidate pair. Above any of these limits, the command exits 3. Use a smaller
+split or run the exact check.
+
+The limit-size benchmark used an Intel Xeon Platinum 8558 CPU, Python 3.12.3
+and datasketch 2.0.0. Each split had 10,000 rows of 236 words and occupied
+16 MiB with blank padding. Three runs with the default options took 9.50,
+9.06 and 9.43 seconds, each with 415.5 MiB peak process RSS. One run on the
+same files with `--permutations 256` took 10.80 seconds and peaked
+at 450.0 MiB RSS.
