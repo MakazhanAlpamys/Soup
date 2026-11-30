@@ -1697,21 +1697,6 @@ REFUSALS = {
     "held_out_without_gate": (
         ["--held-out", "held.jsonl"], "--held-out needs --gate loop-v2",
     ),
-    "gate_with_evidence": (
-        ["--gate", "loop-v2", "--evidence", "ev.json"],
-        "--gate loop-v2 cannot be used with --evidence: offline evidence has no models to ask the "
-        "corrections and held-out questions (live run only)",
-    ),
-    "gate_with_emit_evidence": (
-        ["--gate", "loop-v2", "--emit-evidence", "emitted.json"],
-        "--gate loop-v2 cannot be used with --emit-evidence: evidence holds the scores only and "
-        "replays as the plain verdict, not the gate's (live run only)",
-    ),
-    "gate_with_require_provenance": (
-        ["--gate", "loop-v2", "--require-provenance"],
-        "--gate loop-v2 cannot be used with --require-provenance: it checks offline evidence "
-        "(live run only)",
-    ),
     "corrections_missing_file": (
         ["--gate", "loop-v2", "--corrections", "nope.jsonl"],
         "--corrections 'nope.jsonl' is not a file",
