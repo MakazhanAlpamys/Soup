@@ -81,6 +81,14 @@ against your own data, and check what got dropped.
 `--threshold` means Jaccard for MinHash and cosine for `--semantic`. They are
 different scales; a value tuned for one is not meaningful for the other.
 
+With either backend, `--threshold` takes a value from 0.0 to 1.0: `nan`, `inf`
+or a value outside that range is a usage error (exit 2) before the file is read.
+MinHash also cannot use a threshold near 1.0, because the installed `datasketch`
+cannot split its 128 permutations into two or more bands there (from 0.985 with
+datasketch 2.0). Such a value exits 1 before any row is hashed or output
+written, and the message names the highest value MinHash accepts, in steps of
+0.01. To remove exact duplicates only, use `--semantic --threshold 1.0`.
+
 Semantic dedup compares with an absolute `1e-6` tolerance for float32 rounding.
 At a positive `--threshold`, a row must have strictly positive cosine and meet
 `cosine >= threshold - 1e-6`; the tolerance never makes an exact zero match.
