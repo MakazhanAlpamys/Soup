@@ -394,6 +394,40 @@ class TestUIExportOllamaDeploy:
             assert data["first_reply"] is None
             assert "empty response" in data["verification_error"]
 
+    def test_deploy_verification_exception_returns_fixed_message(self, tmp_path, monkeypatch):
+        """When verification request raises, return fixed message without leaking exc."""
+        monkeypatch.chdir(tmp_path)
+        fake_gguf = tmp_path / "model.q4_k_m.gguf"
+        fake_gguf.write_text("fake gguf data")
+
+        mock_client_instance = MagicMock()
+        mock_client_instance.__enter__.return_value = mock_client_instance
+        mock_client_instance.post.side_effect = RuntimeError("sensitive internal network info")
+
+        client = ui_client()
+        with (
+            patch("soup_cli.utils.ollama.detect_ollama", return_value="0.5.4"),
+            patch("soup_cli.utils.ollama.deploy_to_ollama", return_value=(True, "success")),
+            patch("httpx.Client", return_value=mock_client_instance),
+        ):
+            res = client.post(
+                "/api/export/ollama",
+                json={
+                    "model_path": str(tmp_path),
+                    "deploy_name": "soup-exc-model",
+                    "test_prompt": "Hello test!",
+                },
+                headers=_auth_headers(),
+            )
+            assert res.status_code == 200
+            data = res.json()
+            assert data["success"] is True
+            assert data["registered"] is True
+            assert data["verified"] is False
+            assert data["first_reply"] is None
+            assert data["verification_error"] == "Verification request failed"
+            assert "sensitive internal network info" not in res.text
+
     def test_deploy_different_quant_fails_reports_available(self, tmp_path, monkeypatch):
         """When requested quant fails, error must list existing GGUFs without exposing exc."""
         monkeypatch.chdir(tmp_path)

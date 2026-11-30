@@ -1762,11 +1762,16 @@ def create_app(
 
         if req.test_prompt and req.test_prompt.strip():
             try:
+                from urllib.parse import urlparse
+
                 import httpx
 
+                from soup_cli.utils.net_guard import refuse_private_ip_literal
                 from soup_cli.utils.ollama import get_ollama_url
 
                 ollama_url = get_ollama_url()
+                parsed = urlparse(ollama_url)
+                refuse_private_ip_literal(parsed.hostname, label="OLLAMA_HOST")
 
                 with httpx.Client(timeout=30.0) as client:
                     resp = client.post(
@@ -1790,7 +1795,7 @@ def create_app(
                         verification_error = f"Ollama generation returned HTTP {resp.status_code}"
             except Exception as exc:
                 verified = False
-                verification_error = f"Verification request failed: {exc}"
+                verification_error = "Verification request failed"
                 logger.debug("First reply verification check failed: %s", exc)
 
         return {
