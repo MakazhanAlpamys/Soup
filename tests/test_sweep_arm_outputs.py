@@ -218,6 +218,9 @@ def test_a_mlx_sweep_preserves_each_arms_artifacts_and_tracker_paths(
         def start_run(self, **kwargs):
             return f"run-{len(tracker_output_dirs) + 1}"
 
+        def get_metrics(self, run_id):
+            return []
+
         def record_base_revision(self, run_id, **kwargs):
             pass
 

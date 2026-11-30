@@ -9,6 +9,12 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
+from tests.conftest import strip_ansi
+
+
+def _plain(text):
+    return " ".join(strip_ansi(text).split())
+
 # ---------------------------------------------------------------------------
 # Imports + module surface
 # ---------------------------------------------------------------------------
@@ -757,8 +763,8 @@ def test_data_forge_cli_names_oversized_doc(tmp_path, monkeypatch):
     )
     assert result.exit_code == 0, (result.output, repr(result.exception))
     # The large document is named in the output with the limit.
-    assert "large.txt" in result.output
-    assert "4 MiB" in result.output
+    assert "large.txt" in _plain(result.output)
+    assert "4 MiB" in _plain(result.output)
     assert Path("forge.jsonl").is_file()
 
 
@@ -780,9 +786,9 @@ def test_data_forge_cli_all_docs_oversized_fails(tmp_path, monkeypatch):
     )
     # A run whose documents were all skipped is not a normal success.
     assert result.exit_code != 0
-    assert "large.txt" in result.output
-    assert "4 MiB" in result.output
-    assert "No rows produced" in result.output
+    assert "large.txt" in _plain(result.output)
+    assert "4 MiB" in _plain(result.output)
+    assert "No rows produced" in _plain(result.output)
 
 
 def test_data_forge_cli_unknown_task(tmp_path, monkeypatch):
