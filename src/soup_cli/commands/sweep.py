@@ -18,6 +18,7 @@ from soup_cli.config.loader import load_config
 from soup_cli.trainer.loss_summary import stored_loss_summary_kind, stored_run_losses
 from soup_cli.utils.sweep_config import load_sweep_yaml
 from soup_cli.utils.terminal import for_terminal, strip_control
+from soup_cli.utils.training_output import training_output_dir
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from soup_cli.experiment.tracker import ExperimentTracker
@@ -616,6 +617,21 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
     # Override experiment name
     config_dict["experiment_name"] = run_name
 
+    # #3393 — the MLX trainers and unlearning write directly to the
+    # configured output (see training_output_dir); they never nest under
+    # experiment_name the way the other backends do. Every arm of a sweep
+    # therefore shared one flat directory, and a later arm replaced the
+    # earlier arm's adapters.safetensors and soup_run.json. Route the flat
+    # backends through a per-arm subdirectory so each arm's layout matches
+    # the output/<experiment_name> directory the other backends produce.
+    if config_dict["output"] == training_output_dir(
+        config_dict["output"],
+        run_name,
+        backend=config_dict.get("backend", ""),
+        task=config_dict.get("task", ""),
+    ):
+        config_dict["output"] = str(Path(config_dict["output"]) / run_name)
+
     # Before the heavy imports, so this refusal is reachable -- and testable --
     # without the training stack. `sweep()` pre-checks the grid too; this stays
     # so a direct caller cannot bypass it.
@@ -687,13 +703,18 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
         # be a second, shorter chain that never grew past v0.40.0, so ten task
         # values and every `backend: mlx` config were trained as plain SFT here
         # while the tracker recorded the configured task.
-        base_identity = BaseRevision(
-            cfg.base,
-            binding_supported=(
-                cfg.backend == "transformers" and cfg.training.hub == "hf"
-                and not is_in_distributed()
-            ),
+        binding_supported = (
+            cfg.backend == "transformers" and cfg.training.hub == "hf"
+            and not is_in_distributed()
         )
+        mlx_binding_reason = None
+        if cfg.backend == "mlx" and cfg.training.hub == "hf":
+            from soup_cli.utils.mlx import mlx_revision_binding_reason
+
+            # Qualify the imported provider before the arm's first RoPE or model load.
+            mlx_binding_reason = mlx_revision_binding_reason()
+            binding_supported = mlx_binding_reason is None
+        base_identity = BaseRevision(cfg.base, binding_supported=binding_supported)
         with base_revision_scope(base_identity):
             trainer_wrapper = build_trainer(cfg, device=device)
             trainer_wrapper.setup(dataset)
@@ -712,6 +733,11 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
             console.print(f"[dim]Base revision: {base_identity.revision} (bound Hub commit)[/]")
         elif base_identity.source == "cache_path":
             console.print("[dim]Base revision: cache-path metadata; local bytes are unverified[/]")
+        elif mlx_binding_reason and base_identity.source == "unsupported_backend":
+            console.print(
+                f"[dim]Base revision: unknown ({mlx_binding_reason}; "
+                "existing loading behavior preserved)[/]"
+            )
         else:
             console.print("[dim]Base revision: unknown (existing loading behavior preserved)[/]")
         initial_loss, final_loss = stored_run_losses(result)
