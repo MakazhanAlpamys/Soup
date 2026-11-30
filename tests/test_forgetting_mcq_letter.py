@@ -94,6 +94,44 @@ def test_prose_lower_case_and_letters_inside_words_do_not_match(output):
     assert extract_mcq_letter(output) is None
 
 
+@pytest.mark.parametrize(
+    "output",
+    [
+        "if B is right, the sum is 4",
+        "If B is right, the sum is 4",
+        "Suppose A is correct; the sum would be 5",
+        "Assuming (that) C is correct we get 7",
+        "We ask whether B is correct",
+        "I doubt that C is right",
+        "I do not think B is correct",
+        "It is unclear, B is right or not",
+        "Is it true D is the right option",
+        "So B is correct? Hmm",
+        "So B is the right answer? Hmm",
+        "So B is right only if the sum is 4",
+        "So B is correct if the sum is 4",
+        "So B is correct unless the sum is 5",
+    ],
+)
+def test_a_conditional_or_doubted_letter_is_not_a_commitment(output):
+    assert extract_mcq_letter(output) is None
+
+
+@pytest.mark.parametrize(
+    ("output", "letter"),
+    [
+        ("If B is right, the sum is 5.\nC is correct.", "C"),
+        ("If A is right we get 5. So B is correct.", "B"),
+        ("Not A. Therefore, D is the correct answer", "D"),
+        ("We add them: C is right", "C"),
+        ("Hence (B) is the right choice", "B"),
+        ("thus E is correct", "E"),
+    ],
+)
+def test_a_statement_after_prose_is_still_read(output, letter):
+    assert extract_mcq_letter(output) == letter
+
+
 def test_a_model_that_only_echoes_scores_zero_on_the_bundled_mcq_suites():
     for name in ("MINI_MMLU", "MINI_COMMON_SENSE"):
         items = getattr(forgetting, name)

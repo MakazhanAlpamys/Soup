@@ -45,12 +45,17 @@ _CUE_RE = re.compile(
 )
 # Parenthesised choice marker: "(B)" or "B)".
 _PAREN_RE = re.compile(r"(?<![A-Za-z0-9])\(?([A-Ja-j])\)(?![A-Za-z0-9])")
-# Letter-first commitment: "A is the correct answer.", "(B) is correct", "C is right". The cue
+# Letter-first commitment: "A is the correct answer.", "(B) is correct", "So C is right". The cue
 # regex above only reads the cue-first order ("the answer is A"), and the leading-letter rule
 # below only reads it at the very start of the output. Upper-case only, and the letter must be
-# followed directly by "is (the) correct/right", so prose ("A dog is ...") cannot match.
+# followed directly by "is (the) correct/right", so prose ("A dog is ...") cannot match. The
+# phrase must open a statement (start of the output or line, after sentence punctuation, or after
+# so / thus / hence / therefore) and not be a question or a condition, so "if B is right, ...",
+# "I doubt that C is right" and "So B is correct if ..." commit to nothing.
 _LETTER_FIRST_CUE_RE = re.compile(
-    r"(?<![A-Za-z0-9])\(?([A-J])\)?\s+is\s+(?:the\s+)?(?:correct|right)\b"
+    r"(?:^|[.!?:;\n]|\b(?:[Ss]o|[Tt]hus|[Hh]ence|[Tt]herefore)\b,?)[ \t]*"
+    r"\(?([A-J])\)?\s+is\s+(?:the\s+)?(?:correct|right)\b"
+    r"(?!(?:[ \t]+(?:answer|option|choice|one))?(?:[ \t]*\?|[ \t]+(?:only|if|unless)\b))"
 )
 # A lone uppercase letter wrapped in markdown emphasis, quotes or square
 # brackets: "**B**", "__B__", "*B*", "_B_", "`B`", "\"B\"", "'B'", "[B]".
