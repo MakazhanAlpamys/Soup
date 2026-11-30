@@ -4,7 +4,7 @@ Scope:
 - Mistral and OLMoE decoders
 - Resident model (no layer streaming)
 - No KV cache
-- Deterministic frozen prefix
+- Deterministic frozen prefix with static RoPE
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from soup_cli.utils.frozen_prefix_cache import (
 )
 
 _SUPPORTED = "Mistral and OLMoE"
+_STATIC_ROPE_TYPES = {"default", "linear", "yarn", "llama3", "proportional"}
 
 
 def hooked_modules(modules: Any) -> list[str]:
@@ -75,6 +76,17 @@ def estimate_cache_bytes(rows: int, max_length: int, hidden_size: int, element_s
     return rows * max_length * hidden_size * element_size
 
 
+def _require_static_rope(decoder: Any) -> None:
+    # Dynamic NTK and LongRoPE can change the frequencies during forward.
+    # Only known static modes can use a fingerprint captured at installation.
+    rope_type = getattr(decoder.rotary_emb, "rope_type", None)
+    if not isinstance(rope_type, str) or rope_type not in _STATIC_ROPE_TYPES:
+        raise ValueError(
+            "training.frozen_prefix_cache requires static RoPE. "
+            f"Rotary type {rope_type!r} is unsupported."
+        )
+
+
 class FrozenPrefixRunner:
     """Execute a decoder with reusable frozen-prefix activations."""
 
@@ -87,6 +99,8 @@ class FrozenPrefixRunner:
     ):
         if not 0 < cutoff < len(decoder.layers):
             raise ValueError("Invalid frozen-prefix cutoff")
+
+        _require_static_rope(decoder)
 
         self.decoder = decoder
         self.cache = cache
@@ -240,7 +254,7 @@ class FrozenPrefixRunner:
 
         # The key covers the input ids, the attention mask and the position ids
         # the layers actually see, on top of the weights and the configuration
-        # (RoPE included) fingerprinted at install time. Any difference is a miss.
+        # (including static RoPE) fingerprinted at install time. Any difference is a miss.
         metadata = dict(
             self.metadata_factory(
                 input_ids=input_ids,
@@ -456,6 +470,7 @@ def frozen_prefix_session(
         )
 
     decoder = decoder_owner(model)
+    _require_static_rope(decoder)
     cache = FrozenPrefixCache(
         resolve_cache_directory(output_dir),
         notify=(lambda message: console.print(f"[yellow]{message}[/]")) if console else None,

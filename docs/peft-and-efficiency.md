@@ -831,6 +831,9 @@ training:
     r: 16
 ```
 
+The cache requires static RoPE. It refuses rotary modes that can update during a forward pass,
+including dynamic NTK and LongRoPE, and names the unsupported mode in the error.
+
 An entry is reused only when the frozen weights, the model configuration (RoPE settings
 included), the input ids, the attention mask, the position ids, the activation dtype, the autocast
 state, the device type and the attention implementation are all identical; any difference is a miss
