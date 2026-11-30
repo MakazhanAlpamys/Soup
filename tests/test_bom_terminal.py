@@ -1,7 +1,10 @@
 """soup bom emit prints formats, paths and error text as typed, not as Rich markup."""
 
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -148,6 +151,60 @@ def test_invalid_energy_measurement_names_the_key_as_typed(key):
     shown = key.replace("\u202e", "").replace("\u009b", "")
     assert f"unexpected keyword argument '{shown}'" in text
     assert _not_shown(text)
+
+
+def test_energy_file_with_non_ascii_source_reads_as_utf8_under_ascii_locale(tmp_path):
+    """A valid UTF-8 energy file emits under an ASCII locale (#3508).
+
+    The default text encoding is a process-startup setting, so this runs the
+    real CLI in a subprocess with the issue's locale overrides instead of
+    faking it in-process.
+    """
+    measurement = {
+        "energy_kwh": 0.125,
+        "co2_kg": 0.05,
+        "pue": 1.0,
+        "grid_intensity_g_per_kwh": 400.0,
+        "source": "München meter",
+    }
+    (tmp_path / "energy.json").write_text(
+        json.dumps(measurement, ensure_ascii=False), encoding="utf-8"
+    )
+    env = dict(os.environ)
+    env["LC_ALL"] = "C"
+    env["PYTHONCOERCECLOCALE"] = "0"
+    env["PYTHONUTF8"] = "0"
+    env["PYTHONIOENCODING"] = "utf-8"
+    # The child runs with cwd=tmp_path, so a relative "src" entry in
+    # PYTHONPATH would point at tmp_path/src. Give it the absolute path.
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    entries = [src]
+    if env.get("PYTHONPATH"):
+        entries.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(entries)
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "soup_cli", "bom", "emit",
+            "--name", "adapter", "--base-model", "org/model",
+            "--base-sha", _SHA, "--config-sha", _SHA,
+            "--energy", "energy.json", "--output", "ascii.cdx.json",
+        ],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    written = json.loads((tmp_path / "ascii.cdx.json").read_text(encoding="utf-8"))
+    assert {"name": "soup:energy_source", "value": "München meter"} in written["metadata"][
+        "properties"
+    ]
+
+
+def test_energy_file_with_invalid_utf8_is_a_clean_read_error(tmp_path):
+    (tmp_path / "energy.json").write_bytes(b'{"source": "M\xfcnchen meter"}')
+
+    result = _emit("--energy", "energy.json")
+
+    assert result.exit_code == 2
+    assert "Cannot read energy file:" in _plain(result)
 
 
 @pytest.mark.parametrize(

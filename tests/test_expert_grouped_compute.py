@@ -160,7 +160,24 @@ def test_grouped_compute_keeps_micro_batch_route_segments(tmp_path, mode):
             )
             baseline = _capture_window(plain, plain_runtime)
             candidate = _capture_window(grouped, grouped_runtime)
+            pool = grouped_runtime.expert_pool
+            leases, calls = [], []
+            lease_group, compute_forward = pool.lease_group, pool.group_compute.forward
+
+            def counted_lease(*args, **kwargs):
+                leases.append(1)
+                return lease_group(*args, **kwargs)
+
+            def counted_forward(inputs, *args, **kwargs):
+                calls.append([rows.shape[0] for rows in inputs])
+                return compute_forward(inputs, *args, **kwargs)
+
+            pool.lease_group = counted_lease
+            pool.group_compute.forward = counted_forward
             _assert_same(_run(candidate, **options), _run(baseline, **options))
+            # Routes spanning micro-batches are computed one segment per call, so some
+            # leased group needs more than one call; an unsegmented route needs exactly one.
+            assert leases and len(calls) > len(leases)
             assert candidate[1].counters.expert_fetches == baseline[1].counters.expert_fetches
             assert grouped_runtime.expert_pool.groups_loaded > 0
         finally:
