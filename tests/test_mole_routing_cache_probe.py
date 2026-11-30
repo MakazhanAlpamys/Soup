@@ -8,6 +8,10 @@ positional-only cache, a ``**cache`` catch-all, and a model that only swallows
 than by whichever Transformers is installed. One end-to-end test uses a fake
 whose forward declares only ``cache`` and verifies that generate() takes the
 cached path and feeds one token per step under that spelling.
+
+The soup imports live inside each test so that collection still succeeds on
+an unpatched tree: every row then fails on its own (new helpers are missing,
+or the old probe gives the wrong answer), not the whole file at import.
 """
 
 from __future__ import annotations
@@ -15,13 +19,6 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-
-from soup_cli.utils.mole_routing import (
-    LoadedMole,
-    _kv_cache_parameter,
-    _model_supports_cache,
-    _output_cache,
-)
 
 
 def legacy_forward(input_ids=None, past_key_values=None, use_cache=None, **kwargs):
@@ -53,42 +50,56 @@ def _model(forward) -> object:
 
 
 def test_legacy_parameter_is_recognised():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     model = _model(legacy_forward)
     assert _kv_cache_parameter(model) == "past_key_values"
     assert _model_supports_cache(model) is True
 
 
 def test_renamed_cache_parameter_is_recognised():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     model = _model(renamed_forward)
     assert _kv_cache_parameter(model) == "cache"
     assert _model_supports_cache(model) is True
 
 
 def test_positional_only_cache_is_not_passable_by_keyword():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     model = _model(positional_cache_forward)
     assert _kv_cache_parameter(model) is None
     assert _model_supports_cache(model) is False
 
 
 def test_variadic_cache_is_not_a_declared_parameter():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     model = _model(variadic_cache_forward)
     assert _kv_cache_parameter(model) is None
     assert _model_supports_cache(model) is False
 
 
 def test_kwargs_only_is_not_a_cache_capability():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     model = _model(kwargs_only_forward)
     assert _kv_cache_parameter(model) is None
     assert _model_supports_cache(model) is False
 
 
 def test_a_cache_parameter_without_use_cache_is_not_enough():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     model = _model(renamed_without_use_cache)
     assert _kv_cache_parameter(model) == "cache"
     assert _model_supports_cache(model) is False
 
 
 def test_peft_wrapper_probes_base_model_with_renamed_spelling():
+    from soup_cli.utils.mole_routing import _kv_cache_parameter, _model_supports_cache
+
     inner = _model(renamed_forward)
 
     class _Wrapper:
@@ -103,6 +114,8 @@ def test_peft_wrapper_probes_base_model_with_renamed_spelling():
 
 
 def test_the_output_is_read_under_either_spelling():
+    from soup_cli.utils.mole_routing import _output_cache
+
     legacy = SimpleNamespace(past_key_values="past")
     named = SimpleNamespace(cache="cache")
     assert _output_cache(legacy, "past_key_values") == "past"
@@ -177,6 +190,8 @@ class TestRenamedSpellingCachedPath:
         return _CacheFake()
 
     def test_renamed_model_takes_cached_path_and_feeds_deltas(self):
+        from soup_cli.utils.mole_routing import LoadedMole
+
         torch = pytest.importorskip("torch")
         from torch import nn
 
@@ -194,7 +209,8 @@ class TestRenamedSpellingCachedPath:
         mole.generate(ids, torch.ones_like(ids), max_new_tokens=3)
         base_feeds = [t for mode, t in model.calls if mode == "base"]
         a0_feeds = [t for mode, t in model.calls if mode == "task_0"]
-        # Prompt (2 tokens) once, then 1 token per subsequent step. On main
-        # the probe is False and the legacy path re-feeds [2, 3, 4] instead.
+        # Prompt (2 tokens) once, then 1 token per subsequent step. On an
+        # unpatched tree the probe is False and the legacy path re-feeds
+        # [2, 3, 4] instead, so this row fails on its own assertion.
         assert base_feeds == [2, 1, 1]
         assert a0_feeds == [2, 1, 1]
