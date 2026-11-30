@@ -687,13 +687,18 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
         # be a second, shorter chain that never grew past v0.40.0, so ten task
         # values and every `backend: mlx` config were trained as plain SFT here
         # while the tracker recorded the configured task.
-        base_identity = BaseRevision(
-            cfg.base,
-            binding_supported=(
-                cfg.backend == "transformers" and cfg.training.hub == "hf"
-                and not is_in_distributed()
-            ),
+        binding_supported = (
+            cfg.backend == "transformers" and cfg.training.hub == "hf"
+            and not is_in_distributed()
         )
+        mlx_binding_reason = None
+        if cfg.backend == "mlx" and cfg.training.hub == "hf":
+            from soup_cli.utils.mlx import mlx_revision_binding_reason
+
+            # Qualify the imported provider before the arm's first RoPE or model load.
+            mlx_binding_reason = mlx_revision_binding_reason()
+            binding_supported = mlx_binding_reason is None
+        base_identity = BaseRevision(cfg.base, binding_supported=binding_supported)
         with base_revision_scope(base_identity):
             trainer_wrapper = build_trainer(cfg, device=device)
             trainer_wrapper.setup(dataset)
@@ -712,6 +717,11 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
             console.print(f"[dim]Base revision: {base_identity.revision} (bound Hub commit)[/]")
         elif base_identity.source == "cache_path":
             console.print("[dim]Base revision: cache-path metadata; local bytes are unverified[/]")
+        elif mlx_binding_reason and base_identity.source == "unsupported_backend":
+            console.print(
+                f"[dim]Base revision: unknown ({mlx_binding_reason}; "
+                "existing loading behavior preserved)[/]"
+            )
         else:
             console.print("[dim]Base revision: unknown (existing loading behavior preserved)[/]")
         initial_loss, final_loss = stored_run_losses(result)
