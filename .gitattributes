@@ -73,3 +73,4 @@ benchmarks/protocols/giant-moe-acceptance-2026-10-29/evaluation-data.json -text
 
 # Source snapshots are verified byte-for-byte against their published SHA-256.
 benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/** -text
+benchmarks/harness/streaming_controls/*.lock text eol=lf
