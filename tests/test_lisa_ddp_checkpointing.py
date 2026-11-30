@@ -46,6 +46,8 @@ def _setup_wrapper(task, path, monkeypatch, *, lisa, checkpointing):
 
 
 def _gloo_worker(rank, directory, task):
+    import gc
+
     import torch
     import torch.distributed as dist
     from transformers import TrainerCallback
@@ -152,6 +154,20 @@ def _gloo_worker(rank, directory, task):
             hashes = [None, None]
             dist.all_gather_object(hashes, digest.hexdigest())
             assert hashes[0] == hashes[1]
+            # Ordered teardown (Soup #3536): the DDP reducer holds the process
+            # group, so destroying the group first leaves the group object alive
+            # until the spawned worker exits, when the reducer is destroyed
+            # during interpreter finalization -- and a C++ work object destroyed
+            # there can call std::terminate ("terminate called without an active
+            # exception", SIGABRT; pytorch/pytorch#179238, #190489). Release the
+            # trainer and its DDP wrapper while the interpreter is fully alive
+            # (rebinding `trainer` also clears the Trace callbacks' closure
+            # cell, then collect the cycle), rendezvous so no rank destroys the
+            # group while its peer is still in a collective, and only then
+            # destroy the group.
+            wrapper = trainer = None
+            gc.collect()
+            dist.barrier()
         finally:
             dist.destroy_process_group()
 
