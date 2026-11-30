@@ -48,6 +48,7 @@ EXPECTED_QWEN35_TEXT_RECIPES = {
     # Qwen3.8-27B exposes the same qwen3_5 text tower.
     "qwen3.8-27b-sft",
     "qwen3.8-27b-dpo",
+    "qwen3.8-27b-grpo",
 }
 
 
