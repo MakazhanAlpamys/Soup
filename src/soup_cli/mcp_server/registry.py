@@ -33,6 +33,7 @@ from soup_cli.mcp_server.execution import (
     digest_file,
 )
 from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink, is_under_cwd
+from soup_cli.utils.run_destinations import describe_run_destinations
 from soup_cli.utils.terminal import strip_control
 
 if TYPE_CHECKING:
@@ -955,6 +956,11 @@ def tool_train_start(args: dict, execution: ExecutionManager | None = None) -> d
     except ValueError as exc:
         raise McpToolError(f"invalid config ({type(exc).__name__})") from exc
 
+    data, output, judge_hosts = describe_run_destinations(cfg.model_dump())
+    destinations = {"data": data, "output": output}
+    if judge_hosts:
+        destinations["judge_hosts"] = judge_hosts
+
     if execution is not None:
         try:
             run_id = execution.allocate_run_id()
@@ -987,6 +993,7 @@ def tool_train_start(args: dict, execution: ExecutionManager | None = None) -> d
             "base": cfg.base,
             "would_run": display_cmd,
             "note": _MUTATING_NOTE,
+            **destinations,
             "confirmation_token": token,
         }
 
@@ -997,6 +1004,7 @@ def tool_train_start(args: dict, execution: ExecutionManager | None = None) -> d
         "base": cfg.base,
         "would_run": f"soup train --config {shlex.quote(config_real)} --yes",
         "note": _MUTATING_NOTE,
+        **destinations,
     }
 
 

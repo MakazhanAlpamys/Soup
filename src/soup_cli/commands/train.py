@@ -1868,6 +1868,20 @@ def train(
             receipt.refuse("soup.config.invalid", exc)
         raise typer.Exit(code=2) from exc
 
+    from soup_cli.utils.run_destinations import describe_run_destinations
+
+    destination_config = cfg.model_dump()
+    if cloud and name and not destination_config.get("experiment_name"):
+        destination_config["experiment_name"] = name
+    data_paths, output_path, judge_hosts = describe_run_destinations(
+        destination_config, gate=gate,
+    )
+    for data_path in data_paths:
+        console.print(f"Training data: {for_terminal(data_path, single_line=True)}")
+    console.print(f"Output: {for_terminal(output_path, single_line=True)}")
+    for host in judge_hosts:
+        console.print(f"Judge host: {for_terminal(host, single_line=True)}")
+
     if receipt is not None:
         receipt.config(cfg)
         if cfg.training.parallelism == "pipeline" or cfg.training.use_fsdp2_compile:
