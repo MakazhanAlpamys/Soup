@@ -44,11 +44,18 @@ class L2LRecipe:
     #: otherwise. A recipe in a run directory covers only the checkpoints after it; an older
     #: one belongs to the run that wrote it (a recipe without the field counts as 0).
     start_step: int = 0
+    routing_oracle: bool = False
 
 
 def validate_l2l_options(tcfg: Any) -> None:
     """Check options that can be refused before loading the model."""
     codec = str(tcfg.l2l_activation_codec)
+    if getattr(tcfg, "l2l_routing_oracle", False) and not getattr(
+        tcfg, "l2l_route_preserving_mbr", False
+    ):
+        raise ValueError(
+            "training.l2l_routing_oracle requires training.l2l_route_preserving_mbr=true"
+        )
     if codec not in AVAILABLE_CODECS:
         raise ValueError(
             f"training.l2l_activation_codec={codec!r} is not available yet: the launch "
@@ -124,6 +131,7 @@ def resolve_l2l_recipe(tcfg: Any, *, effective_k: int | None = None) -> L2LRecip
         mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
         expert_gemm=getattr(tcfg, "stream_expert_gemm", "native"),
         stream_experts=stream_experts.model_dump(mode="json") if stream_experts else None,
+        routing_oracle=getattr(tcfg, "l2l_routing_oracle", False),
     )
 
 
@@ -183,6 +191,7 @@ def _validate_recipe_match(saved: L2LRecipe, recipe: L2LRecipe) -> None:
         "mbr_ordered_backward",
         "expert_gemm",
         "stream_experts",
+        "routing_oracle",
     ):
         before, now = getattr(saved, name), getattr(recipe, name)
         if before != now:

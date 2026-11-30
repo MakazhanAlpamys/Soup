@@ -1318,6 +1318,7 @@ class StreamingSetupMixin:
                 n_gpu=0,
                 expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
                 **({"stream_experts": stream_experts} if stream_experts is not None else {}),
+                routing_oracle=getattr(tcfg, "l2l_routing_oracle", False),
             )
         two_read_experts = bool(getattr(tcfg, "l2l_two_read_experts", False))
         grouped_expert_routes = bool(getattr(tcfg, "l2l_grouped_expert_routes", False))
@@ -2565,6 +2566,10 @@ class StreamingSetupMixin:
         # Reading n_gpu resolves HF's device before the override. Its batch size and model
         # wrapping must both see one GPU even though the window step uses additional cards.
         n_gpu = int(training_args.n_gpu)
+        recipe = getattr(self, "_l2l_recipe", None)
+        routing_oracle = getattr(
+            recipe, "routing_oracle", getattr(tcfg, "l2l_routing_oracle", False)
+        )
         refuse_unsupported_l2l(
             base.config,
             n_gpu=1 if devices else n_gpu,
@@ -2572,6 +2577,7 @@ class StreamingSetupMixin:
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
             **({"stream_experts": tcfg.stream_experts}
                if getattr(tcfg, "stream_experts", None) is not None else {}),
+            routing_oracle=routing_oracle,
         )
         if devices:
             causal, owner = model_parts(self.model)
@@ -2580,7 +2586,6 @@ class StreamingSetupMixin:
         warning = unready_task_warning(getattr(self.config, "task", None))
         if warning is not None:
             console.print(f"[yellow]Warning:[/] {warning}")
-        recipe = getattr(self, "_l2l_recipe", None)
         effective_k = (
             recipe.effective_k if recipe is not None
             else int(training_args.gradient_accumulation_steps)
@@ -2615,6 +2620,7 @@ class StreamingSetupMixin:
             split_devices=devices,
             split_overlap=getattr(tcfg, "l2l_split_overlap", False),
             split_defer_read=getattr(tcfg, "l2l_split_defer_read", False),
+            routing_oracle=routing_oracle,
         )
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "

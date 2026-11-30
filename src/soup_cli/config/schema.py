@@ -4552,6 +4552,14 @@ class TrainingConfig(BaseModel):
             "fatal. False warns once and allows an ATen CUDA or native segmented fallback."
         ),
     )
+    l2l_routing_oracle: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — replay the native DeepSeek-V3 router's forward routes and scores "
+            "during MBR backward. Requires l2l_route_preserving_mbr=true, frozen routers "
+            "and uncompressed L2L activations."
+        ),
+    )
     stream_source: Literal["auto", "ram", "disk"] = Field(
         default="auto",
         description=(
@@ -5258,6 +5266,7 @@ class TrainingConfig(BaseModel):
         "l2l", "l2l_auto_k", "l2l_two_read_experts", "l2l_grouped_expert_routes",
         "l2l_route_preserving_mbr", "l2l_mbr_split_backward", "l2l_mbr_ordered_backward",
         "l2l_split_overlap", "l2l_split_defer_read",
+        "l2l_routing_oracle",
         mode="before",
     )
     @classmethod
@@ -9322,6 +9331,7 @@ class SoupConfig(BaseModel):
             "l2l_mbr_group_size": tcfg.l2l_mbr_group_size is not None,
             "l2l_mbr_split_backward": tcfg.l2l_mbr_split_backward,
             "l2l_mbr_ordered_backward": tcfg.l2l_mbr_ordered_backward,
+            "l2l_routing_oracle": tcfg.l2l_routing_oracle,
         }
         for name in ("l2l_split_overlap", "l2l_split_defer_read"):
             if getattr(tcfg, name) and (
@@ -9389,6 +9399,10 @@ class SoupConfig(BaseModel):
         if tcfg.l2l_split_gpus > 1 and self.task != "sft":
             raise ValueError(
                 f"training.l2l_split_gpus requires task='sft'; got task={self.task!r}."
+            )
+        if tcfg.l2l_routing_oracle and tcfg.l2l_activation_codec != "none":
+            raise ValueError(
+                "training.l2l_routing_oracle requires training.l2l_activation_codec='none'"
             )
         if self.task not in L2L_SUPPORTED_TASKS:
             raise ValueError(

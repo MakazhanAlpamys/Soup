@@ -1324,13 +1324,13 @@ def _build_streamed_experts_class():
         return None
 
     def weighted_expert_vjp(
-        hidden: Any, weights: Any, grad_out: Any, gate_up: Any, down: Any, act_fn: Any,
-        autocast_kwargs: Dict[str, Any], *, need_hidden: bool, need_weights: bool,
+        hidden: Any, weights: Any, grad_out: Any, gate_up: Any, down: Any, owner: Any,
+        act_fn: Any, autocast_kwargs: Dict[str, Any], *, need_hidden: bool, need_weights: bool,
     ) -> Tuple[Any, ...]:
         local_hidden = hidden.detach().requires_grad_(need_hidden)
         local_weights = weights.detach().requires_grad_(need_weights)
         with torch.enable_grad(), torch.autocast(hidden.device.type, **autocast_kwargs):
-            result = expert_mlp(local_hidden, gate_up, down, act_fn) * local_weights
+            result = weighted_mlp(local_hidden, local_weights, gate_up, down, owner, act_fn)
         wanted = [tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad]
         return torch.autograd.grad(result, wanted, grad_out.to(result.dtype))
 
@@ -1585,19 +1585,6 @@ def _build_streamed_experts_class():
 
     native_weighted_forward = PooledWeightedExpert.forward
     native_weighted_backward = PooledWeightedExpert.backward
-
-    def expert_segments(
-        token_idx: Any, top_k_pos: Any, boundaries: Any, group_count: int,
-    ) -> Tuple[Any, Any, Optional[list[int]]]:
-        if boundaries is None:
-            return token_idx, top_k_pos, None
-        # Stable sorting keeps the original top-k/row order within every micro-batch.
-        batch = torch.bucketize(token_idx.contiguous(), boundaries, right=True)
-        counts = [count for count in torch.bincount(batch, minlength=group_count).tolist() if count]
-        if len(counts) <= 1:
-            return token_idx, top_k_pos, None
-        order = batch.argsort(stable=True)
-        return token_idx[order], top_k_pos[order], counts
 
     class StreamedExperts(nn.Module):
         """Drop-in for a transformers experts module; reads each expert on use.
@@ -1890,7 +1877,7 @@ def _build_streamed_experts_class():
         ) -> None:
             self.pool.validate_reader(self.reader)
             _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
-            if differentiable:
+            if differentiable or self.expert_lt is not None:
                 _validate_training_activation(self.act_fn)
             if top_k_index.shape[1] > self.num_experts:
                 raise ValueError("routing top-k exceeds the expert count")
