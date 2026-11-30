@@ -70,7 +70,7 @@ Usage: `soup [OPTIONS] <command> [ARGS]...`
 | [`soup data`](#soup-data) | Dataset tools: inspect, convert, merge, dedup, validate, stats. |
 | [`soup delinearize-llama4`](#soup-delinearize-llama4) | Delinearize Llama 4 fused expert weights to 3-D form. |
 | [`soup deploy`](#soup-deploy) | Deploy models: Ollama integration (deploy, list, remove). |
-| [`soup diagnose`](#soup-diagnose) | Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination (v0.56.0). |
+| [`soup diagnose`](#soup-diagnose) | Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination / citation (v0.56.0; citation v0.71.10). |
 | [`soup diff`](#soup-diff) | Compare outputs of two models side-by-side on the same prompts. |
 | [`soup distill-prompt`](#soup-distill-prompt) | Distill prompt-heavy traces into a small FT plan (v0.68.0). |
 | [`soup docs`](#soup-docs) | Documentation search &amp; offline reference guides. |
@@ -1252,8 +1252,8 @@ Usage: `soup data filter [OPTIONS] PATH`
 |---|---|---|---|---|
 | `PATH` | text |  | yes | Path to dataset file |
 | `--output`, `-o` | text |  |  | Output file path (default: &lt;input>\_filtered.jsonl) |
-| `--perplexity`, `--ppl` | float |  |  | Max perplexity threshold (rows above this are removed) |
-| `--coherence`, `--min-coherence` | float |  |  | Min coherence threshold 0.0-1.0 (rows below this are removed) |
+| `--perplexity`, `--ppl` | float, at least 0.0 |  |  | Max perplexity threshold (rows above this are removed) |
+| `--coherence`, `--min-coherence` | float, 0.0 to 1.0 |  |  | Min coherence threshold 0.0-1.0 (rows below this are removed) |
 | `--ppl-model` | text | `gpt2` |  | Model for perplexity scoring (default: gpt2) |
 | `--field`, `-f` | text |  |  | Field to score (default: all text fields concatenated) |
 | `--score-only` | flag | off |  | Add scores to data without filtering (writes \_scored.jsonl) |
@@ -1328,7 +1328,8 @@ Usage: `soup data generate [OPTIONS]`
 | `--format`, `-f` | text | `alpaca` |  | Output format: alpaca, sharegpt, chatml |
 | `--provider` | text | `openai` |  | LLM provider: openai, local, server, ollama, anthropic, vllm |
 | `--model`, `-m` | text | `gpt-4o-mini` |  | Model name (OpenAI model ID, Ollama model, or local model path) |
-| `--api-key` | text |  |  | \[deprecated] Use OPENAI_API_KEY env var instead. Env: `OPENAI_API_KEY`. |
+| `--api-key` | text |  |  | \[deprecated] Use OPENAI_API_KEY env var instead |
+| `--api-key-env` | text |  |  | Environment variable holding the API key for a custom --api-base (default: OPENAI_API_KEY) |
 | `--api-base` | text |  |  | Custom API base URL (must use HTTPS for remote APIs) |
 | `--batch-size` | integer | `5` |  | Number of examples per API call |
 | `--temperature`, `-t` | float | `0.8` |  | Sampling temperature for generation |
@@ -1396,6 +1397,10 @@ Usage: `soup data leakage [OPTIONS]`
 | `--eval` | text |  | yes | Evaluation JSONL under cwd. |
 | `--samples` | integer, 0 to 20 | `5` |  | Maximum example pairs. |
 | `--json` | flag | off |  | Print a machine-readable JSON report. |
+| `--near-duplicates` | flag | off |  | Look for lexical near-duplicates with the optional data extra. |
+| `--threshold` | text |  |  | Minimum Jaccard score, greater than 0 and at most 1 (default 0.8). |
+| `--permutations` | text |  |  | MinHash permutations, 16 to 256 (default 128). |
+| `--seed` | text |  |  | MinHash seed, 0 to 4294967295 (default 1). |
 
 ### `soup data lint`
 
@@ -1752,7 +1757,7 @@ Usage: `soup deploy ollama [OPTIONS]`
 
 ## `soup diagnose`
 
-Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination (v0.56.0).
+Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination / citation (v0.56.0; citation v0.71.10).
 
 Usage: `soup diagnose [OPTIONS] RUN_ID`
 
@@ -1765,8 +1770,8 @@ Usage: `soup diagnose [OPTIONS] RUN_ID`
 | `--output`, `-o` | text |  |  | Write the report JSON to this path. |
 | `--badge` | text |  |  | Write an SVG badge to this path. |
 | `--attach-to-registry` | text |  |  | Attach the --output report to a registry entry id (needs --output). Exits 1 when the attach fails. |
-| `--base-model` | text |  |  | Base model id to LOAD for a live diagnose run (e.g. HuggingFaceTB/SmolLM2-135M). When set, the 6 probes run live against the model instead of emitting neutral scores. |
-| `--dataset` | text |  |  | Training JSONL for live format / memorization / citation probes (must stay under cwd). |
+| `--base-model` | text |  |  | Base model id to LOAD for a live diagnose run (e.g. HuggingFaceTB/SmolLM2-135M). When set, the report's probes run live against the model instead of emitting neutral scores; format, mode_collapse, memorization and citation need --dataset, and citation only RAFT-shaped rows. |
+| `--dataset` | text |  |  | Training JSONL for live format / mode_collapse / memorization / citation probes (must stay under cwd). |
 | `--holdout` | text |  |  | Held-out evaluation JSONL for the live forgetting probe (must stay under cwd; falls back to built-in general prompts if unset). |
 | `--tokenizer` | text |  |  | Tokenizer id/path for a sub-word memorization probe (live). |
 | `--device` | text |  |  | Device for the live run (cuda / cpu). |
@@ -2044,6 +2049,7 @@ Subcommands:
 - [`custom`](#soup-eval-custom)
 - [`design`](#soup-eval-design)
 - [`discover`](#soup-eval-discover)
+- [`export-check`](#soup-eval-export-check)
 - [`gate`](#soup-eval-gate)
 - [`gate-install`](#soup-eval-gate-install)
 - [`human`](#soup-eval-human)
@@ -2129,7 +2135,7 @@ Usage: `soup eval benchmark [OPTIONS]`
 | `--model`, `-m` | text |  | yes | Path to model or LoRA adapter directory |
 | `--benchmarks`, `-b` | text | `mmlu` |  | Comma-separated benchmark names (mmlu, gsm8k, hellaswag, etc.) |
 | `--fewshot`, `-f` | integer |  |  | Number of few-shot examples (benchmark default if not set) |
-| `--batch-size` | integer | `8` |  | Batch size for evaluation |
+| `--batch-size` | integer, at least 1 | `8` |  | Batch size for evaluation (at least 1) |
 | `--run-id` | text |  |  | Link results to an existing training run |
 | `--device` | text |  |  | Device: cuda, mps, cpu. Auto-detected if not set. |
 | `--trust-remote-code` | flag | off |  | Allow loading models that ship custom Python via auto_map. Default deny (v0.36.0). Only enable if you trust the source. |
@@ -2240,6 +2246,22 @@ Usage: `soup eval discover [OPTIONS] DATA`
 | `--per-cluster` | integer | `3` |  | Held-out canaries to draw per cluster (1-64). |
 | `--seed` | integer | `0` |  | Deterministic seed. |
 | `--output`, `-o` | text | `evals/canaries.json` |  | Where to write the rendered CanarySet JSON. |
+
+### `soup eval export-check`
+
+Verify that an exported model preserved the adapter's behavioral delta.
+
+Usage: `soup eval export-check [OPTIONS]`
+
+| Name | Type | Default | Required | Help |
+|---|---|---|---|---|
+| `--adapter` | text |  | yes | Path to the LoRA adapter directory used as the reference. Its base model is auto-detected from adapter_config.json unless --base is supplied. |
+| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge'). Standalone GGUF, ONNX, and MLX fused directories are refused with a diagnostic. |
+| `--base` | text |  |  | Base model path or HuggingFace Hub id. Auto-detected from adapter_config.json when absent. |
+| `--prompts` | text |  |  | Path to prompts file (JSONL or plain text, one per line). Must be provided: give --prompts to specify representative evaluation prompts. |
+| `--min-agreement` | float, 0.0 to 1.0 | `0.8` |  | Minimum required average character-overlap agreement between the exported model and adapter reference on prompts where the adapter changes behavior. Range \[0.0, 1.0]. Default 0.80. |
+| `--format` | text | `table` |  | Output format: table \| json \| markdown |
+| `--allow-stub` | flag | off |  | Use deterministic stub generators if live model loading fails (for CI smoke-testing only; stubs do not verify fidelity and fail the gate). |
 
 ### `soup eval gate`
 
