@@ -664,6 +664,31 @@ class TestControlTasks:
         with pytest.raises(rl.LedgerError, match="must not be a symlink"):
             rl.read_control_bytes("alpha.jsonl", "control task alpha path")
 
+    def test_a_ledger_read_error_is_a_named_ledger_error(self, monkeypatch):
+        Path("retention.json").write_text("{}\n")
+        open_regular = rl._open_regular
+
+        class UnreadableLedger:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def read(self, size):
+                raise OSError("synthetic read error")
+
+        def open_ledger(path, field):
+            if field == "--ledger":
+                return UnreadableLedger()
+            return open_regular(path, field)
+
+        monkeypatch.setattr(rl, "_open_regular", open_ledger)
+        with pytest.raises(rl.LedgerError) as info:
+            rl.read_ledger_text("retention.json")
+        assert "--ledger" in str(info.value)
+        assert "cannot be read: OSError" in str(info.value)
+
     def test_verify_refuses_a_ledger_path_that_leaves_the_working_directory(self):
         escaping = rl.Ledger(
             tasks=(rl.RetentionTask("alpha", "../a.jsonl", "a" * 64, STAMP, None),)
@@ -1504,6 +1529,42 @@ class TestControlFileIntegrity:
         assert "control task 'alpha' cannot be loaded" in output
         assert "No eval tasks found in alpha.jsonl" in output
 
+    def test_a_control_read_error_after_scoring_refuses_to_record(
+        self, fake_model, monkeypatch
+    ):
+        _seed_two_tasks(fake_model)
+        ledger_before = Path("retention.json").read_bytes()
+        open_regular = rl._open_regular
+
+        class UnreadableControl:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def read(self, size):
+                raise OSError("synthetic read error")
+
+        def open_control(path, field):
+            if field == "control task alpha path":
+                return UnreadableControl()
+            return open_regular(path, field)
+
+        def fail_final_control_read():
+            monkeypatch.setattr(rl, "_open_regular", open_control)
+
+        fake_model["on_load"] = fail_final_control_read
+        result = _run(
+            fake_model, {"alpha": 18, "beta": 16}, "v2", "--record", "--output", "report.json"
+        )
+        output = _check(result, 3)
+        assert "control task alpha path" in output
+        assert "cannot be read: OSError" in output
+        assert "nothing was recorded" in output
+        assert Path("retention.json").read_bytes() == ledger_before
+        assert not Path("report.json").exists()
+
 
 class TestGenerationFailures:
     """A failed generation is not a wrong answer: it must never become a recorded score."""
@@ -1929,6 +1990,41 @@ class TestPathContainment:
         )
         assert "is the same file as control task alpha" in output
         assert Path("alpha.jsonl").read_bytes() == before
+
+    @pytest.mark.parametrize(
+        ("flag", "filename", "content"),
+        [
+            ("--config", "soup.yaml", CONFIG_4BIT),
+            ("--adapter", "adapter.safetensors", "synthetic adapter"),
+        ],
+        ids=["config", "adapter"],
+    )
+    def test_an_output_may_not_alias_a_runtime_input(
+        self, fake_model, monkeypatch, flag, filename, content,
+    ):
+        from soup_cli.commands import _eval_retention
+
+        calls = []
+
+        def fail_load(*args):
+            calls.append(args)
+            raise RuntimeError("synthetic load stop")
+
+        monkeypatch.setattr(_eval_retention, "_build_generator", fail_load)
+        source = Path(filename)
+        source.write_text(content, encoding="utf-8")
+        before = source.read_bytes()
+        _write_task_file("alpha")
+        result = _run(
+            fake_model, {}, "v1", "--add-task", "alpha=alpha.jsonl",
+            flag, filename, "--output", filename, "--record",
+        )
+
+        assert source.read_bytes() == before
+        assert not Path("retention.json").exists()
+        output = _check(result, 3)
+        assert f"is the same file as {flag}" in output
+        assert calls == []
 
     def test_an_output_that_is_a_directory_is_refused(self, fake_model):
         _write_task_file("alpha")
