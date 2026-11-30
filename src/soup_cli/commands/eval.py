@@ -92,7 +92,8 @@ def benchmark(
     ),
     batch_size: int = typer.Option(
         8, "--batch-size",
-        help="Batch size for evaluation",
+        min=1,
+        help="Batch size for evaluation (at least 1)",
     ),
     run_id: Optional[str] = typer.Option(
         None, "--run-id",
@@ -1704,12 +1705,18 @@ def quant_check_cmd(
             after_gen = stub_generator("after")
             is_stub = True
 
-        result = run_quant_check(
-            before_gen=before_gen,
-            after_gen=after_gen,
-            tasks=pre_tasks,
-            stub=is_stub,
-        )
+        try:
+            result = run_quant_check(
+                before_gen=before_gen,
+                after_gen=after_gen,
+                tasks=pre_tasks,
+                stub=is_stub,
+            )
+        except (OSError, ValueError, ImportError, RuntimeError) as exc:
+            console.print(
+                f"[red]Quantization comparison failed: {for_terminal(str(exc))}[/]"
+            )
+            raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
     rendered = render(result, fmt=fmt)
     if fmt == "table":
         console.print(rendered)
@@ -1784,3 +1791,8 @@ _register_v07110(app, console)
 from soup_cli.commands._eval_retention import register as _register_retention  # noqa: E402
 
 _register_retention(app, console)
+
+# Register v0.78.x subcommand (eval export-check — #2048)
+from soup_cli.commands._eval_export_check import register as _register_export_check  # noqa: E402
+
+_register_export_check(app, console)
