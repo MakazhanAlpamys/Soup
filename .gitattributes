@@ -82,3 +82,6 @@ benchmarks/protocols/giant-moe-acceptance-2026-10-29/evaluation-data.json -text
 # Source snapshots are verified byte-for-byte against their published SHA-256.
 benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/** -text
 benchmarks/harness/streaming_controls/*.lock text eol=lf
+benchmarks/evidence/mbr-unified-rtx4060ti-2026-11-20/** -text
+benchmarks/evidence/mbr-fine-tuning-stacks-rtx4060ti-2026-11-20/** -text
+benchmarks/evidence/mbr-unified-abba-cpu-2026-11-20/** -text
