@@ -1,9 +1,4 @@
 tests/fixtures/recipe_config_snapshots.json text eol=lf
-
-# Source snapshots are verified byte-for-byte against their published SHA-256.
-benchmarks/evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/** -text
-benchmarks/evidence/moe-adapter-and-ram-tier-rtx3070-2026-11-09/** -text
-benchmarks/evidence/synthetic-giant-moe-cold-warm-rtx3060-ti-2026-11-09/** -text
-
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
+tests/fixtures/expert_shard_main_7b7697307/** -text
