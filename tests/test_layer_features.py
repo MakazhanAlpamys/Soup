@@ -117,6 +117,47 @@ def test_loss_summary_handles_zero_and_nonfinite_logged_losses():
     }
 
 
+def test_probe_memory_counts_three_fp32_snapshots():
+    from soup_cli.utils.layer_features import probe_host_bytes
+
+    # rows * 32 tokens * width * 4 bytes * layers, three snapshots at the peak.
+    assert probe_host_bytes(rows=16, hidden=64, layers=2) == 3 * 16 * 32 * 64 * 4 * 2
+
+
+def test_probe_memory_refuses_a_large_model_before_training():
+    from soup_cli.utils.layer_features import check_probe_memory
+
+    config = SimpleNamespace(hidden_size=8192, num_hidden_layers=80)
+    with pytest.raises(ValueError) as exc:
+        check_probe_memory(1024, config)
+    assert str(exc.value) == (
+        "training.lora_layers.feature_rows=1024 needs about 240.0 GiB of host RAM for the "
+        "activation probe (80 layers of width 8192); the probe is capped at 2 GiB. "
+        "Lower feature_rows."
+    )
+
+
+def test_probe_memory_admits_a_small_model_and_skips_an_unknown_shape():
+    from soup_cli.utils.layer_features import check_probe_memory
+
+    check_probe_memory(16, SimpleNamespace(hidden_size=64, num_hidden_layers=2))
+    check_probe_memory(1024, SimpleNamespace())
+
+
+def test_attach_refuses_an_oversized_probe_before_adding_the_callback():
+    from soup_cli.utils.layer_select import attach_layer_select_callback
+
+    added = []
+    trainer = SimpleNamespace(
+        model=SimpleNamespace(config=SimpleNamespace(hidden_size=8192, num_hidden_layers=80)),
+        add_callback=added.append,
+    )
+    lora_layers = SimpleNamespace(feature_step=10, feature_rows=1024)
+    with pytest.raises(ValueError, match="needs about 240.0 GiB"):
+        attach_layer_select_callback(trainer, SimpleNamespace(lora_layers=lora_layers), "out")
+    assert added == []
+
+
 @pytest.mark.parametrize("capture_baseline", [True, False])
 def test_probe_preserves_left_padding_and_keyword_hidden_states(capture_baseline):
     torch = pytest.importorskip("torch")

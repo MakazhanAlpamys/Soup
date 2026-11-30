@@ -88,6 +88,36 @@ def _probe_context(model: Any, device: Any) -> Iterator[None]:
             torch.mps.set_rng_state(mps_state)
 
 
+# Host RAM the activation probe may hold. It keeps FP32 samples of up to PROBE_TOKENS_PER_ROW
+# tokens per row from every decoder layer: the baseline snapshot stays alive while the
+# follow-up is collected and concatenated, so the peak is about three snapshots.
+PROBE_TOKENS_PER_ROW = 32
+PROBE_HOST_BYTES_LIMIT = 2 << 30
+
+
+def probe_host_bytes(rows: int, hidden: int, layers: int) -> int:
+    """Peak host bytes of the activation probe for ``rows`` rows of a model this size."""
+    snapshot = rows * PROBE_TOKENS_PER_ROW * hidden * 4 * layers
+    return 3 * snapshot
+
+
+def check_probe_memory(rows: int, model_config: Any) -> None:
+    """Refuse a probe that would exceed PROBE_HOST_BYTES_LIMIT, before training starts."""
+    text = model_config.get_text_config() if hasattr(model_config, "get_text_config") else None
+    text = text or model_config
+    hidden = getattr(text, "hidden_size", None)
+    layers = getattr(text, "num_hidden_layers", None)
+    if not isinstance(hidden, int) or not isinstance(layers, int):
+        return
+    need = probe_host_bytes(rows, hidden, layers)
+    if need > PROBE_HOST_BYTES_LIMIT:
+        raise ValueError(
+            f"training.lora_layers.feature_rows={rows} needs about {need / (1 << 30):.1f} GiB "
+            f"of host RAM for the activation probe ({layers} layers of width {hidden}); the "
+            f"probe is capped at {PROBE_HOST_BYTES_LIMIT >> 30} GiB. Lower feature_rows."
+        )
+
+
 class LayerProbe:
     """Keep fixed inputs and up to 32 sampled output tokens per row and layer."""
 
@@ -171,7 +201,8 @@ class LayerProbe:
                 count = valid.numel()
                 if not count:
                     continue
-                offsets = torch.linspace(0, count - 1, min(count, 32)).round().long()
+                samples = min(count, PROBE_TOKENS_PER_ROW)
+                offsets = torch.linspace(0, count - 1, samples).round().long()
                 indices = valid[offsets.to(valid.device)].to(device)
                 model(**{key: value.to(device) for key, value in batch.items()}, use_cache=False)
                 rows += 1

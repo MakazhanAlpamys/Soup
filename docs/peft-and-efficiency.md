@@ -883,7 +883,10 @@ retain their weights and drop their optimizer state.
 
 Set `training.lora_layers.feature_step` to record a snapshot after that optimizer step.
 `feature_rows` controls how many initial training rows the activation probe uses (default
-16). The `features` entry in `lora_layers.json` reports the linear LoRA update size and
+16). The probe keeps FP32 samples of up to 32 tokens per row from every decoder layer in host
+RAM; a run whose probe would need more than 2 GiB (about three snapshots of rows x 32 x
+width x 4 bytes x layers) is refused before training starts, so lower `feature_rows` for wide
+or deep models. The `features` entry in `lora_layers.json` reports the linear LoRA update size and
 effective rank, completed gradient-window statistics, activation change (linear CKA),
 residual turn, and a summary of training losses logged before that step when at least four are
 available. The activation probe runs two evaluation passes over the same rows and samples

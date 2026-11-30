@@ -690,6 +690,12 @@ def attach_layer_select_callback(
     cfg = tcfg.lora_layers
     if cfg is None:
         return None
+    if cfg.feature_step is not None:
+        from soup_cli.utils.layer_features import check_probe_memory
+
+        model_config = getattr(getattr(trainer, "model", None), "config", None)
+        if model_config is not None:
+            check_probe_memory(cfg.feature_rows or LayerSelectPolicy.feature_rows, model_config)
 
     from soup_cli.utils.layer_select import LayerSelectCallback
 
