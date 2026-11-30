@@ -1551,11 +1551,12 @@ def quant_check_cmd(
     or runtime errors, and code 3 on usage or input validation errors.
     """
     from soup_cli.eval.quant_check import (
+        _quality_result,
+        _score_eval_tasks,
         ensure_format,
         is_under_cwd,
         render,
         resolve_model_ref,
-        run_quant_check,
         stub_generator,
     )
 
@@ -1629,7 +1630,7 @@ def quant_check_cmd(
     # Pre-parse --tasks before any model is loaded (#2053): an unparseable
     # tasks file is a usage error (exit 3) with the loader's message, not a
     # late ValueError after both models have already been loaded. The parsed
-    # list is handed to run_quant_check so the file is read once, not once
+    # list is handed to the scorer so the file is read once, not once
     # per model. OSError (FileNotFoundError, IsADirectoryError,
     # PermissionError, ...) and ValueError (bad JSON / schema, decoding)
     # both mark a file the user wrote as unusable.
@@ -1672,51 +1673,38 @@ def quant_check_cmd(
             raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
     else:
         is_stub = False
-
-        try:
-            before_gen = make_model_generator(resolved_before)
-        except (OSError, ValueError, ImportError) as exc:
-            if not allow_stub:
+        scores = []
+        for side, model_ref in (("before", resolved_before), ("after", resolved_after)):
+            try:
+                generator = make_model_generator(model_ref)
+            except (OSError, ValueError, ImportError) as exc:
+                if not allow_stub:
+                    console.print(
+                        f"[red]Failed to load --{side} model ({model_ref}): {exc} "
+                        "(pass --allow-stub to score with deterministic stubs instead)[/]"
+                    )
+                    raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
+                if fmt != "json":
+                    console.print(
+                        f"[yellow]Failed to load --{side} model ({exc}); "
+                        "using deterministic stub.[/]"
+                    )
+                generator = stub_generator(side)
+                is_stub = True
+            try:
+                scores.append(_score_eval_tasks(pre_tasks, generator))
+            except (OSError, ValueError, ImportError, RuntimeError) as exc:
                 console.print(
-                    f"[red]Failed to load --before model ({resolved_before}): {exc} "
-                    "(pass --allow-stub to score with deterministic stubs instead)[/]"
+                    f"[red]Quantization comparison failed: {for_terminal(str(exc))}[/]"
                 )
                 raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
-            if fmt != "json":
-                console.print(
-                    f"[yellow]Failed to load --before model ({exc}); using deterministic stub.[/]"
-                )
-            before_gen = stub_generator("before")
-            is_stub = True
-
-        try:
-            after_gen = make_model_generator(resolved_after)
-        except (OSError, ValueError, ImportError) as exc:
-            if not allow_stub:
-                console.print(
-                    f"[red]Failed to load --after model ({resolved_after}): {exc} "
-                    "(pass --allow-stub to score with deterministic stubs instead)[/]"
-                )
-                raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
-            if fmt != "json":
-                console.print(
-                    f"[yellow]Failed to load --after model ({exc}); using deterministic stub.[/]"
-                )
-            after_gen = stub_generator("after")
-            is_stub = True
-
-        try:
-            result = run_quant_check(
-                before_gen=before_gen,
-                after_gen=after_gen,
-                tasks=pre_tasks,
-                stub=is_stub,
-            )
-        except (OSError, ValueError, ImportError, RuntimeError) as exc:
-            console.print(
-                f"[red]Quantization comparison failed: {for_terminal(str(exc))}[/]"
-            )
-            raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
+            finally:
+                close = getattr(generator, "close", None)
+                if callable(close):
+                    close()
+                del close, generator
+        before_score, after_score = scores
+        result = _quality_result(before_score, after_score, stub=is_stub)
     rendered = render(result, fmt=fmt)
     if fmt == "table":
         console.print(rendered)
