@@ -9,9 +9,12 @@ serve`` writes the other two). Each is an append-only JSONL file under ``.soup-l
 - ``versions.jsonl``: one line each time the active version changes;
 - ``progress.jsonl``: stage events, so a person watching sees the loop work.
 
-Other programs (a desktop application) may append to the same files, so a line is never
-read back to decide anything and no lock is taken: every line is written by ONE ``write``
-call on a file opened in append mode, and an earlier line is never touched. The state the
+Other programs (a desktop application) may append to the same files, so no line is read
+back while the loop decides anything and no lock is taken: every line is written by ONE
+``write`` call on a file opened in append mode, and an earlier line is never touched.
+(The one reader is the reconcile pass in ``loop_reconcile.py``, which reads the
+iteration lines only to repair a ``loop.yaml`` a killed ``soup loop watch`` left
+behind.) The state the
 loop decides from lives in ``.soup/loop.yaml``.
 
 A failing write never stops the loop: :class:`LoopLog` logs a warning and keeps a short note
