@@ -1,14 +1,4 @@
 tests/fixtures/recipe_config_snapshots.json text eol=lf
-
-# Keep the source snapshots byte-identical to their recorded SHA-256.
-benchmarks/evidence/fast-lora-streamed-sft-rtx3090-2026-10-18/** -text
-benchmarks/evidence/fsdp-lora-scaling-rtx4090-2026-10-27/** -text
-benchmarks/evidence/gpipe-lora-placement-rtx3090-2026-10-29/** -text
-benchmarks/evidence/l2l-dropout-replay-rtx3060-2026-10-22/** -text
-benchmarks/evidence/l2l-sft-batch-capacity-rtx5070ti-2026-10-29/** -text
-benchmarks/evidence/qwen14b-stream-capacity-rtx5060ti-2026-10-20/** -text
-benchmarks/evidence/resident-lora-stack-comparison-a100-2026-10-14/** -text
-benchmarks/evidence/stream-cache-placement-rtx4060ti-2026-11-04/** -text
-
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
+tests/fixtures/expert_shard_main_7b7697307/** -text
