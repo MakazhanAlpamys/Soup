@@ -1547,7 +1547,8 @@ Every field is validated on read: an unknown key, a wrong type or a score outsid
 [0, 1] (including an integer too large for a float) is refused with a message naming
 the key and the type found. The ledger, control files and `--output` must stay under
 the working directory and not be symlinks, the ledger is capped at 4 MiB, 1000 tasks and
-1000 versions, and `--output` may not be the ledger or a control file.
+1000 versions, and `--output` may not alias the ledger, a control file, the
+`--config` file or a local `--adapter` file.
 
 **Two runs at once.** A run takes minutes. Right before `--record` writes, the ledger
 is read again; if it changed since this run read it (another run recorded a version),
@@ -1911,7 +1912,10 @@ allocator-reserved bytes. CPU/MPS memory is reported as `null` in JSON and
 `N/A` in tables, rather than a zero-byte footprint.
 
 The optional JSON `performance` object includes the raw per-task latency/token
-samples and the mean suite latency for each repeat. The report labels overlap
+samples and the mean suite latency for each repeat. Both model entries include
+their configured `max_new_tokens` cap, or `null` if a custom generator does
+not report it. The shared `performance.max_new_tokens` is the cap when both
+models report the same value, and `null` otherwise. The report labels overlap
 between the two observed repeat ranges; small differences inside that spread
 may be noise. This is a descriptive within-model repeat check, not a confidence
 interval or a comparison of independent model-loading runs. With one repeat,

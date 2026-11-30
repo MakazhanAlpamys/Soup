@@ -1,4 +1,4 @@
-"""A copied LoRA carries the base commit all the way to vLLM and its prompt builder."""
+"""A copied LoRA carries the recorded base commit into the server and prompt builder."""
 
 import json
 import sys
@@ -16,6 +16,7 @@ _BASE = "test-org/base"
 _COMMIT = "a" * 40
 
 
+@pytest.mark.parametrize("backend", ["vllm", "sglang"])
 @pytest.mark.parametrize(
     "case",
     [
@@ -34,7 +35,7 @@ _COMMIT = "a" * 40
         "full-model",
     ],
 )
-def test_serve_vllm_uses_only_the_matching_recorded_hub_base(tmp_path, monkeypatch, case):
+def test_serve_uses_only_the_matching_recorded_hub_base(tmp_path, monkeypatch, case, backend):
     pytest.importorskip("fastapi")
     uvicorn = pytest.importorskip("uvicorn")
     from soup_cli.cli import app
@@ -69,7 +70,7 @@ def test_serve_vllm_uses_only_the_matching_recorded_hub_base(tmp_path, monkeypat
             },
         )
 
-    command = ["serve", "--model", str(artifact), "--backend", "vllm"]
+    command = ["serve", "--model", str(artifact), "--backend", backend]
     expected_model = str(artifact) if case == "full-model" else configured_base
     if case == "override":
         expected_model = "other-org/override"
@@ -98,6 +99,12 @@ def test_serve_vllm_uses_only_the_matching_recorded_hub_base(tmp_path, monkeypat
         ),
     )
     monkeypatch.setattr(vllm, "is_vllm_available", lambda: True)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang",
+        SimpleNamespace(Runtime=lambda **kwargs: start_engine(args(**kwargs))),
+    )
+    monkeypatch.setenv("SGLANG_USE_MODELSCOPE", "true" if case == "modelscope" else "false")
     monkeypatch.setattr(uvicorn, "run", Mock())
     monkeypatch.setenv("HF_HUB_OFFLINE", "1")
 
@@ -113,15 +120,24 @@ def test_serve_vllm_uses_only_the_matching_recorded_hub_base(tmp_path, monkeypat
     result = CliRunner().invoke(app, command)
 
     engine_args = args.call_args.kwargs
-    assert engine_args["model"] == expected_model
-    assert engine_args.get("enable_lora", False) is (case != "full-model")
+    if backend == "vllm":
+        assert engine_args["model"] == expected_model
+        assert engine_args.get("enable_lora", False) is (case != "full-model")
+    else:
+        assert engine_args["model_path"] == expected_model
+        assert engine_args.get("lora_paths") == (
+            None if case == "full-model" else [f"adapter={artifact}"]
+        )
     args.assert_called_once()
     start_engine.assert_called_once()
     pins_expected = case.startswith("pinned-")
     output = " ".join(strip_ansi(result.output).split())
     if pins_expected:
         assert engine_args["revision"] == _COMMIT
-        assert engine_args["tokenizer_revision"] == _COMMIT
+        if backend == "vllm":
+            assert engine_args["tokenizer_revision"] == _COMMIT
+        else:
+            assert "tokenizer_revision" not in engine_args
         assert f"Base revision: {_COMMIT} (recorded run)" in output
     else:
         assert "revision" not in engine_args
