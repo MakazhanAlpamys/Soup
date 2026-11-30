@@ -1,27 +1,20 @@
 # Measurement records
 
-Raw gate records for Soup's layer-streaming feature and its release gate,
-published as written.
+This index includes Soup layer-streaming gate records and standalone
+benchmark records.
 
-These are not a report assembled after the fact. They are the working records
-kept while each item was built and verified, so they contain the failures, the
-assumptions that turned out wrong, and the numbers that were measured and then
-discarded — in the order those things happened.
+The original gate records were kept while each item was built and verified.
+They include failures, revised assumptions, and measurements that were later
+discarded, in the order they happened.
 
-They are the evidence behind the preprint:
+The layer-streaming gate records are the evidence behind the preprint:
 
 > Makazhan, A. (2026). *Exact Layer Streaming: LoRA Fine-Tuning of an 8B Model
 > on a 4 GB Laptop GPU.* Zenodo.
 > [10.5281/zenodo.21771064](https://doi.org/10.5281/zenodo.21771064)
 
-The index also includes study summaries that link to their original measurement files.
-
-| File | What it gates | Headline |
+| File | Question or gate | Headline |
 |---|---|---|
-| [`adapter-double-quant-a100-2026-10-25.md`](adapter-double-quant-a100-2026-10-25.md) | Pre-registered OLMoE adapter decision and A100 calibration | Calibration measured resource use and control tolerances. No decision rows were run and no double-quantization verdict exists. |
-| [`moe-serving-adapter-cpu-2026-10-08.md`](moe-serving-adapter-cpu-2026-10-08.md) | Unmerged MoE LoRA compatibility in a CPU serving engine | Stock MLA needed a hook on the tiny fixture. The FP32 run applied both standard adapter variants on pretrained Qwen3.5-35B-A3B. |
-| [`quant-streaming-and-expert-cache-2026-10-19.md`](quant-streaming-and-expert-cache-2026-10-19.md) | Early quantization and streaming screens, plus expert-cache policy | The scoped kernel lowered peak allocation but slowed the accepted synthetic run. Immutable admission improved Moonlight update time while short entries remained slower. |
-| [`grouped-expert-compute-rtx3070-2026-11-07.md`](grouped-expert-compute-rtx3070-2026-11-07.md) | Layer diagnostic behind bounded grouped compute in PR #3428 | Grouped GEMM reduced forward launches on tested larger row buckets. Wall time showed no clear gain and two buckets failed bitwise parity. |
 | [`quant-check-performance-smoke-2026-11-10.md`](quant-check-performance-smoke-2026-11-10.md) | Functional validation of opt-in combined quality/performance reporting ([#2677](https://github.com/MakazhanAlpamys/Soup/issues/2677)) | Real Qwen FP16/NF4 on H200 and identical tiny CPU checkpoints; four CLI reports, null CPU VRAM, quality exit-code regression and full CPU suite. Not a speedup or model-quality claim |
 | [`flash-liger-h200-2026-11-10.md`](flash-liger-h200-2026-11-10.md) | Sequence/checkpointing sweep for #378; measurement, no default change | 120 timings and 32 probes on a shared H200: Liger 1.197-1.229x SDPA with 21.6-54.7% less allocated peak at feasible points; separate FA2 0.929-0.989x. Eight long-sequence checkpoint-off probe OOMs and all 40 unrun timing slots retained. |
 | [`protocol-378-h200.md`](protocol-378-h200.md) | Frozen protocol for the H200 sequence/checkpointing sweep of [#378](https://github.com/MakazhanAlpamys/Soup/issues/378), written before the timed matrix; the results are in [`flash-liger-h200-2026-11-10.md`](flash-liger-h200-2026-11-10.md) | Llama-3.1-8B, resident BF16 base with LoRA r=16 on all seven projections, batch 4, sequence 1024/2048/4096/8192 with checkpointing off and on, four arms (default SDPA, FA2, Liger, FA2+Liger), five interleaved repetitions per feasible cell, 5 warm-up and 80 measured updates. Activation probes run before timing, and a failed probe is retained rather than turned into a ratio. A second Hopper measurement, not a reproduction of the older H100 values. |
@@ -37,6 +30,10 @@ The index also includes study summaries that link to their original measurement 
 | [`autodistill-student-cuda-2026-11-02.md`](autodistill-student-cuda-2026-11-02.md) | Proposed captured-token student objective for [#580](https://github.com/MakazhanAlpamys/Soup/issues/580) | RTX 3090: 5 CUDA cases and all 52 numerical/tiny-student cases pass, with zero skips. Preserves source and report hashes; no complete AutoDistill or model-quality claim. |
 | [`unsloth-4bit-weight-dtypes.md`](unsloth-4bit-weight-dtypes.md) | The weight dtypes the peak-VRAM estimate assumes under Unsloth 4-bit ([#2301](https://github.com/MakazhanAlpamys/Soup/issues/2301), [#2376](https://github.com/MakazhanAlpamys/Soup/pull/2376)): the input embedding and the output head after `FastLanguageModel.from_pretrained` and after `get_peft_model` | On an RTX 5090 with `unsloth/Meta-Llama-3.1-8B-bnb-4bit` both weights are `torch.bfloat16` (2 bytes an element) at both points, and all seven projections receive adapters in 32 layers (224 modules); every value is in [`evidence/unsloth-4bit-weight-dtypes.json`](evidence/unsloth-4bit-weight-dtypes.json). A real load and LoRA injection, not a training-peak measurement: no forward or backward pass was run, one model and one stack, and the activation and logits coefficients stay uncalibrated for Unsloth |
 | [`packed-lora-gpu-tests-2026-11-08.md`](packed-lora-gpu-tests-2026-11-08.md) | GPU tests of the packed-LoRA kernels (`training.packed_lora`) on an RTX 5070 Laptop: parity with the stock forward and backward, a real 1.5B checkpoint, the planner's estimate against the measured peak | 55 + 30 + 2 tests; worst LoRA gradient error 1.0-2.4 % in bf16, 0.3-1.5 % in fp16 |
+| [`adapter-double-quant-a100-2026-10-25.md`](adapter-double-quant-a100-2026-10-25.md) | Pre-registered OLMoE adapter decision and A100 calibration | Calibration measured resource use and control tolerances. No decision rows were run and no double-quantization verdict exists. |
+| [`moe-serving-adapter-cpu-2026-10-08.md`](moe-serving-adapter-cpu-2026-10-08.md) | Unmerged MoE LoRA compatibility in a CPU serving engine | Stock MLA needed a hook on the tiny fixture. The FP32 run applied both standard adapter variants on pretrained Qwen3.5-35B-A3B. |
+| [`quant-streaming-and-expert-cache-2026-10-19.md`](quant-streaming-and-expert-cache-2026-10-19.md) | Early quantization and streaming screens, plus expert-cache policy | The scoped kernel lowered peak allocation but slowed the accepted synthetic run. Immutable admission improved Moonlight update time while short entries remained slower. |
+| [`grouped-expert-compute-rtx3070-2026-11-07.md`](grouped-expert-compute-rtx3070-2026-11-07.md) | Layer diagnostic behind bounded grouped compute in PR #3428 | Grouped GEMM reduced forward launches on tested larger row buckets. Wall time showed no clear gain and two buckets failed bitwise parity. |
 | [`packed-lora-wired-2026-11-08.md`](packed-lora-wired-2026-11-08.md) | Historical `training.packed_lora` runs through `soup train` on an RTX 5070 Laptop, with Qwen2.5-1.5B, Qwen2.5-7B and a tiny Qwen2 end-to-end test | Measured on a branch based on `3af840ce4`. The stock comparisons predate #2609 / #2683. Speed, loss agreement and stock memory fit on current main still require a new GPU run. |
 | [`fast-lora-cpu-bf16-2026-10-29.md`](fast-lora-cpu-bf16-2026-10-29.md) | CPU criterion investigation for [#2187](https://github.com/MakazhanAlpamys/Soup/issues/2187) | Seed 4 fails on torch 2.8.0+cpu under native/default/AVX2 on Ryzen 7 7840HS; all twelve seeds pass on 2.14.1, with changed seeded bf16 inputs. Records errors and fixture hashes; no kernel or criterion change. |
 | [`gate-2162-auto-qkvo.md`](gate-2162-auto-qkvo.md) | Incremental projection retention against native `stream_recompute: auto` ([#2162](https://github.com/MakazhanAlpamys/Soup/issues/2162)), RTX 3090 capped at 8 GiB | **INCONCLUSIVE:** primary 1.997942% below the frozen 2% threshold; adjusted interval [1.437839%, 2.594954%]. Scoped dispatch did not improve reliably over the simpler implementation; confirmation was ineligible. Preserves all three experiments, 56 timings, 168 exact update checks, raw telemetry and source freezes. No production option. |
