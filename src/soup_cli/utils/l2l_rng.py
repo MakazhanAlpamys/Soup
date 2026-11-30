@@ -110,6 +110,9 @@ def state_at(state: RngState) -> Iterator[None]:
 def record_draws(layers: Sequence[Any]) -> Iterator[List[List[Draw]]]:
     """Yield, per layer, the dropouts drawn while the block runs (filled as it runs).
 
+    ``layers`` is every module whose draws are replayed. The L2L step passes the decoder
+    layers and then the output head, so the head's draws are the last entry.
+
     Patches ``torch.nn.functional.dropout`` (what ``nn.Dropout``, PEFT's LoRA dropout and
     eager attention call) for the block. Raises ``ValueError`` on a dropout inside
     ``scaled_dot_product_attention``, which cannot be replayed.

@@ -81,6 +81,14 @@ against your own data, and check what got dropped.
 `--threshold` means Jaccard for MinHash and cosine for `--semantic`. They are
 different scales; a value tuned for one is not meaningful for the other.
 
+With either backend, `--threshold` takes a value from 0.0 to 1.0: `nan`, `inf`
+or a value outside that range is a usage error (exit 2) before the file is read.
+MinHash also cannot use a threshold near 1.0, because the installed `datasketch`
+cannot split its 128 permutations into two or more bands there (from 0.985 with
+datasketch 2.0). Such a value exits 1 before any row is hashed or output
+written, and the message names the highest value MinHash accepts, in steps of
+0.01. To remove exact duplicates only, use `--semantic --threshold 1.0`.
+
 Semantic dedup compares with an absolute `1e-6` tolerance for float32 rounding.
 At a positive `--threshold`, a row must have strictly positive cosine and meet
 `cosine >= threshold - 1e-6`; the tolerance never makes an exact zero match.
@@ -514,7 +522,10 @@ With `--provider server`, `openai` or `vllm`, `--api-base` takes plain HTTP only
 (`localhost`, `127.0.0.1`, `::1`) and HTTPS for any other host; `--provider ollama` stays
 loopback-only. A private, link-local or reserved IP literal is refused on either scheme, so
 address a server on your network by its hostname. A host written only as numbers that is not a
-valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well.
+valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well. When `--api-base` points
+at a second endpoint, `--api-key-env NAME` reads the API key from that environment variable
+instead of `OPENAI_API_KEY`; `OPENAI_API_KEY` is used only when no variable was named.
+A name that is not a valid environment variable name is refused.
 
 ### Multi-Provider Support
 
@@ -1320,6 +1331,14 @@ output: an existing file stays unchanged, and no new file is created.
 `--score-only` requests both perplexity and coherence scores; it does not fall
 back to coherence-only output. `--coherence` alone works without these packages.
 
+`soup data filter --field NAME` scores only that field. A `NAME` that no row
+has, or that is `null` in every row, exits 1 before anything is scored or
+written. A row that lacks `NAME`, or holds `null` there, is not scored on its
+other fields: the command warns with the count, leaves the row out of the
+filtered output and counts it in the summary
+(`3 -> 1 rows (-2 removed; 1 has no 'output')`), and `--score-only` writes it
+with `null` scores. The averages cover the scored rows only.
+
 `soup data validate` exits with code `0` when at least one row is usable and the
 optional minimum valid fraction is met. It exits with code `3` for input errors,
 such as a missing file or an undetectable format, and code `2` when a non-empty
@@ -1341,6 +1360,13 @@ failures emit a receipt and retain exit 1. An interrupt during validation emits
 without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
+
+For converted conversations, `soup data validate` also reports empty assistant
+answers as an advisory issue. It counts affected rows and turns and shows the first
+three source positions, starting at 1. Empty strings, nulls, missing content and
+empty text blocks count as empty after removing control and zero-width characters.
+An assistant turn with a tool call or non-text media content counts as an answer.
+The advisory leaves the valid-row count and exit code unchanged.
 
 Training loads a dataset through the same converters, and a row they reject is
 dropped rather than stopping the run, so one bad line does not abort a load. The
@@ -1451,9 +1477,18 @@ input/standalone loader paths keep their previous tolerant behavior.
 All six quality commands (`score`, `pii`, `toxicity`, `langdetect`, `educational`
 and `decontaminate`) warn with a count when some input rows have no extractable
 text. They fail before reporting metrics or writing output when no row has text.
-Inputs with no rows, including empty files or files containing only blank or
-non-object/non-JSON lines, are refused too.
-Standalone decontamination applies the same rule to its benchmark file; the
+Inputs with no rows, including empty files or files containing only blank lines,
+are refused too. A line that is not valid JSON, or not a JSON object, is skipped
+with the warning `soup data clean` gives (the first three of each kind, then one
+summary line for the rest), and the panel counts it, as in
+`Input: 2 (2 lines skipped)`; the scorecard adds a `Skipped lines` row. When every
+line is skipped, the command refuses with
+`no object rows remain: N row(s) skipped (listed above)`. A file of more than
+1,000,000 records is refused with exit 1 (`file exceeds 1000000 rows`) before any
+output is written; it is never scored or filtered in part.
+Standalone decontamination applies the same rules to its benchmark file (the
+refusals start `--benchmark-file:`, and the `Loaded N operator-supplied benchmark
+texts` line counts its skipped lines); the
 scorecard benchmark file retains the stricter per-row 8-gram validation above.
 The PII and abuse-keyword detectors themselves are unchanged.
 
@@ -1708,15 +1743,17 @@ soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct
 soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct --show-mask 5
 ```
 
-Eight checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
+Nine checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
 exit 2 on MAJOR): `chat_template` (tokenizer has one), `template_render` (renders
 cleanly on a sample), `generation_markers` (`{% generation %}` support),
 `eos_in_labels` — the **#1 "model never stops generating" bug**: every trained
 assistant turn must actually contain an EOS/EOT token, checked across the *whole*
 trained span, not just the last turn — `bos_duplication` (template + tokenizer both
 prepending BOS), `system_role` (Mistral-style templates that reject a leading system
-turn), `unknown_roles`, and `truncation_risk` (p95 rendered length vs
-`data.max_length`). `--train-on-responses-only` / `--train-on-messages-with-train-field`
+turn), `unknown_roles`, `empty_answers` (MINOR if more than 0% of the converted
+sampled rows contain an empty assistant turn), and `truncation_risk` (p95 rendered
+length vs `data.max_length`). `empty_answers` is advisory at every rate.
+`--train-on-responses-only` / `--train-on-messages-with-train-field`
 select the same masking strategy `soup train` would use, so the report and
 `--show-mask` preview can never disagree about what's actually trained.
 `--mask-history` (default off, matching `data.mask_history`) narrows the
