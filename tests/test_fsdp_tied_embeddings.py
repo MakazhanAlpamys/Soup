@@ -303,14 +303,19 @@ def test_clone_with_globals_rejects_unsupported_callables(candidate):
         _clone_with_globals(function, replacements)
 
 
+def _clone_fixture_helper():
+    return 1
+
+
+def _clone_fixture_upstream():
+    return _clone_fixture_helper()
+
+
 def test_clone_with_globals_rebinds_only_the_clone():
     from soup_cli.utils.fsdp import _clone_with_globals
 
-    def helper():
-        return 1
-
-    def upstream():
-        return helper()
-
-    clone = _clone_with_globals(upstream, {"helper": lambda: 2})
-    assert clone() == 2 and upstream() == 1
+    # Accelerate's callables resolve their helpers through module globals, so the
+    # fixture must too: a function-local helper is a closure cell, not a global.
+    clone = _clone_with_globals(_clone_fixture_upstream,
+                                {"_clone_fixture_helper": lambda: 2})
+    assert clone() == 2 and _clone_fixture_upstream() == 1
