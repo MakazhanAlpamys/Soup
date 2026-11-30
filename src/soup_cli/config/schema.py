@@ -21,6 +21,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictBool,
     ValidationInfo,
     field_validator,
     model_validator,
@@ -4270,12 +4271,21 @@ class TrainingConfig(BaseModel):
             "Requires training.l2l=true and stream_expert_layout='per_expert'."
         ),
     )
-    stream_expert_gemm: Literal["native", "batch_invariant"] = Field(
+    stream_expert_gemm: Literal["native", "batch_invariant", "segmented", "lt_fused"] = Field(
         default="native",
         description=(
-            "EXPERIMENTAL — use a fixed-order CUDA Triton GEMM for routed experts with "
-            "'batch_invariant'. Requires training.l2l=true, stream_expert_layout='per_expert' "
-            "and l2l_route_preserving_mbr=true. The default keeps the native expert matmul."
+            "EXPERIMENTAL — 'batch_invariant' uses fixed-order CUDA Triton GEMM and "
+            "'segmented' uses native GEMM per micro-batch with a direct expert backward. "
+            "'lt_fused' opts into exact segmented cuBLASLt on CUDA sm_80+ with PyTorch 2.14.x. "
+            "All three require training.l2l=true, stream_expert_layout='per_expert' and "
+            "l2l_route_preserving_mbr=true."
+        ),
+    )
+    stream_expert_gemm_strict: Optional[StrictBool] = Field(
+        default=None,
+        description=(
+            "Only for stream_expert_gemm='lt_fused'. Null or true makes extension build errors "
+            "fatal. False warns once and allows an ATen CUDA or native segmented fallback."
         ),
     )
     stream_source: Literal["auto", "ram", "disk"] = Field(
@@ -8744,7 +8754,16 @@ class SoupConfig(BaseModel):
         launch by ``utils/l2l_recipe.AVAILABLE_CODECS``, not here.
         """
         tcfg = self.training
+        if tcfg.stream_expert_gemm_strict is not None and tcfg.stream_expert_gemm != "lt_fused":
+            raise ValueError(
+                "training.stream_expert_gemm_strict requires training.stream_expert_gemm='lt_fused'"
+            )
         if tcfg.stream_experts is not None:
+            if tcfg.stream_expert_gemm == "lt_fused":
+                raise ValueError(
+                    "training.stream_expert_gemm='lt_fused' requires "
+                    "training.stream_experts to be unset"
+                )
             if not tcfg.l2l:
                 raise ValueError("training.stream_experts requires training.l2l=true")
             if tcfg.stream_expert_layout != "per_expert":
@@ -8758,15 +8777,20 @@ class SoupConfig(BaseModel):
                     "training.stream_experts.backend='fused_nf4' requires "
                     "training.quantization=4bit"
                 )
-            if tcfg.stream_expert_gemm != "native":
+            if tcfg.stream_expert_gemm == "batch_invariant":
                 raise ValueError(
                     "training.stream_experts requires training.stream_expert_gemm='native'"
                 )
-        if tcfg.stream_expert_gemm == "batch_invariant" and not (
+            if tcfg.stream_expert_gemm == "segmented":
+                from soup_cli.utils.expert_training import validate_segmented_group_backend
+
+                validate_segmented_group_backend(tcfg.stream_experts.backend)
+        if tcfg.stream_expert_gemm != "native" and not (
             tcfg.l2l and tcfg.stream_expert_layout == "per_expert" and tcfg.l2l_route_preserving_mbr
         ):
             raise ValueError(
-                "training.stream_expert_gemm='batch_invariant' requires training.l2l=true, "
+                f"training.stream_expert_gemm={tcfg.stream_expert_gemm!r} requires "
+                "training.l2l=true, "
                 "training.stream_expert_layout='per_expert' and "
                 "training.l2l_route_preserving_mbr=true"
             )

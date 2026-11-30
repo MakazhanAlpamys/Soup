@@ -1082,6 +1082,10 @@ class StreamingSetupMixin:
 
         expert_gemm = getattr(tcfg, "stream_expert_gemm", "native")
         expert_gemm_dtype = None
+        if expert_gemm == "lt_fused":
+            from soup_cli.utils.expert_gemm_lt import check_supported
+
+            check_supported(self.device)
         if expert_gemm == "batch_invariant":
             import torch
 
@@ -1284,7 +1288,9 @@ class StreamingSetupMixin:
         if stream_experts is not None:
             from soup_cli.utils.expert_training import validate_expert_training
 
-            validate_expert_training(stream_experts, device=str(self.device), dtype=dtype)
+            validate_expert_training(
+                stream_experts, device=str(self.device), dtype=dtype, expert_gemm=expert_gemm,
+            )
             if stream_experts.backend == "fused_nf4" and not run_is_4bit:
                 raise ValueError(
                     "training.stream_experts.backend='fused_nf4' requires "
@@ -1944,6 +1950,8 @@ class StreamingSetupMixin:
                     "two_read_experts": two_read_experts,
                     "grouped_expert_routes": grouped_expert_routes,
                     **({"expert_gemm": expert_gemm} if expert_gemm != "native" else {}),
+                    **({"expert_gemm_strict": False}
+                       if getattr(tcfg, "stream_expert_gemm_strict", None) is False else {}),
                     **({"stream_experts": stream_experts} if stream_experts is not None else {}),
                 }
                 if l2l_experts

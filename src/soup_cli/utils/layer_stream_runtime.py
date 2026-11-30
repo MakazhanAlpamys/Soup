@@ -4145,6 +4145,7 @@ def _install_expert_streaming(
     expert_host_cache_bytes: int = 0,
     expert_prefetch: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
     stream_experts: Any = None,
 ) -> Tuple[Any, Tuple[Any, ...]]:
     """Swap each MoE layer's experts module for a ``StreamedExperts``.
@@ -4183,10 +4184,18 @@ def _install_expert_streaming(
         if stream_experts is not None:
             raise ValueError("training.stream_experts needs expert_pool=True")
     if stream_experts is not None and (
-        any(enabled for _, enabled in pool_options) or expert_gemm != "native"
+        any(enabled for _, enabled in pool_options) or expert_gemm == "batch_invariant"
     ):
         raise ValueError(
             "training.stream_experts requires synchronous expert transfer and native expert GEMM"
+        )
+    if stream_experts is not None and expert_gemm == "segmented":
+        from soup_cli.utils.expert_training import validate_segmented_group_backend
+
+        validate_segmented_group_backend(stream_experts.backend, device=device)
+    if expert_gemm == "lt_fused" and stream_experts is not None:
+        raise ValueError(
+            "training.stream_expert_gemm='lt_fused' requires training.stream_experts to be unset"
         )
     if getattr(index, "expert_layout", "") != EXPERT_LAYOUT_PER_EXPERT:
         for name, set_ in (
@@ -4253,6 +4262,7 @@ def _install_expert_streaming(
             layers, readers, source,
             two_reads=two_reads, grouped_expert_routes=grouped_expert_routes,
             expert_gemm=expert_gemm,
+            **({"expert_gemm_strict": expert_gemm_strict} if expert_gemm == "lt_fused" else {}),
         )
     except BaseException:
         closers = [reader.close for reader in readers.values()]
@@ -4292,6 +4302,7 @@ def install_streaming(
     expert_host_cache_bytes: int = 0,
     expert_prefetch: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
     stream_experts: Any = None,
     partial_ram_budget: Any = None,
     shared_host_budget: Any = None,
@@ -4401,6 +4412,7 @@ def install_streaming(
         expert_transfer=expert_transfer, expert_host_cache_bytes=expert_host_cache_bytes,
         expert_prefetch=expert_prefetch,
         expert_gemm=expert_gemm,
+        **({"expert_gemm_strict": expert_gemm_strict} if expert_gemm == "lt_fused" else {}),
         **({"stream_experts": stream_experts} if stream_experts is not None else {}),
     )
     close_source = None
@@ -5072,6 +5084,7 @@ def build_streamed_model(
     expert_host_cache_bytes: int = 0,
     expert_prefetch: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
     stream_experts: Any = None,
     partial_ram_budget: Any = None,
     shared_host_budget: Any = None,
@@ -5154,6 +5167,7 @@ def build_streamed_model(
             expert_host_cache_bytes=expert_host_cache_bytes,
             expert_prefetch=expert_prefetch,
             expert_gemm=expert_gemm,
+            **({"expert_gemm_strict": expert_gemm_strict} if expert_gemm == "lt_fused" else {}),
             **({"stream_experts": stream_experts} if stream_experts is not None else {}),
             partial_ram_budget=partial_ram_budget,
             shared_host_budget=shared_host_budget,
