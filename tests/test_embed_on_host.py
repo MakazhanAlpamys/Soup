@@ -61,7 +61,8 @@ def test_sft_wires_the_host_embedding_after_kbit_prep(monkeypatch, capsys):
     assert not model.get_input_embeddings().weight.requires_grad
     weight = model.get_input_embeddings().weight
     model.to(torch.float32)
-    assert weight.dtype is torch.bfloat16
+    assert weight.dtype is torch.float32  # A dtype conversion follows; placement does not.
+    assert weight.device.type == "cpu"
 
 
 def test_sft_refuses_a_distributed_launch(monkeypatch):
