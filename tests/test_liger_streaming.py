@@ -366,6 +366,8 @@ def test_soup_liger_streaming_training_and_adapter_round_trip(
     if precision is None:
         _install_cpu_substitutes(monkeypatch)
     else:
+        # The GPU arm runs the real Liger kernels: the optional extra must be installed.
+        pytest.importorskip("liger_kernel")
         if precision == "bf16":
             assert torch.cuda.is_bf16_supported(including_emulation=False)
         # Exercise native FP16 and BF16 on the same Ampere+ device. Actual

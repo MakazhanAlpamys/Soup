@@ -1,5 +1,6 @@
 """Compatibility must fail before downloads, and loaded adapters must execute."""
 
+import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -7,8 +8,15 @@ import pytest
 
 from tests.test_liger_streaming import _config, _install_cpu_substitutes, _nonuniform_norm_base
 
+# The CUDA arms run the real Liger kernels; without the optional extra they cannot run.
+requires_liger = pytest.mark.skipif(
+    importlib.util.find_spec("liger_kernel") is None,
+    reason="liger-kernel (the [liger] extra) is not installed",
+)
+
 
 @pytest.mark.gpu
+@requires_liger
 def test_fp16_rmsnorm_backward_rounding_boundary():
     """CUDA FMA rounded one scaled input gradient to -3092 instead of -3094."""
     import torch
@@ -91,6 +99,7 @@ def test_low_precision_cast_boundaries_match_hf(monkeypatch, dtype_name, compone
 
 
 @pytest.mark.gpu
+@requires_liger
 @pytest.mark.parametrize("component", ["rms", "silu"])
 def test_pretrained_7b_backward_rounding_boundary(component):
     """Real BF16 rows expose reassociation hidden by the tiny-model matrix."""
@@ -122,6 +131,7 @@ def test_pretrained_7b_backward_rounding_boundary(component):
 
 
 @pytest.mark.gpu
+@requires_liger
 def test_bf16_swiglu_all_finite_gate_values_match_torch():
     """Cover every BF16 gate value, with nonunit up values and both gradients."""
     import torch
@@ -149,6 +159,7 @@ def test_bf16_swiglu_all_finite_gate_values_match_torch():
 
 
 @pytest.mark.gpu
+@requires_liger
 @pytest.mark.parametrize("rows", [1, 4, 8, 16])
 @pytest.mark.parametrize("dtype_name", ["float16", "bfloat16"])
 def test_width_4096_rms_forward_and_backward_match_torch(rows, dtype_name):
