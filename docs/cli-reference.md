@@ -1158,7 +1158,7 @@ Usage: `soup data dedup [OPTIONS] PATH`
 |---|---|---|---|---|
 | `PATH` | text |  | yes | Path to dataset file |
 | `--output`, `-o` | text |  |  | Output file path (default: &lt;input>\_deduped.jsonl) |
-| `--threshold` | float | `0.8` |  | Similarity threshold (0.0-1.0): MinHash Jaccard by default, embedding cosine under --semantic. |
+| `--threshold` | float, 0.0 to 1.0 | `0.8` |  | Similarity threshold (0.0-1.0): MinHash Jaccard by default, embedding cosine under --semantic. |
 | `--field`, `-f` | text |  |  | Field to hash/embed (default: all text fields concatenated) |
 | `--semantic` | flag | off |  | Use embedding cosine (SemDeDup) instead of MinHash. Catches paraphrases MinHash misses. Requires soup-cli\[train]. |
 | `--embed-model` | text | `sentence-transformers/all-MiniLM-L6-v2` |  | Embedding model used by --semantic. |
@@ -1328,7 +1328,8 @@ Usage: `soup data generate [OPTIONS]`
 | `--format`, `-f` | text | `alpaca` |  | Output format: alpaca, sharegpt, chatml |
 | `--provider` | text | `openai` |  | LLM provider: openai, local, server, ollama, anthropic, vllm |
 | `--model`, `-m` | text | `gpt-4o-mini` |  | Model name (OpenAI model ID, Ollama model, or local model path) |
-| `--api-key` | text |  |  | \[deprecated] Use OPENAI_API_KEY env var instead. Env: `OPENAI_API_KEY`. |
+| `--api-key` | text |  |  | \[deprecated] Use OPENAI_API_KEY env var instead |
+| `--api-key-env` | text |  |  | Environment variable holding the API key for a custom --api-base (default: OPENAI_API_KEY) |
 | `--api-base` | text |  |  | Custom API base URL (must use HTTPS for remote APIs) |
 | `--batch-size` | integer | `5` |  | Number of examples per API call |
 | `--temperature`, `-t` | float | `0.8` |  | Sampling temperature for generation |
@@ -2048,6 +2049,7 @@ Subcommands:
 - [`custom`](#soup-eval-custom)
 - [`design`](#soup-eval-design)
 - [`discover`](#soup-eval-discover)
+- [`export-check`](#soup-eval-export-check)
 - [`gate`](#soup-eval-gate)
 - [`gate-install`](#soup-eval-gate-install)
 - [`human`](#soup-eval-human)
@@ -2133,7 +2135,7 @@ Usage: `soup eval benchmark [OPTIONS]`
 | `--model`, `-m` | text |  | yes | Path to model or LoRA adapter directory |
 | `--benchmarks`, `-b` | text | `mmlu` |  | Comma-separated benchmark names (mmlu, gsm8k, hellaswag, etc.) |
 | `--fewshot`, `-f` | integer |  |  | Number of few-shot examples (benchmark default if not set) |
-| `--batch-size` | integer | `8` |  | Batch size for evaluation |
+| `--batch-size` | integer, at least 1 | `8` |  | Batch size for evaluation (at least 1) |
 | `--run-id` | text |  |  | Link results to an existing training run |
 | `--device` | text |  |  | Device: cuda, mps, cpu. Auto-detected if not set. |
 | `--trust-remote-code` | flag | off |  | Allow loading models that ship custom Python via auto_map. Default deny (v0.36.0). Only enable if you trust the source. |
@@ -2244,6 +2246,22 @@ Usage: `soup eval discover [OPTIONS] DATA`
 | `--per-cluster` | integer | `3` |  | Held-out canaries to draw per cluster (1-64). |
 | `--seed` | integer | `0` |  | Deterministic seed. |
 | `--output`, `-o` | text | `evals/canaries.json` |  | Where to write the rendered CanarySet JSON. |
+
+### `soup eval export-check`
+
+Verify that an exported model preserved the adapter's behavioral delta.
+
+Usage: `soup eval export-check [OPTIONS]`
+
+| Name | Type | Default | Required | Help |
+|---|---|---|---|---|
+| `--adapter` | text |  | yes | Path to the LoRA adapter directory used as the reference. Its base model is auto-detected from adapter_config.json unless --base is supplied. |
+| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge'). Standalone GGUF, ONNX, and MLX fused directories are refused with a diagnostic. |
+| `--base` | text |  |  | Base model path or HuggingFace Hub id. Auto-detected from adapter_config.json when absent. |
+| `--prompts` | text |  |  | Path to prompts file (JSONL or plain text, one per line). Must be provided: give --prompts to specify representative evaluation prompts. |
+| `--min-agreement` | float, 0.0 to 1.0 | `0.8` |  | Minimum required average character-overlap agreement between the exported model and adapter reference on prompts where the adapter changes behavior. Range \[0.0, 1.0]. Default 0.80. |
+| `--format` | text | `table` |  | Output format: table \| json \| markdown |
+| `--allow-stub` | flag | off |  | Use deterministic stub generators if live model loading fails (for CI smoke-testing only; stubs do not verify fidelity and fail the gate). |
 
 ### `soup eval gate`
 
@@ -3641,7 +3659,7 @@ Usage: `soup ship [OPTIONS] [<command>] [ARGS]...`
 | `--push` | text |  |  | Post the verdict as a GitHub PR comment (owner/repo#N). Auth via GITHUB_TOKEN / GH_TOKEN; needs the `gh` CLI. |
 | `--device` | text |  |  | Device for the live run (cuda / cpu). |
 | `--chat-template-kwargs` | text |  |  | Live chat-template variables as a JSON object, e.g. {"enable_thinking":false}. |
-| `--gate` | text |  |  | Decision gate: loop-v2 = SHIP needs the --corrections learned, the --held-out edits not significantly worse and the suites holding; the task win is information only. Live run only. |
+| `--gate` | text |  |  | Decision gate: loop-v2 = SHIP needs --corrections learned, --held-out edits not significantly worse and the suites holding (live runs check inputs; --evidence replays stored gate results; task win is information only). |
 | `--corrections` | text |  |  | JSONL of corrections for --gate loop-v2: {edit_id, expected, original, paraphrases}. Check 1 asks both versions every paraphrase. |
 | `--held-out` | text |  |  | JSONL of held-out edits for --gate loop-v2: {edit_id, prompt, expected, original}. Check 2: the new version must not be significantly worse on them. |
 | `--judge-reference` | flag | off |  | Show the judge each task's `expected` answer as a reference (--task-mode judge_score or pairwise; live runs only). |

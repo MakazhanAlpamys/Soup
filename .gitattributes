@@ -1,12 +1,4 @@
-# Source snapshots are verified byte-for-byte against their published SHA-256.
-benchmarks/evidence/fast-lora-dense-timing-rtx3090-2026-10-13/** -text
-benchmarks/evidence/fast-lora-nf4-operators-rtx3090-2026-10-12/** -text
-benchmarks/evidence/l2l-accumulation-host-spread-rtx3090-2026-10-27/** -text
-benchmarks/evidence/l2l-backward-autocast-rtx3070-2026-10-27/** -text
-benchmarks/evidence/l2l-layer-call-capture-rtx3090-2026-10-27/** -text
-benchmarks/evidence/l2l-nf4-arithmetic-rtx3060-2026-10-24/** -text
-benchmarks/evidence/resident-squad-fp16-calibration-t4-2026-11-10/** -text
-
 tests/fixtures/recipe_config_snapshots.json text eol=lf
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
+tests/fixtures/expert_shard_main_7b7697307/** -text
