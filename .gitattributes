@@ -27,3 +27,13 @@ benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
 # Frozen protocol inputs are hashed byte for byte: keep their line endings as committed.
 benchmarks/protocols/giant-moe-acceptance-2026-10-29/evaluation-data.json -text
+
+# Source snapshots are verified byte-for-byte against their published SHA-256.
+benchmarks/evidence/cuda-graphs-segmented-gemm-rtx3060-2026-11-19/** -text
+benchmarks/evidence/deepseek-fp8-pilot-gate-rtx3060-2026-11-10/** -text
+benchmarks/evidence/mbr-batch-invariance-rtx3060-2026-11-19/** -text
+benchmarks/evidence/mbr-cli-quality-rtx3070-2026-11-18/** -text
+benchmarks/evidence/mbr-exact-speed-rtx3060-2026-11-20/** -text
+benchmarks/evidence/mbr-group-size-rtx3060ti-2026-11-17/** -text
+benchmarks/evidence/mbr-phase-profile-rtx3060-2026-11-19/** -text
+benchmarks/evidence/moonlight-fp8-activation-quality-rtx4090-2026-11-13/** -text
