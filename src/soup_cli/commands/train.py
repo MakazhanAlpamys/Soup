@@ -1868,19 +1868,23 @@ def train(
             receipt.refuse("soup.config.invalid", exc)
         raise typer.Exit(code=2) from exc
 
-    from soup_cli.utils.run_destinations import describe_run_destinations
+    def show_destinations() -> None:
+        from soup_cli.utils.run_destinations import describe_run_destinations
 
-    destination_config = cfg.model_dump()
-    if cloud and name and not destination_config.get("experiment_name"):
-        destination_config["experiment_name"] = name
-    data_paths, output_path, judge_hosts = describe_run_destinations(
-        destination_config, gate=gate,
-    )
-    for data_path in data_paths:
-        console.print(f"Training data: {for_terminal(data_path, single_line=True)}")
-    console.print(f"Output: {for_terminal(output_path, single_line=True)}")
-    for host in judge_hosts:
-        console.print(f"Judge host: {for_terminal(host, single_line=True)}")
+        destination_config = cfg.model_dump()
+        if cloud and name and not destination_config.get("experiment_name"):
+            destination_config["experiment_name"] = name
+        data_paths, output_path, judge_hosts = describe_run_destinations(
+            destination_config, gate=gate,
+        )
+        for data_path in data_paths:
+            console.print(f"Training data: {for_terminal(data_path, single_line=True)}")
+        console.print(f"Output: {for_terminal(output_path, single_line=True)}")
+        for host in judge_hosts:
+            console.print(f"Judge host: {for_terminal(host, single_line=True)}")
+
+    if cloud:
+        show_destinations()
 
     if receipt is not None:
         receipt.config(cfg)
@@ -2230,6 +2234,8 @@ def train(
         console.print(f"[green]Eval gate enabled[/] with suite: {gate}")
     else:
         _preflight_config_eval_gate(cfg)
+
+    show_destinations()
 
     # Honesty guard: these staged flags are accepted but not enforced mid-training in
     # this build. Their tuning knobs, forgetting_threshold included (#1814), are
