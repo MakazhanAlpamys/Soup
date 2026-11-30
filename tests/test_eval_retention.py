@@ -664,6 +664,31 @@ class TestControlTasks:
         with pytest.raises(rl.LedgerError, match="must not be a symlink"):
             rl.read_control_bytes("alpha.jsonl", "control task alpha path")
 
+    def test_a_ledger_read_error_is_a_named_ledger_error(self, monkeypatch):
+        Path("retention.json").write_text("{}\n")
+        open_regular = rl._open_regular
+
+        class UnreadableLedger:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                return None
+
+            def read(self, size):
+                raise OSError("synthetic read error")
+
+        def open_ledger(path, field):
+            if field == "--ledger":
+                return UnreadableLedger()
+            return open_regular(path, field)
+
+        monkeypatch.setattr(rl, "_open_regular", open_ledger)
+        with pytest.raises(rl.LedgerError) as info:
+            rl.read_ledger_text("retention.json")
+        assert "--ledger" in str(info.value)
+        assert "cannot be read: OSError" in str(info.value)
+
     def test_verify_refuses_a_ledger_path_that_leaves_the_working_directory(self):
         escaping = rl.Ledger(
             tasks=(rl.RetentionTask("alpha", "../a.jsonl", "a" * 64, STAMP, None),)
