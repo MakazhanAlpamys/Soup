@@ -155,6 +155,7 @@
     "training.l2l_spill_dir": null,
     "training.l2l_two_read_experts": false,
     "training.label_names": null,
+    "training.liger_components": null,
     "training.lisa_enabled": false,
     "training.lisa_interval_steps": 20,
     "training.lisa_num_layers": 2,
