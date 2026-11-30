@@ -1158,7 +1158,7 @@ Usage: `soup data dedup [OPTIONS] PATH`
 |---|---|---|---|---|
 | `PATH` | text |  | yes | Path to dataset file |
 | `--output`, `-o` | text |  |  | Output file path (default: &lt;input>\_deduped.jsonl) |
-| `--threshold` | float | `0.8` |  | Similarity threshold (0.0-1.0): MinHash Jaccard by default, embedding cosine under --semantic. |
+| `--threshold` | float, 0.0 to 1.0 | `0.8` |  | Similarity threshold (0.0-1.0): MinHash Jaccard by default, embedding cosine under --semantic. |
 | `--field`, `-f` | text |  |  | Field to hash/embed (default: all text fields concatenated) |
 | `--semantic` | flag | off |  | Use embedding cosine (SemDeDup) instead of MinHash. Catches paraphrases MinHash misses. Requires soup-cli\[train]. |
 | `--embed-model` | text | `sentence-transformers/all-MiniLM-L6-v2` |  | Embedding model used by --semantic. |
