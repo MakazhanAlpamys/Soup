@@ -419,21 +419,19 @@ def synthesise_forge_rows(
         text = _read_doc_text(doc_path)
         if not text:
             continue
+        if len(text) > _MAX_DOC_CHARS:
+            # #3531 — name each dropped document instead of hiding it at DEBUG.
+            _LOG.warning(
+                "skipped %s: document exceeds the %d character limit",
+                doc_path,
+                _MAX_DOC_CHARS,
+            )
+            if oversized_docs is not None:
+                oversized_docs.append(doc_path)
+            continue
         try:
             chunks = chunk_document(text, max_chunk_chars=max_chunk_chars)
-        except ValueError as exc:
-            if oversized_docs is not None and "text exceeds" in str(exc):
-                # #3531 — name each dropped document instead of hiding it at DEBUG.
-                _LOG.warning(
-                    "skipped %s: document exceeds the %d char limit",
-                    doc_path,
-                    _MAX_DOC_CHARS,
-                )
-                oversized_docs.append(doc_path)
-                continue
-            _LOG.debug("chunk failed for %s: %s", doc_path, exc)
-            continue
-        except TypeError as exc:
+        except (TypeError, ValueError) as exc:
             _LOG.debug("chunk failed for %s: %s", doc_path, exc)
             continue
 

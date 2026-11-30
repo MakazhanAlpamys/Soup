@@ -98,6 +98,7 @@ def forge(
     """
     from soup_cli.commands._common import refuse_output_over_input
     from soup_cli.utils.data_forge import (
+        _MAX_DOC_CHARS,
         JUDGE_PROVIDERS,
         ForgeJudgeStats,
         build_forge_plan,
@@ -226,7 +227,8 @@ def forge(
             Text.assemble(
                 ("Skipped ", "yellow"),
                 (strip_control(skipped_path), "yellow"),
-                (": document exceeds the 4 MiB limit.", "yellow"),
+                f": document exceeds the {_MAX_DOC_CHARS:,} character limit.",
+                "yellow",
             )
         )
 
@@ -256,7 +258,7 @@ def forge(
     if not rows:
         skipped_note = (
             f" {len(oversized_docs)} document(s) were skipped for exceeding the "
-            "4 MiB limit."
+            f"{_MAX_DOC_CHARS:,} character limit."
             if oversized_docs
             else ""
         )

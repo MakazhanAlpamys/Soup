@@ -763,8 +763,9 @@ def test_data_forge_cli_names_oversized_doc(tmp_path, monkeypatch):
     )
     assert result.exit_code == 0, (result.output, repr(result.exception))
     # The large document is named in the output with the limit.
-    assert "large.txt" in _plain(result.output)
-    assert "4 MiB" in _plain(result.output)
+    de_spaced = "".join(_plain(result.output).split())
+    assert "large.txt" in de_spaced
+    assert "characterlimit" in de_spaced
     assert Path("forge.jsonl").is_file()
 
 
@@ -786,8 +787,9 @@ def test_data_forge_cli_all_docs_oversized_fails(tmp_path, monkeypatch):
     )
     # A run whose documents were all skipped is not a normal success.
     assert result.exit_code != 0
-    assert "large.txt" in _plain(result.output)
-    assert "4 MiB" in _plain(result.output)
+    de_spaced = "".join(_plain(result.output).split())
+    assert "large.txt" in de_spaced
+    assert "characterlimit" in de_spaced
     assert "No rows produced" in _plain(result.output)
 
 
