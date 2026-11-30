@@ -171,8 +171,9 @@ and final `soup_run.json`; see [Recorded base identity](#recorded-base-identity)
 An imported non-HF provider keeps its existing loading behavior, records no Hub
 revision and prints an explanatory line for a remote base. Local directories
 keep the ordinary unknown-identity message; cache paths keep their unverified-hint
-message. This does not bind MLX sweeps or
-independent inference, chat, serve, merge and export consumers.
+message. Single-process native MLX `soup sweep` uses the same identity rules per
+arm. Independent inference, chat, serve, merge and export consumers resolve their
+own bases.
 
 Native MLX LoRA adapters record an existing local base directory as its absolute,
 real path in `adapter_config.json`, including when training uses a relative path
@@ -1715,6 +1716,14 @@ commits if the Hub moves during a sweep; each arm's `runs` row shows which one i
 used. Each completed arm writes `soup_run.json` beside its final artifact, so a
 copied adapter retains the commit for `soup merge` and `soup export`. A sweep arm's
 training-data hash stays unknown in both its row and file.
+
+Single-process native MLX sweep arms also bind one commit per arm when the
+imported MLX-LM loader uses Hugging Face Hub. The commit covers the first RoPE
+config read and native model, weights and tokenizer loads. The configured base ID
+stays the same in the run row and `soup_run.json`. Local, cached and unknown
+identities follow the native training behavior above. If a download of a resolved
+commit fails, the arm fails with the download error. Retry when that snapshot is
+available.
 
 For a multi-process Hugging Face Transformers `soup train` launch, global rank zero
 resolves the base once and broadcasts its nullable result before trainer setup.

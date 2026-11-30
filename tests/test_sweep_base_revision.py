@@ -189,7 +189,7 @@ def test_arms_can_name_different_bases_without_reusing_another_arms_identity(swe
     ("local", "local"), ("cache-path", "cache_path"),
     ("HF_HUB_OFFLINE", "offline"), ("TRANSFORMERS_OFFLINE", "offline"),
     ("lookup-error", "resolution_failed"), ("invalid-sha", "resolution_failed"),
-    ("mlx", "unsupported_backend"), ("unsloth", "unsupported_backend"),
+    ("unsloth", "unsupported_backend"),
     ("non-hf", "unsupported_backend"), ("distributed", "unsupported_backend"),
 ])
 def test_unknown_and_unsupported_sources_keep_loading_without_a_pin(
@@ -201,7 +201,7 @@ def test_unknown_and_unsupported_sources_keep_loading_without_a_pin(
         sweep_cli.state.config["base"] = str(path)
     elif mode in {"HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE"}:
         monkeypatch.setenv(mode, "1")
-    elif mode in {"mlx", "unsloth"}:
+    elif mode == "unsloth":
         sweep_cli.state.config["backend"] = mode
     elif mode == "non-hf":
         sweep_cli.state.config["training"]["hub"] = "modelscope"
