@@ -1,0 +1,128 @@
+{
+  "started_utc": "2026-10-12T17:21:28.342228+00:00",
+  "seconds": 260,
+  "stages": [
+    {
+      "name": "packages",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 0.4199544709408656
+    },
+    {
+      "name": "nvidia-smi",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 0.21576453803572804
+    },
+    {
+      "name": "preflight",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 2.5205550600076094
+    },
+    {
+      "name": "parity-bf16-dx1",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 6.830682303989306
+    },
+    {
+      "name": "parity-bf16-dx0",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 6.731458700960502
+    },
+    {
+      "name": "strict50-bf16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 11.440821879077703
+    },
+    {
+      "name": "parity-fp16-dx1",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 6.680154388071969
+    },
+    {
+      "name": "parity-fp16-dx0",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 6.680397880030796
+    },
+    {
+      "name": "strict50-fp16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 11.490850475034676
+    },
+    {
+      "name": "parity-fp32-dx1",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 6.83023504097946
+    },
+    {
+      "name": "parity-fp32-dx0",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 6.830772198969498
+    },
+    {
+      "name": "strict50-fp32",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 10.73960044409614
+    },
+    {
+      "name": "nf4-bf16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 7.081015902920626
+    },
+    {
+      "name": "stream-bf16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 7.432071596966125
+    },
+    {
+      "name": "nf4-fp16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 7.081301208934747
+    },
+    {
+      "name": "stream-fp16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 7.381763202953152
+    },
+    {
+      "name": "gpu-regressions",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 9.736020583892241
+    },
+    {
+      "name": "timing-bf16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 33.54212517000269
+    },
+    {
+      "name": "timing-fp16",
+      "exit_code": 0,
+      "status": "EXITED",
+      "elapsed_seconds": 33.49348777299747
+    }
+  ],
+  "D2": "INCOMPLETE pending independent review and full CI",
+  "limitations": [
+    "synthetic fixtures",
+    "no real-checkpoint quality evidence",
+    "no Liger/Unsloth timing comparison in this runner"
+  ],
+  "ended_utc": "2026-10-12T17:24:32.627829+00:00",
+  "elapsed_seconds": 184.2856195749482
+}

@@ -1,0 +1,28 @@
+{
+  "kind": "CPU_NUMERICAL_AUDIT",
+  "nora": {
+    "revision": "4669c35ce0ffd027456272ee5050c0f58ac8d22a",
+    "files_lf_sha256": {
+      "layer.py": "a7a0cc33473c328e751c22fa2710d60e5b7b9513e84916fae8037733d2a21c56",
+      "config.py": "1319a8704b07e5cafdaddbdbe5199864ec29c02dc279253c4fa47b1e2f7043bc"
+    }
+  },
+  "environment": {
+    "torch": "2.11.0+cu130",
+    "transformers": "5.17.0",
+    "peft": "0.19.2.dev0",
+    "safetensors": "0.8.0",
+    "liger-kernel": "0.8.4",
+    "unsloth": "2026.10.4"
+  },
+  "checks": {
+    "zero_B_preserves_base": true,
+    "forward_formula": true,
+    "input_A_B_gradients": true,
+    "finite_difference_gradcheck": true,
+    "native_save_load": true,
+    "effective_plain_lora_export": true,
+    "safe_merge": true
+  },
+  "gpu_execution": "NOT_RUN"
+}
