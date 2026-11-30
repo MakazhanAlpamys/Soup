@@ -356,8 +356,9 @@ def test_a_get_waiting_for_a_chunk_stops_when_the_store_closes(tmp_path, monkeyp
     assert not reader.is_alive()
     message = "the activation store was closed while a chunk was still being read"
     assert failures == [message]
-    with pytest.raises(RuntimeError, match=message):
-        store.get(0, 0)
+    for layer in (0, 1):  # spilled, resident
+        with pytest.raises(RuntimeError, match=message):
+            store.get(layer, 0)
 
 
 @pytest.mark.parametrize("spill_layers", [0, 1], ids=["resident", "spilled"])
