@@ -391,8 +391,11 @@ def _abort_hung_worker(process):
     makes it write its traceback to its log before dying — without this
     the watchdog SIGKILLs the hung worker and nobody knows where it hung.
     If the abort does not kill the process (or the platform cannot send
-    SIGABRT), the caller's SIGKILL still applies.
+    SIGABRT), the caller's SIGKILL still applies. A worker that already
+    finished is left alone, so it keeps its own exit code.
     """
+    if process.poll() is not None:
+        return
     try:
         process.send_signal(signal.SIGABRT)
     except (ValueError, OSError):
@@ -514,6 +517,18 @@ def test_watchdog_aborts_hung_worker_before_killing_it(tmp_path, monkeypatch):
     assert "Gloo worker 0 timed out" in str(error.value)
     hung.send_signal.assert_called_once_with(signal.SIGABRT)
     hung.kill.assert_called_once()
+
+
+def test_watchdog_does_not_abort_a_finished_worker():
+    from unittest.mock import Mock
+
+    finished = Mock()
+    finished.poll.return_value = 0
+
+    _abort_hung_worker(finished)
+
+    finished.send_signal.assert_not_called()
+    finished.wait.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["restore", "unequal_grpo", "unequal_ppo", "mock_flags",
