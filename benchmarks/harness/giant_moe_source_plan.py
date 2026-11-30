@@ -66,12 +66,51 @@ def require_complete_source(sizes: Sequence[int]) -> None:
         raise ValueError("giant MoE requires the complete pinned 163-file DeepSeek-V3 source")
 
 
-def validate_plan(source: Path, path: Path, revision: str) -> dict[str, Any]:
-    """Bind a plan to downloaded source headers before trusting its disk bound."""
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(8 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_source_content(
+    paths: Sequence[Path], records: Sequence[dict[str, Any]], workers: int = 4
+) -> str:
+    """Hash every downloaded shard against the Hub's pinned LFS digest.
+
+    Returns one digest over the ordered ``(name, sha256)`` pairs: the identity of the
+    tensor bytes that this run trains on, not of their names, sizes or headers.
+    """
+    expected = [row.get("lfs_sha256") for row in records]
+    if any(not isinstance(value, str) or not _SHA256.fullmatch(value) for value in expected):
+        raise ValueError("source plan has no pinned content digest for every shard")
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        actual = list(pool.map(_file_sha256, paths))
+    for path, want, got in zip(paths, expected, actual, strict=True):
+        if got != want:
+            raise ValueError(
+                f"downloaded source bytes differ from the pinned revision: {path.name}"
+            )
+    pairs = [[path.name, digest] for path, digest in zip(paths, actual, strict=True)]
+    return hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
+
+
+def validate_plan(
+    source: Path, path: Path, revision: str, *, verify_content: bool = False
+) -> dict[str, Any]:
+    """Bind a plan to downloaded source headers before trusting its disk bound.
+
+    ``verify_content`` additionally hashes every shard against the plan's pinned
+    LFS digests (version 2 plans) and records ``source_content_sha256``.
+    """
     plan = json.loads(path.read_text(encoding="utf-8"))
     if (
         type(plan.get("version")) is not int
-        or plan["version"] != 1
+        or plan["version"] not in (1, 2)
         or plan.get("source_revision") != revision
         or hashlib.sha256((source / "config.json").read_bytes()).hexdigest()
         != plan.get("config_sha256")
@@ -102,6 +141,12 @@ def validate_plan(source: Path, path: Path, revision: str) -> dict[str, Any]:
         or new_expert_cache_budget(filenames) != plan["generic_cache_budget_bytes"]
     ):
         raise ValueError("source plan cache bound mismatch")
+    if verify_content:
+        if plan["version"] != 2:
+            raise ValueError(
+                "content verification needs a version 2 source plan; regenerate the plan"
+            )
+        plan["source_content_sha256"] = verify_source_content(paths, records)
     return plan
 
 
@@ -216,10 +261,15 @@ def collect_plan(args: argparse.Namespace) -> dict[str, Any]:
         remote = hf_hub_url(args.model, row.rfilename, revision=args.revision)
         raw, header = read_remote_header(remote, row.size)
         (output / (row.rfilename + ".header.json")).write_bytes(raw)
+        lfs = row.lfs
+        lfs_sha256 = lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
+        if not isinstance(lfs_sha256, str) or not _SHA256.fullmatch(lfs_sha256):
+            raise ValueError(f"Hub metadata has no LFS content digest for {row.rfilename}")
         record = {
             "name": row.rfilename,
             "size": row.size,
             "header_sha256": hashlib.sha256(raw).hexdigest(),
+            "lfs_sha256": lfs_sha256,
         }
         return record, (row.size, len(raw), header)
 
@@ -227,7 +277,7 @@ def collect_plan(args: argparse.Namespace) -> dict[str, Any]:
         rows = list(pool.map(fetch, files))
     headers = [header for _, header in rows]
     plan = {
-        "version": 1,
+        "version": 2,
         "model": args.model,
         "source_revision": args.revision,
         "config_sha256": hashlib.sha256((config_dir / "config.json").read_bytes()).hexdigest(),
@@ -243,6 +293,7 @@ def collect_plan(args: argparse.Namespace) -> dict[str, Any]:
         ),
         "generic_cache_budget_bytes": expert_cache_budget_from_headers(headers),
         "scope": "header-only planning; all source payloads must still be downloaded; "
+        "paired runs hash every payload against lfs_sha256; "
         "the runtime must independently match this actual writer layout",
     }
     (output / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")

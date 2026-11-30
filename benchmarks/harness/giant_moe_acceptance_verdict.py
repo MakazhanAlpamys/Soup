@@ -26,6 +26,20 @@ def acceptance_verdict(
         or provenance[0].get("data_sha256") != protocol["evaluation_data_sha256"]
     ):
         failures.append("evaluation protocol/data provenance mismatch")
+    plans = [r for r in events if r["event"] == "source_plan"]
+    if (
+        len(plans) != 1
+        or plans[0].get("content_verified") is not True
+        or plans[0].get("verified_revision") != protocol["model_revision"]
+        or not isinstance(plans[0].get("source_content_sha256"), str)
+    ):
+        failures.append("trained source bytes are not verified against the protocol revision")
+    data = [r for r in events if r["event"] == "data"]
+    if (
+        len(data) != 1
+        or data[0].get("canonical_sha256") != protocol["training_data_canonical_sha256"]
+    ):
+        failures.append("training data provenance mismatch")
     quality = None
     ram = None
     try:

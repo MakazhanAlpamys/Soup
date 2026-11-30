@@ -95,6 +95,73 @@ def test_plan_binds_to_source_headers_sizes_config_and_revision(tmp_path, defect
             planning.validate_plan(source, path, "pinned")
 
 
+def _content_plan(tmp_path):
+    source, plan, payload = _source(tmp_path)
+    plan["version"] = 2
+    plan["files"][0]["lfs_sha256"] = hashlib.sha256(payload).hexdigest()
+    path = tmp_path / "plan.json"
+    path.write_text(json.dumps(plan))
+    return source, plan, payload, path
+
+
+def test_content_verification_binds_the_trained_bytes(tmp_path):
+    source, plan, payload, path = _content_plan(tmp_path)
+    name = plan["files"][0]["name"]
+    pairs = [[name, hashlib.sha256(payload).hexdigest()]]
+    expected = hashlib.sha256(json.dumps(pairs, separators=(",", ":")).encode()).hexdigest()
+    checked = planning.validate_plan(source, path, "pinned", verify_content=True)
+    assert checked["source_content_sha256"] == expected
+    assert "source_content_sha256" not in planning.validate_plan(source, path, "pinned")
+
+
+def test_content_verification_refuses_same_size_same_header_other_weights(tmp_path):
+    source, plan, payload, path = _content_plan(tmp_path)
+    name = plan["files"][0]["name"]
+    # Same size and header: the metadata-only checks cannot see this payload change.
+    (source / name).write_bytes(payload[:-1] + bytes([1]))
+    assert planning.validate_plan(source, path, "pinned")["version"] == 2
+    with pytest.raises(
+        ValueError, match=f"^downloaded source bytes differ from the pinned revision: {name}$"
+    ):
+        planning.validate_plan(source, path, "pinned", verify_content=True)
+
+
+@pytest.mark.parametrize("defect", ["missing", "malformed", "version_1"])
+def test_content_verification_requires_a_pinned_digest_per_shard(tmp_path, defect):
+    source, plan, _, path = _content_plan(tmp_path)
+    message = "source plan has no pinned content digest for every shard"
+    if defect == "missing":
+        del plan["files"][0]["lfs_sha256"]
+    elif defect == "malformed":
+        plan["files"][0]["lfs_sha256"] = "A" * 64
+    else:
+        plan["version"] = 1
+        message = "content verification needs a version 2 source plan; regenerate the plan"
+    path.write_text(json.dumps(plan))
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        planning.validate_plan(source, path, "pinned", verify_content=True)
+
+
+def test_paired_cache_reuse_requires_the_matching_source_stamp(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    message = (
+        "cache was not built from content-verified source bytes of this revision; "
+        "rebuild it without --reuse-cache"
+    )
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        acceptance.check_source_stamp(cache, "pinned", "a" * 64)
+    acceptance.write_source_stamp(cache, "pinned", "a" * 64)
+    acceptance.check_source_stamp(cache, "pinned", "a" * 64)
+    for revision, digest in (("other", "a" * 64), ("pinned", "b" * 64)):
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+            acceptance.check_source_stamp(cache, revision, digest)
+    (cache / acceptance.SOURCE_STAMP_NAME).write_text("not json", encoding="utf-8")
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        acceptance.check_source_stamp(cache, "pinned", "a" * 64)
+    assert sorted(path.name for path in cache.iterdir()) == [acceptance.SOURCE_STAMP_NAME]
+
+
 @pytest.mark.parametrize("defect", ["none", "suffixes", "layers", "dtype"])
 def test_plan_must_match_the_actual_writer_selection(defect):
     plan = dict(quant_suffixes=["self_attn.q_proj.weight"], n_layers=61, dtype="float32")
@@ -241,6 +308,10 @@ def test_writer_refuses_wrong_architecture_or_depth_before_model_setup(
             {"evaluation_protocol": "protocol.json"},
             "both evaluation protocol and frozen data are required",
         ),
+        (
+            {"evaluation_protocol": "protocol.json", "evaluation_data": "frozen.json"},
+            "a paired acceptance run requires --source-plan to verify the pinned source bytes",
+        ),
     ],
 )
 def test_runner_refuses_invalid_checkpoint_modes_before_setup(override, message):
@@ -296,16 +367,97 @@ def test_runner_refuses_cuda_outside_the_pilot_scope(
 
 def test_cache_reuse_and_restart_require_the_right_index_state(tmp_path):
     cache = tmp_path / "cache"
+    source = tmp_path / "source"
     cache.mkdir()
-    assert not acceptance.reuse_cache(cache, reuse_requested=False, restart_incomplete=True)
+
+    def decide(**flags):
+        return acceptance.reuse_cache(cache, source=source, **flags)
+
+    assert not decide(reuse_requested=False, restart_incomplete=True)
     with pytest.raises(
         ValueError, match="^--reuse-cache and --resume require a committed cache index$"
     ):
-        acceptance.reuse_cache(cache, reuse_requested=True, restart_incomplete=False)
+        decide(reuse_requested=True, restart_incomplete=False)
     (cache / "index.json").write_text("{}", encoding="utf-8")
-    assert acceptance.reuse_cache(cache, reuse_requested=True, restart_incomplete=False)
+    assert decide(reuse_requested=True, restart_incomplete=False)
     with pytest.raises(ValueError, match="^cache already exists: use --reuse-cache$"):
-        acceptance.reuse_cache(cache, reuse_requested=False, restart_incomplete=True)
+        decide(reuse_requested=False, restart_incomplete=True)
+
+
+def test_restart_admits_only_what_an_interrupted_sharder_leaves(tmp_path):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    for name in (
+        "layer_000.safetensors",
+        "experts_003.safetensors",
+        "extras.safetensors",
+        "large_embed_tokens.safetensors",
+        "large_lm_head.safetensors",
+        ".soup.abc123.tmp",
+        "index.json.resharding",
+        "stripe.json",
+    ):
+        (cache / name).write_bytes(b"partial")
+    assert not acceptance.reuse_cache(
+        cache, source=tmp_path / "source", reuse_requested=False, restart_incomplete=True
+    )
+
+
+@pytest.mark.parametrize(
+    "stray",
+    ["config.json", "model-00001-of-000163.safetensors", "notes.txt", "layer_000.safetensors.bak"],
+)
+def test_restart_refuses_a_directory_that_is_not_an_incomplete_cache(tmp_path, stray):
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    (cache / "layer_000.safetensors").write_bytes(b"partial")
+    (cache / stray).write_bytes(b"not a cache file")
+    with pytest.raises(ValueError) as error:
+        acceptance.reuse_cache(
+            cache, source=tmp_path / "source", reuse_requested=False, restart_incomplete=True
+        )
+    assert str(error.value) == (
+        f"--restart-incomplete-cache found files a layer cache does not write: {stray}"
+    )
+    assert sorted(path.name for path in cache.iterdir()) == sorted(
+        ["layer_000.safetensors", stray]
+    )
+
+
+def test_restart_refuses_a_subdirectory_and_a_file_cache(tmp_path):
+    cache = tmp_path / "cache"
+    (cache / "nested").mkdir(parents=True)
+    with pytest.raises(ValueError, match="does not write: nested$"):
+        acceptance.reuse_cache(
+            cache, source=tmp_path / "source", reuse_requested=False, restart_incomplete=True
+        )
+    plain = tmp_path / "plain"
+    plain.write_text("x", encoding="utf-8")
+    with pytest.raises(ValueError, match="^--restart-incomplete-cache requires a real cache"):
+        acceptance.reuse_cache(
+            plain, source=tmp_path / "source", reuse_requested=False, restart_incomplete=True
+        )
+
+
+@pytest.mark.parametrize("layout", ["same", "cache_inside_source", "source_inside_cache"])
+@pytest.mark.parametrize("reuse", [False, True])
+def test_source_and_cache_must_not_alias_before_anything_is_written(tmp_path, layout, reuse):
+    source = tmp_path / "model"
+    source.mkdir()
+    (source / "config.json").write_text("{}", encoding="utf-8")
+    cache = {
+        "same": source,
+        "cache_inside_source": source / "cache",
+        "source_inside_cache": tmp_path,
+    }[layout]
+    before = sorted(str(path) for path in tmp_path.rglob("*"))
+    with pytest.raises(
+        ValueError, match="^source and cache directories must be separate, non-nested paths$"
+    ):
+        acceptance.reuse_cache(
+            cache, source=source, reuse_requested=reuse, restart_incomplete=not reuse
+        )
+    assert sorted(str(path) for path in tmp_path.rglob("*")) == before
 
 
 @pytest.mark.parametrize(

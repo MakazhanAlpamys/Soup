@@ -8,6 +8,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import time
 from collections.abc import Iterable
@@ -26,20 +27,82 @@ from benchmarks.harness.giant_moe_source_plan import (
     validate_writer_plan,
     writer_geometry,
 )
+from soup_cli.utils.terminal import for_terminal
 
 if TYPE_CHECKING:
     from soup_cli.utils.layer_shard import ShardIndex
 
 
-def reuse_cache(cache: Path, *, reuse_requested: bool, restart_incomplete: bool) -> bool:
+# Every file an interrupted ``shard_checkpoint`` can leave behind before it commits
+# ``index.json``; anything else means the directory is not an incomplete cache.
+_INCOMPLETE_CACHE_FILE = re.compile(
+    r"(layer|experts)_\d{3}\.safetensors|extras\.safetensors"
+    r"|large_(embed_tokens|lm_head)\.safetensors|\.soup\..*\.tmp"
+    r"|index\.json\.resharding|stripe\.json"
+)
+
+
+def _paths_overlap(first: Path, second: Path) -> bool:
+    left, right = os.path.realpath(first), os.path.realpath(second)
+    return os.path.commonpath([left, right]) in (left, right)
+
+
+def reuse_cache(
+    cache: Path, *, source: Path, reuse_requested: bool, restart_incomplete: bool
+) -> bool:
+    """Decide reuse before anything is written; refuse a cache that could hold the source."""
+    if _paths_overlap(source, cache):
+        raise ValueError("source and cache directories must be separate, non-nested paths")
     index = cache / "index.json"
     if reuse_requested:
         if not index.is_file():
             raise ValueError("--reuse-cache and --resume require a committed cache index")
         return True
-    if cache.exists() and not (restart_incomplete and cache.is_dir() and not index.exists()):
+    if not cache.exists() and not cache.is_symlink():
+        return False
+    if not restart_incomplete or index.exists():
         raise ValueError("cache already exists: use --reuse-cache")
+    if cache.is_symlink() or not cache.is_dir():
+        raise ValueError("--restart-incomplete-cache requires a real cache directory")
+    foreign = sorted(
+        entry.name
+        for entry in os.scandir(cache)
+        if not (
+            entry.is_file(follow_symlinks=False)
+            and _INCOMPLETE_CACHE_FILE.fullmatch(entry.name)
+        )
+    )
+    if foreign:
+        raise ValueError(
+            "--restart-incomplete-cache found files a layer cache does not write: "
+            + ", ".join(for_terminal(name) for name in foreign[:5])
+        )
     return False
+
+
+#: Written into a cache only after a content-verified source produced it.
+SOURCE_STAMP_NAME = "giant_moe_source.json"
+
+
+def check_source_stamp(cache: Path, revision: str, content_sha256: str) -> None:
+    """A paired run reuses only a cache built from these exact verified source bytes."""
+    stamp = cache / SOURCE_STAMP_NAME
+    try:
+        recorded = json.loads(stamp.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        recorded = None
+    if recorded != {"source_revision": revision, "source_content_sha256": content_sha256}:
+        raise ValueError(
+            "cache was not built from content-verified source bytes of this revision; "
+            "rebuild it without --reuse-cache"
+        )
+
+
+def write_source_stamp(cache: Path, revision: str, content_sha256: str) -> None:
+    payload = {"source_revision": revision, "source_content_sha256": content_sha256}
+    temporary = cache / (".soup." + SOURCE_STAMP_NAME + ".tmp")
+    temporary.write_text(json.dumps(payload, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(temporary, cache / SOURCE_STAMP_NAME)
 
 
 def validate_cache(cache: Path, index: ShardIndex, n_layers: int, budget: int) -> int:
@@ -52,7 +115,11 @@ def validate_cache(cache: Path, index: ShardIndex, n_layers: int, budget: int) -
         or index.expert_layers != tuple(range(3, n_layers))
     ):
         raise ValueError("unexpected DeepSeek-V3 cache geometry")
-    cache_bytes = sum(path.stat().st_size for path in cache.iterdir() if path.is_file())
+    cache_bytes = sum(
+        path.stat().st_size
+        for path in cache.iterdir()
+        if path.is_file() and path.name != SOURCE_STAMP_NAME
+    )
     if cache_bytes > budget:
         raise ValueError(f"cache exceeds planned budget: {cache_bytes} > {budget} bytes")
     return cache_bytes
@@ -72,10 +139,16 @@ def run(args: argparse.Namespace) -> None:
         )
     if bool(args.evaluation_protocol) != bool(args.evaluation_data):
         raise ValueError("both evaluation protocol and frozen data are required")
+    paired = bool(args.evaluation_protocol)
+    if paired and not getattr(args, "source_plan", None):
+        raise ValueError(
+            "a paired acceptance run requires --source-plan to verify the pinned source bytes"
+        )
 
     source, cache, output = Path(args.source), Path(args.cache), Path(args.output)
     reuse = reuse_cache(
         cache,
+        source=source,
         reuse_requested=args.reuse_cache or bool(args.resume),
         restart_incomplete=args.restart_incomplete_cache,
     )
@@ -177,13 +250,13 @@ def run(args: argparse.Namespace) -> None:
         for split in ("train", "heldout")
     ):
         raise ValueError("data JSON requires separate train and heldout strings")
-    if evaluation_protocol:
-        canonical = json.dumps(texts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-        if (
-            hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-            != evaluation_protocol["training_data_canonical_sha256"]
-        ):
-            raise ValueError("training data differ from the frozen protocol")
+    canonical = json.dumps(texts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    data_canonical_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if (
+        evaluation_protocol
+        and data_canonical_sha256 != evaluation_protocol["training_data_canonical_sha256"]
+    ):
+        raise ValueError("training data differ from the frozen protocol")
 
     torch.use_deterministic_algorithms(True)
     torch.manual_seed(20261028)
@@ -196,7 +269,9 @@ def run(args: argparse.Namespace) -> None:
         files.append((path.name, stat.st_size, stat.st_mtime_ns))
     require_complete_source([size for _, size, _ in files])
     source_plan = (
-        validate_plan(source, Path(args.source_plan), args.revision) if args.source_plan else None
+        validate_plan(source, Path(args.source_plan), args.revision, verify_content=paired)
+        if args.source_plan
+        else None
     )
     budget = (
         source_plan["cache_budget_bytes"]
@@ -236,6 +311,9 @@ def run(args: argparse.Namespace) -> None:
             generic_cache_budget_bytes=source_plan["generic_cache_budget_bytes"],
             n_layers=n_layers,
             quant_suffixes=sorted(suffixes),
+            verified_revision=source_plan["source_revision"],
+            content_verified="source_content_sha256" in source_plan,
+            source_content_sha256=source_plan.get("source_content_sha256"),
         )
     started = time.perf_counter()
     previous_threads = torch.get_num_threads()
@@ -260,6 +338,10 @@ def run(args: argparse.Namespace) -> None:
             )
             if index is None:
                 raise ValueError(f"existing cache failed validation: {reason}")
+            if paired:
+                check_source_stamp(
+                    cache, source_plan["source_revision"], source_plan["source_content_sha256"]
+                )
         else:
             index = shard_checkpoint(
                 str(source),
@@ -273,6 +355,10 @@ def run(args: argparse.Namespace) -> None:
                 double_quant=False,
                 expert_layout="per_expert",
             )
+            if source_plan and "source_content_sha256" in source_plan:
+                write_source_stamp(
+                    cache, source_plan["source_revision"], source_plan["source_content_sha256"]
+                )
     finally:
         torch.set_num_threads(previous_threads)
     cache_bytes = validate_cache(cache, index, n_layers, budget)
@@ -314,7 +400,12 @@ def run(args: argparse.Namespace) -> None:
         return model, runtime
 
     tokenizer = AutoTokenizer.from_pretrained(str(source), trust_remote_code=False)
-    emit("data", sha256=data_sha256, max_length=args.max_length)
+    emit(
+        "data",
+        sha256=data_sha256,
+        canonical_sha256=data_canonical_sha256,
+        max_length=args.max_length,
+    )
 
     checkpoint_identity = {}
     if checkpoint_every:
