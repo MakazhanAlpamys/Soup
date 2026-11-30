@@ -1930,6 +1930,41 @@ class TestPathContainment:
         assert "is the same file as control task alpha" in output
         assert Path("alpha.jsonl").read_bytes() == before
 
+    @pytest.mark.parametrize(
+        ("flag", "filename", "content"),
+        [
+            ("--config", "soup.yaml", CONFIG_4BIT),
+            ("--adapter", "adapter.safetensors", "synthetic adapter"),
+        ],
+        ids=["config", "adapter"],
+    )
+    def test_an_output_may_not_alias_a_runtime_input(
+        self, fake_model, monkeypatch, flag, filename, content,
+    ):
+        from soup_cli.commands import _eval_retention
+
+        calls = []
+
+        def fail_load(*args):
+            calls.append(args)
+            raise RuntimeError("synthetic load stop")
+
+        monkeypatch.setattr(_eval_retention, "_build_generator", fail_load)
+        source = Path(filename)
+        source.write_text(content, encoding="utf-8")
+        before = source.read_bytes()
+        _write_task_file("alpha")
+        result = _run(
+            fake_model, {}, "v1", "--add-task", "alpha=alpha.jsonl",
+            flag, filename, "--output", filename, "--record",
+        )
+
+        assert source.read_bytes() == before
+        assert not Path("retention.json").exists()
+        output = _check(result, 3)
+        assert f"is the same file as {flag}" in output
+        assert calls == []
+
     def test_an_output_that_is_a_directory_is_refused(self, fake_model):
         _write_task_file("alpha")
         os.mkdir("report")
