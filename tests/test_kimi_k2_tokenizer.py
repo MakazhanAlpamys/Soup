@@ -242,6 +242,16 @@ def test_refuses_chat_template_longer_than_limit_when_size_lies(tiny_folder, mon
     assert str(error.value) == f"{path}: file exceeds the 16 MiB size limit"
 
 
+def test_refuses_tokenizer_config_longer_than_limit_when_size_lies(tiny_folder, monkeypatch):
+    path = tiny_folder / "tokenizer_config.json"
+    path.write_bytes(path.read_bytes().rstrip() + b" " * (16 * 1024**2 + 1))
+    getsize = os.path.getsize
+    monkeypatch.setattr(os.path, "getsize", lambda c: 1 if Path(c) == path else getsize(c))
+    with pytest.raises(ValueError) as error:
+        load_kimi_k2_tokenizer(str(tiny_folder))
+    assert str(error.value) == f"{path}: file exceeds the 16 MiB size limit"
+
+
 def test_refuses_chat_template_that_is_not_utf8(tiny_folder):
     path = tiny_folder / "chat_template.jinja"
     path.write_bytes(b"\xff\xfe{{ messages }}")
