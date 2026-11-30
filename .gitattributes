@@ -85,3 +85,4 @@ benchmarks/harness/streaming_controls/*.lock text eol=lf
 benchmarks/evidence/mbr-unified-rtx4060ti-2026-11-20/** -text
 benchmarks/evidence/mbr-fine-tuning-stacks-rtx4060ti-2026-11-20/** -text
 benchmarks/evidence/mbr-unified-abba-cpu-2026-11-20/** -text
+benchmarks/harness/streaming_residency_controls/compile_bench.py -text
