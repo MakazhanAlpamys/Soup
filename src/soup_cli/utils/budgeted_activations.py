@@ -14,6 +14,7 @@ from soup_cli.utils.l2l_activations import (
     SECTOR_BYTES,
     ActivationStore,
     SpillBackend,
+    sector_round_up,
 )
 
 
@@ -36,7 +37,8 @@ def activation_allocation_bytes(
     block = _next_power_of_two(chunk_bytes) if pin else chunk_bytes
     total = (n_layers - spill_layers) * k * block
     if spill_layers:
-        request = chunk_bytes + SECTOR_BYTES
+        # The store stages whole slots: a chunk rounded up to sectors, plus alignment slack.
+        request = sector_round_up(chunk_bytes) + SECTOR_BYTES
         total += 2 * ring * (_next_power_of_two(request) if pin else request)
     return total
 
