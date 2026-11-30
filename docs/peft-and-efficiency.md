@@ -252,6 +252,11 @@ token.
   isolated by the mask), so the option never runs more tokens than before.
 - Evaluation is untouched.
 
+Resuming a prefix-tree run requires a Transformers trainer with the
+`Trainer._run_epoch(model, epoch, ...)` hook so Soup can restore the sampler's epoch before
+skipping completed batches. If Soup reports an incompatible hook, use a compatible
+Transformers build to resume that checkpoint.
+
 **Checked before the first step.** The trainer runs two or three of your training examples
 through the model as an ordinary batch and as one prefix-tree row and compares the logits,
 against the model's own layout noise and against two deliberately wrong rows (a plain causal
