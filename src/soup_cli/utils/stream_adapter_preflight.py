@@ -209,12 +209,29 @@ def recommend_stream_adapter_targets(
         r"(?:q_proj|k_proj|v_proj|o_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)"
     )
     shared = r".*\.(?:shared_expert|shared_experts)\.(?:gate_proj|up_proj|down_proj)"
+    # A regex that names shared experts is rewritten by recent PEFT on fused-expert MoE
+    # models: it also adapts the dense MLP and the routed experts, so the verified budget
+    # would describe an adapter the user did not ask for. An explicit suffix list is not
+    # rewritten, so that alternative is proposed as a list and verified against ``shared``.
+    attention_names = (
+        "q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj",
+        "kv_a_proj_with_mqa", "kv_b_proj",
+    )
+    shared_names = tuple(
+        f"{owner}.{proj}"
+        for owner in ("shared_expert", "shared_experts")
+        for proj in ("gate_proj", "up_proj", "down_proj")
+    )
     candidates = (
-        ("attention only", attention),
-        ("attention + shared expert", f"(?:{attention}|{shared})"),
+        ("attention only", attention, attention),
+        (
+            "attention + shared expert",
+            [*attention_names, *shared_names],
+            f"(?:{attention}|{shared})",
+        ),
     )
     messages = []
-    for label, targets in candidates:
+    for label, targets, owner_pattern in candidates:
         settings = deepcopy(tcfg)
         settings.moe_lora = False
         settings.lora.target_modules = targets
@@ -224,11 +241,11 @@ def recommend_stream_adapter_targets(
             # An unsupported alternative must leave the original refusal intact.
             continue
         owners = {tensor.name.rsplit(".lora_", 1)[0] for tensor in candidate.tensors}
-        if not all(re.fullmatch(targets, owner) for owner in owners):
+        if not all(re.fullmatch(owner_pattern, owner) for owner in owners):
             continue
         if not any(re.fullmatch(attention, owner) for owner in owners):
             continue
-        if targets != attention and not any(re.fullmatch(shared, owner) for owner in owners):
+        if owner_pattern != attention and not any(re.fullmatch(shared, owner) for owner in owners):
             continue
         budget = candidate.budget
         total = budget.total
