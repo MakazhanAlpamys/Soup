@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -35,17 +34,6 @@ def _is_path_like(value: str) -> bool:
     if len(value) >= 2 and value[1] == ":":
         return True
     return False
-
-
-def _paths_identify_same_file(left: Path, right: Path) -> bool:
-    """True when *left* and *right* name the same file (path or hard link)."""
-    if left.resolve() == right.resolve():
-        return True
-    try:
-        return os.path.samefile(left, right)
-    except OSError:
-        # different (or missing) file — not a conflict
-        return False
 
 
 def _resolve_model_source(model: str) -> tuple[str, str]:
@@ -212,6 +200,24 @@ def infer(
         console.print(f"[red]Input file not found: {input_path}[/]")
         raise typer.Exit(1)
 
+    # #3394 — refuse to overwrite the prompt manifest itself: when --output
+    # resolves to the same file as --input (identical path or a hard link),
+    # streaming the result schema would replace the input rows and drop
+    # fields such as prompt_id. Detected up front, before the --task asr
+    # diversion and any model load, so every task is refused the same way
+    # and nothing is loaded for a run that can only fail; an independent
+    # --output keeps working.
+    from soup_cli.utils.paths import ensure_distinct_paths
+
+    try:
+        ensure_distinct_paths(
+            inputs=[("--input", input_file)],
+            outputs=[("--output", output_file)],
+        )
+    except ValueError as exc:
+        console.print(f"[red]{for_terminal(str(exc))}[/]")
+        raise typer.Exit(2) from exc
+
     # v0.71.32 — ASR (Whisper) transcription branch. Diverts before the chat
     # model-resolution path; _infer_asr owns its own Whisper load + output.
     if task == "asr":
@@ -272,6 +278,8 @@ def infer(
         console.print("[red]No prompts found in input file.[/]")
         console.print("[dim]Expected JSONL with {\"prompt\": \"...\"} or plain text lines.[/]")
         raise typer.Exit(1)
+
+    output_path = Path(output_file)
 
     if cuda_graphs is True:
         from soup_cli.utils.cuda_graphs import check_cuda_graphs_preflight
@@ -345,21 +353,6 @@ def infer(
             "[red]--output must stay under the current working directory.[/]"
         )
         raise typer.Exit(1)
-
-    # #3394 — refuse to overwrite the prompt manifest itself: when --output
-    # resolves to the same file as --input (identical path or a hard link),
-    # streaming the result schema would replace the input rows and drop
-    # fields such as prompt_id. Detect the conflict and exit nonzero before
-    # the first byte of the output is written; an independent --output keeps
-    # working.
-    output_path = Path(output_file)
-    if _paths_identify_same_file(input_path, output_path):
-        console.print(
-            f"[red]--output identifies the same file as --input "
-            f"({output_file} and {input_file}); refusing to overwrite the "
-            f"input manifest.[/]"
-        )
-        raise typer.Exit(2)
 
     if cuda_graphs is True:
         _warm_cuda_graphs(model_obj, tokenizer, prompts, max_tokens)

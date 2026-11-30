@@ -235,7 +235,9 @@ class TestReadPrompts:
             for prompt in prompts
         ]
 
-    @pytest.mark.parametrize("alias", ["same-path", "hard-link"])
+    @pytest.mark.parametrize(
+        "alias", ["same-path", "hard-link", "asr-task"]
+    )
     def test_cli_refuses_output_that_aliases_the_input(
         self, tmp_path, monkeypatch, alias,
     ):
@@ -251,23 +253,32 @@ class TestReadPrompts:
         )
         original = input_path.read_bytes()
         output_path = (
-            input_path if alias == "same-path" else tmp_path / "prompts-alias.jsonl"
+            input_path
+            if alias in ("same-path", "asr-task")
+            else tmp_path / "prompts-alias.jsonl"
         )
         if alias == "hard-link":
             os.link(input_path, output_path)
 
+        def fail_model_load(*args, **kwargs):
+            raise AssertionError(
+                "the model must not load when --output aliases --input"
+            )
+
         monkeypatch.setattr(
-            "soup_cli.commands.infer._load_model",
-            lambda *args, **kwargs: (object(), object()),
+            "soup_cli.commands.infer._load_model", fail_model_load
         )
+        task = ["--task", "asr"] if alias == "asr-task" else []
         result = CliRunner().invoke(app, [
             "infer", "--model", "fake/model",
             "--input", str(input_path), "--output", str(output_path),
             "--device", "cpu",
+            *task,
         ])
 
         assert result.exit_code == 2, (result.output, repr(result.exception))
-        assert "same file" in result.output
+        assert "same file" in strip_ansi(result.output)
+        assert "--output" in strip_ansi(result.output)
         assert input_path.read_bytes() == original
 
 
