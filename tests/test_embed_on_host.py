@@ -248,6 +248,13 @@ def test_cuda_caller_trusting_model_device_still_reaches_the_decoder():
     logits = model(input_ids=host_ids, attention_mask=mask.to(model.device)).logits
     assert logits.device.type == "cuda"
     assert torch.equal(logits, expected)
+    # The pre-hook also moves the caller's other CPU inputs; the decoder needs them on CUDA.
+    positions = torch.arange(3).unsqueeze(0)
+    full = model(
+        input_ids=host_ids, attention_mask=mask.to(model.device),
+        position_ids=positions, labels=host_ids,
+    )
+    assert torch.equal(full.logits, expected) and torch.isfinite(full.loss)
 
 
 @pytest.mark.gpu
