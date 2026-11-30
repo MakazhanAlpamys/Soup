@@ -482,3 +482,57 @@ def test_setup_refuses_a_missing_kernel_before_any_sharding(tmp_path, monkeypatc
         "set use_cut_ce=false."
     )
     assert not (tmp_path / "cache").exists()
+
+
+# --- a head with a bias ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize("trainable", [False, True])
+def test_a_head_with_a_bias_is_refused(trainable, fake_cce):
+    import torch
+
+    from soup_cli.utils.stream_loss_chunk import ChunkedHeadLoss
+
+    causal = _tiny_causal_lm()
+    old = causal.get_output_embeddings()
+    causal.set_output_embeddings(torch.nn.Linear(old.in_features, old.out_features, bias=True))
+    causal.get_output_embeddings().requires_grad_(False)
+    causal.get_output_embeddings().bias.requires_grad_(trainable)
+    with pytest.raises(ValueError) as caught:
+        ChunkedHeadLoss(causal, None, "cce")
+    if trainable:  # named first by the check for parameters that would get no gradient
+        assert "these parameters would get no gradient: bias" in str(caught.value)
+    else:
+        assert str(caught.value) == (
+            "training.use_cut_ce cannot be used with LlamaForCausalLM: its output head has a "
+            "bias, and the streamed kernel call reads only the head's weight. Set "
+            "use_cut_ce=false."
+        )
+    assert "forward" not in causal.__dict__  # refused before the hook touches the model
+
+
+def test_the_chunked_loss_keeps_a_frozen_head_bias():
+    import torch
+
+    from soup_cli.utils.stream_loss_chunk import chunked_causal_lm_loss
+
+    _, hidden, labels = _head_case()
+    head = torch.nn.Linear(16, 50, bias=True).requires_grad_(False)
+    loss, _step = chunked_causal_lm_loss(hidden, head, labels, 4)
+    torch.testing.assert_close(loss, _reference(head, hidden, labels))
+
+
+def test_the_head_bias_is_found_under_a_streamed_wrapper_and_a_peft_layer():
+    from types import SimpleNamespace
+
+    import torch
+
+    from soup_cli.utils.stream_loss_chunk import head_bias
+
+    biased, plain = torch.nn.Linear(2, 3), torch.nn.Linear(2, 3, bias=False)
+    assert head_bias(biased) is biased.bias
+    assert head_bias(plain) is None
+    assert head_bias(SimpleNamespace(inner=biased)) is biased.bias
+    assert head_bias(SimpleNamespace(base_layer=biased)) is biased.bias
+    assert head_bias(SimpleNamespace(inner=SimpleNamespace(base_layer=biased))) is biased.bias
+    assert head_bias(SimpleNamespace(inner=plain)) is None

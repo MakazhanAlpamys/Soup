@@ -909,8 +909,9 @@ class StreamingSetupMixin:
     #: Set by :meth:`_setup_streaming_transformers`; absent on a resident run.
     _stream_runtime = None
     # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set, or with
-    # `use_cut_ce` (Cut Cross-Entropy under streaming). Not installed under `l2l`: the
-    # L2L window runs its own head (utils/l2l_step.py).
+    # `use_cut_ce` (Cut Cross-Entropy under streaming). Under `l2l` the window runs its own
+    # chunked head (utils/l2l_step.py); the hook is for the forwards outside the window
+    # (evaluation), which would otherwise build the full logits.
     _stream_loss_chunk_hook = None
     #: Set by :meth:`_stream_budget_lines` when the dense-retaining NF4 backward is
     #: predicted not to fit and the packed-state one is: the setup then routes the
@@ -1778,7 +1779,7 @@ class StreamingSetupMixin:
         from soup_cli.utils.stream_loss_chunk import stream_loss_impl
 
         loss_impl = stream_loss_impl(tcfg)
-        if loss_impl is not None and not getattr(tcfg, "l2l", False):
+        if loss_impl is not None:
             # #1693 -- before the probe, so that it measures the step that runs.
             from soup_cli.utils.stream_loss_chunk import ChunkedHeadLoss, causal_lm_of
 

@@ -244,6 +244,12 @@ def head_weight(head: Any) -> Any:
     return head.weight
 
 
+def head_bias(head: Any) -> Any:
+    """The output projection's bias, or None: under a streamed wrapper and a PEFT layer too."""
+    inner = getattr(head, "inner", head)
+    return getattr(getattr(inner, "base_layer", inner), "bias", None)
+
+
 def cce_causal_lm_loss(
     hidden: Any,
     head: Any,
@@ -349,6 +355,13 @@ class ChunkedHeadLoss:
                     "kernel reads only the head's base weight, so these parameters would "
                     f"get no gradient: {', '.join(sorted(adapter))}. Remove the head from "
                     "the LoRA targets or set use_cut_ce=false."
+                )
+            if head_bias(head) is not None:
+                # A frozen one passes the check above and would leave the loss silently wrong.
+                raise ValueError(
+                    "training.use_cut_ce cannot be used with "
+                    f"{type(causal_lm).__name__}: its output head has a bias, and the streamed "
+                    "kernel call reads only the head's weight. Set use_cut_ce=false."
                 )
         if trainable and impl == IMPL_CHUNKED:
             raise ValueError(

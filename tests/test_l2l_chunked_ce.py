@@ -218,15 +218,108 @@ def test_without_a_chunk_attach_l2l_state_gets_no_loss(monkeypatch):
     assert _builder_state(monkeypatch)["loss"] is None
 
 
-def test_no_forward_hook_is_installed_under_l2l(tmp_path, monkeypatch):
-    """The window runs its own head; the stream_loss_chunk forward hook stays off."""
+def test_the_forward_hook_is_installed_under_l2l_for_forwards_outside_the_window(
+    tmp_path, monkeypatch
+):
+    """Evaluation calls the model with labels: the pre-flight charges one chunk for it too."""
+    import torch
+
     from tests.test_v07204 import _build_streamed_wrapper
 
     wrapper, _, _ = _build_streamed_wrapper(
         tmp_path, monkeypatch, task="sft", n_layers=2, device="cpu",
-        stream_loss_chunk=16, l2l=True, gradient_accumulation_steps=2,
+        stream_loss_chunk=CHUNK, l2l=True, gradient_accumulation_steps=2,
     )
     try:
-        assert wrapper._stream_loss_chunk_hook is None
+        hook = wrapper._stream_loss_chunk_hook
+        assert hook is not None and hook.impl == "chunked" and hook.chunk == CHUNK
+        ids = torch.arange(8)[None] % 5
+        wrapper.model.eval()
+        with torch.no_grad():
+            outputs = wrapper.model(input_ids=ids, labels=ids)
+        assert torch.isfinite(outputs.loss)
+        assert getattr(outputs, "logits", None) is None
+        wrapper._remove_stream_loss_chunk_hook()
+        with torch.no_grad():
+            full = wrapper.model(input_ids=ids, labels=ids)
+        torch.testing.assert_close(outputs.loss, full.loss)
     finally:
         wrapper._close_stream_runtime()
+
+
+def _watch_head(causal):
+    """Record how many positions each call of the output head sees."""
+    seen = []
+    forward = causal.lm_head.forward
+
+    def record(hidden, *args, **kwargs):
+        seen.append(hidden.shape[1])
+        return forward(hidden, *args, **kwargs)
+
+    causal.lm_head.forward = record
+    return seen
+
+
+@pytest.mark.parametrize("k", [1, 2])
+def test_the_installed_hook_does_not_change_the_window(streamed, k):  # noqa: F811
+    from soup_cli.utils.l2l_step import label_tokens, model_parts, sft_chunked_head
+    from soup_cli.utils.stream_loss_chunk import ChunkedHeadLoss
+
+    harness = _load("l2l_schedule")
+    model, runtime = streamed
+    harness.make_non_vacuous(model)
+    mbs = _micro_batches(k)
+
+    def run():
+        harness.zero_grads(model)
+        losses = _l2l(model, runtime, mbs, sft_chunked_head(mbs, label_tokens(mbs), CHUNK))
+        return losses, harness.collect_grads(model)
+
+    plain_losses, plain = run()
+    hook = ChunkedHeadLoss(model_parts(model)[0], CHUNK)
+    try:
+        hooked_losses, hooked = run()
+    finally:
+        hook.remove()
+    result = harness.compare(plain, hooked)
+    assert result["all_zero"] == []
+    assert result["equal"], result
+    assert harness.losses_equal(plain_losses, hooked_losses)
+
+
+def test_evaluation_by_the_l2l_trainer_never_runs_the_head_on_a_full_sequence(
+    streamed, tmp_path  # noqa: F811
+):
+    from transformers import Trainer, TrainingArguments
+
+    from soup_cli.trainer.l2l_trainer import make_l2l_trainer_class
+    from soup_cli.utils.l2l_step import model_parts
+    from soup_cli.utils.stream_loss_chunk import (
+        HOOK_ATTR,
+        ChunkedHeadLoss,
+        make_chunked_loss_trainer_class,
+    )
+
+    model, _runtime = streamed
+    rows = [{"input_ids": ids[0], "labels": ids[0]} for ids in _micro_batches(2)]
+    args = TrainingArguments(
+        output_dir=str(tmp_path), per_device_eval_batch_size=1, use_cpu=True, report_to=[],
+        disable_tqdm=True,
+    )
+    cls = make_l2l_trainer_class(make_chunked_loss_trainer_class(Trainer))
+    causal = model_parts(model)[0]
+
+    seen = _watch_head(causal)
+    plain = cls(model=model, args=args, eval_dataset=rows).evaluate()["eval_loss"]
+    assert max(seen) == len(rows[0]["input_ids"])  # the watcher sees a full-sequence head
+
+    seen.clear()
+    hook = ChunkedHeadLoss(causal, CHUNK)
+    try:
+        trainer = cls(model=model, args=args, eval_dataset=rows)
+        setattr(trainer, HOOK_ATTR, hook)
+        chunked = trainer.evaluate()["eval_loss"]
+    finally:
+        hook.remove()
+    assert seen and max(seen) <= CHUNK
+    assert chunked == pytest.approx(plain, rel=1e-5)

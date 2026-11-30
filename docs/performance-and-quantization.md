@@ -996,13 +996,14 @@ DPO, KTO, ORPO, SimPO, BCO and IPO); only `stream_vram_probe` is SFT-only.
 the streamed output head; the logits are never built. It runs through the same hook as
 `stream_loss_chunk`, so it returns no logits and the `entropy` and `mean_token_accuracy`
 columns are not logged, and the rewind log is off for the run (the kernel returns no per-token
-losses; a notice says so). The pre-flight charges one chunk of logits. The kernel needs the
+losses; a notice says so). The pre-flight charges one chunk of logits. An output head
+with a bias is refused, because the kernel call reads only the weight. The kernel needs the
 `cut_cross_entropy` package and a card its Triton kernel supports; it is not exercised on CPU.
 Use `stream_loss_chunk` where it does not run.
 
 **With `training.l2l`.** The L2L window's head runs the same chunked loss when
-`stream_loss_chunk` is set (the forward hook is not installed there, because the window does
-not go through the model's forward). The step equals gradient accumulation with the chunked
+`stream_loss_chunk` is set. The window does not go through the model's forward; the forward hook
+stays installed for the forwards that do, so evaluation is chunked too. The step equals gradient accumulation with the chunked
 loss, bit for bit on CPU.
 
 **Refused.** At config load, as listed under "Rejected at config load" below: without
