@@ -2777,8 +2777,8 @@ commit in its `runs` row and final `soup_run.json`, retaining the configured bas
 ID. Its first RoPE config read and native model/weights/tokenizer load share that
 commit. An imported non-HF or unqualified provider records no Hub revision and
 prints why, preserving its existing load flow. Local/cache-path hints and offline
-or failed metadata lookup retain their existing nullable semantics. This does not
-bind MLX sweeps or independent inference/chat/serve/merge/export consumers; see
+or failed metadata lookup retain their existing nullable semantics. Independent
+inference/chat/serve/merge/export consumers resolve their own bases. See
 [Recorded base identity](backends-and-ops.md#recorded-base-identity).
 
 `soup train` captures `training_data_sha256` before loading or transforming a
@@ -2808,10 +2808,11 @@ original dataset. Existing runs stay unknown; no historical identity is inferred
 from today's files. Sweep and other training entry points do not gain capture in
 this change.
 
-Single-process Hugging Face Transformers `soup sweep` records a base revision per
-arm, independently of training-data hashing. Each arm resolves once before its
-first base load and keeps that commit across its base loads; arms can name
-different bases or record different commits if the Hub moves during the sweep.
+For Hugging Face Transformers and native MLX, a single-process `soup sweep`
+records a base revision per arm, independently of training-data hashing. Each
+arm resolves once before its first base load and keeps that commit across its
+base loads. Arms can name different bases or record different commits if the Hub
+moves during the sweep.
 The arm's `runs` row identifies its commit, and its final `soup_run.json` preserves
 it for a copied artifact. Both the row and file leave `training_data_sha256`
 unknown: sweep does not capture a training-data hash.
