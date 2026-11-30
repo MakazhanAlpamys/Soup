@@ -1361,6 +1361,15 @@ without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
 
+Use `soup data validate ./data/train.jsonl --json` to print one JSON validation
+report on stdout, with the human messages on stderr. The report holds the resolved
+`format`, `valid_rows`, `total`, `skipped_rows`, the `issues` list and the
+validator's statistics. `total` and `issues` include the rows the loader skipped,
+so they match the decision behind the exit code. The exit codes are unchanged: a
+dataset that fails its validity gate still prints the report and exits `2`. An
+input error such as a missing file or an undetectable format exits `3` without a
+report. `--json` cannot be combined with `--result-json`.
+
 For converted conversations, `soup data validate` also reports empty assistant
 answers as an advisory issue. It counts affected rows and turns and shows the first
 three source positions, starting at 1. Empty strings, nulls, missing content and
