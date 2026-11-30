@@ -1912,7 +1912,10 @@ allocator-reserved bytes. CPU/MPS memory is reported as `null` in JSON and
 `N/A` in tables, rather than a zero-byte footprint.
 
 The optional JSON `performance` object includes the raw per-task latency/token
-samples and the mean suite latency for each repeat. The report labels overlap
+samples and the mean suite latency for each repeat. Both model entries include
+their configured `max_new_tokens` cap, or `null` if a custom generator does
+not report it. The shared `performance.max_new_tokens` is the cap when both
+models report the same value, and `null` otherwise. The report labels overlap
 between the two observed repeat ranges; small differences inside that spread
 may be noise. This is a descriptive within-model repeat check, not a confidence
 interval or a comparison of independent model-loading runs. With one repeat,

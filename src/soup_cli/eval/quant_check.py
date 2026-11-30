@@ -284,6 +284,7 @@ def make_model_generator(
 
     _generate.close = _close
     _generate.last_generated_tokens = None
+    _generate.max_new_tokens = max_new_tokens
     _generate.device = device or str(getattr(model, "device", "cpu"))
     _generate.dtype = str(getattr(model, "dtype", "unknown"))
     return _generate
