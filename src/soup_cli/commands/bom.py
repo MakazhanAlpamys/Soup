@@ -89,8 +89,8 @@ def emit_cmd(
             console.print(Text(f"Energy file not found: {strip_control(validated)}", style="red"))
             raise typer.Exit(2)
         try:
-            raw = Path(validated).read_text()
-        except OSError as exc:
+            raw = Path(validated).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
             console.print(Text(f"Cannot read energy file: {strip_control(exc)}", style="red"))
             raise typer.Exit(2)
         try:
