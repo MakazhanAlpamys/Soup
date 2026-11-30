@@ -190,7 +190,8 @@ def test_chat_history_keeps_original_text_while_system_and_replies_are_literal(
         _assert_style(printed.getvalue(), shown, "1")
         _assert_style(printed.getvalue(), "LoRA adapter", "1")
     else:
-        assert loads == [{"path": "model", "base": value, "trust_remote_code": True}]
+        assert loads == [{"path": "model", "base": value, "trust_remote_code": True,
+                          "allow_vocab_expansion": True}]
     assert metadata.read_bytes() == before
     assert "\x1b[1;32mAssistant:" in printed.getvalue()
 

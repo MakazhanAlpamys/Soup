@@ -118,3 +118,38 @@ def test_an_unsupported_dtype_is_refused():
               {"shape": [2, 2], "dtype": "I64", "data_offsets": [0, 32]}}
     with pytest.raises(ValueError, match="unsupported tensor shape or dtype"):
         expert_cache_budget_from_headers([(256, 128, header)])
+
+
+def _prefix(length: int) -> bytes:
+    return length.to_bytes(8, "little")
+
+
+@pytest.mark.parametrize(
+    ("data", "file_bytes", "message"),
+    [
+        (b"", 0, "truncated safetensors header"),
+        (_prefix(1) + b"{", 100, "safetensors header exceeds budget reader limit"),
+        (_prefix(64 * 2**20 + 1), 2**40, "safetensors header exceeds budget reader limit"),
+        # the bytes are there, but the header would run past the end of the file
+        (_prefix(2) + b"{}", 9, "truncated safetensors header"),
+        (_prefix(2) + b"{", 100, "truncated safetensors header"),
+        (_prefix(2) + b"[]", 100, "invalid safetensors header"),
+    ],
+    ids=["no-length", "too-short", "too-long", "past-the-file", "short-read", "not-an-object"],
+)
+def test_the_header_reader_refuses_a_malformed_header(data, file_bytes, message):
+    from io import BytesIO
+
+    from soup_cli.utils.expert_cache_budget import read_source_header
+
+    with pytest.raises(ValueError) as error:
+        read_source_header(BytesIO(data), file_bytes)
+    assert str(error.value) == message
+
+
+def test_the_header_reader_returns_the_raw_bytes_and_the_parsed_header():
+    from io import BytesIO
+
+    from soup_cli.utils.expert_cache_budget import read_source_header
+
+    assert read_source_header(BytesIO(_prefix(2) + b"{}tail"), 14) == (b"{}", {})
