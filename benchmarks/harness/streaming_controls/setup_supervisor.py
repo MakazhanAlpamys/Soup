@@ -40,6 +40,22 @@ def validate_bounds(max_seconds: float, deadline_unix_s: float, *, purpose: str 
         raise ValueError(f"Unexpired deadline and {purpose} bound <={limit}s required")
 
 
+def _reap_orphaned_group(group: int, wait_seconds: float = 2.0) -> bool:
+    """SIGKILL the group whose leader already exited; True once the group has no member."""
+    try:
+        os.killpg(group, signal.SIGKILL)
+    except ProcessLookupError:
+        return True
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
 def supervise(
     script: Path,
     expected_sha256: str,
@@ -125,6 +141,11 @@ def supervise(
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait(timeout=2)
                     receipt["group_cleanup_confirmed"] = True
+                elif process.poll() is not None:
+                    # The leader died early. Its group lives on while any descendant does
+                    # (the kernel does not hand out a PID still in use as a group id), so
+                    # kill that group and confirm only once no member is left.
+                    receipt["group_cleanup_confirmed"] = _reap_orphaned_group(process.pid)
                 receipt["leader_returncode"] = process.returncode
                 if "returncode" not in receipt:
                     receipt["returncode"] = process.returncode

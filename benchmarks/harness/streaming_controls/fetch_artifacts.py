@@ -9,6 +9,7 @@ import math
 import os
 import re
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -91,9 +92,17 @@ def fetch(manifest_path: Path, root: Path, receipt_path: Path, deadline: float) 
     }
 
     def save() -> None:
-        temporary = receipt_path.with_suffix(".tmp")
-        temporary.write_text(json.dumps(state, indent=2, allow_nan=False) + "\n")
-        temporary.replace(receipt_path)
+        # An exclusive, unpredictable sibling: never an existing file of the receipt's name.
+        handle, name = tempfile.mkstemp(
+            dir=receipt_path.parent, prefix=f".{receipt_path.name}.", suffix=".tmp"
+        )
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(state, indent=2, allow_nan=False) + "\n")
+            os.replace(name, receipt_path)
+        except BaseException:
+            Path(name).unlink(missing_ok=True)
+            raise
 
     try:
         save()

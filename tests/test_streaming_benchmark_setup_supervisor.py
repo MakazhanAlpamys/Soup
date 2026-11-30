@@ -144,6 +144,22 @@ def test_supervisor_termination_stops_its_running_child(tmp_path):
             child.wait()
 
 
+def test_a_dead_leader_still_has_its_group_killed(tmp_path):
+    marker = tmp_path / "escaped"
+    path, sha = script(
+        tmp_path,
+        "(sleep 0.6; echo leaked > " + shlex.quote(str(marker)) + ") &\n"
+        "kill -9 $PPID\nsleep 5\n",
+    )
+    with pytest.raises(RuntimeError, match="^Setup group leader exited unexpectedly$"):
+        supervise(path, sha, tmp_path / "out", 4, time.time() + 10)
+    result = json.loads((tmp_path / "out" / "result.json").read_text())
+    assert result["status"] == "FAILED"
+    assert result["group_cleanup_confirmed"] is True
+    time.sleep(0.8)
+    assert not marker.exists()
+
+
 def test_successful_shell_cannot_leave_background_writer_alive(tmp_path):
     marker = tmp_path / "escaped"
     path, sha = script(

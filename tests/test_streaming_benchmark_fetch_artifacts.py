@@ -69,6 +69,17 @@ def test_downloads_identical_bytes_once_then_refuses_resume(case):
     assert len(case[3]) == 2
 
 
+def test_receipt_write_never_touches_an_existing_sibling(case):
+    # The old predictable temporary name, owned by someone else, must survive untouched.
+    sibling = case[2].with_suffix(".tmp")
+    sibling.write_text("not ours\n")
+    result = execute(case)
+    assert result["status"] == "PASS_ALL_ARTIFACTS_SHA_READBACK"
+    assert sibling.read_text() == "not ours\n"
+    assert json.loads(case[2].read_text())["status"] == "PASS_ALL_ARTIFACTS_SHA_READBACK"
+    assert sorted(p.name for p in case[2].parent.glob(f".{case[2].name}.*")) == []
+
+
 @pytest.mark.parametrize("fault", ["short", "long", "hash", "http", "exit", "timeout"])
 def test_no_installable_file_on_failure(case, monkeypatch, fault):
     def run(command, **kwargs):
