@@ -58,9 +58,9 @@ from dataclasses import dataclass, field
 from types import MethodType
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
-_QWEN35_ARCHS = ("qwen3_5", "qwen3_5_text")
-
 from soup_cli.utils.activation_codec import FP8_BLOCK64, FP8_BLOCK64_FIELD
+
+_QWEN35_ARCHS = ("qwen3_5", "qwen3_5_text")
 
 #: Architectures whose top-level forward this step re-implements. ``training.l2l`` admits them
 #: at launch under the rules in ``trainer.l2l_trainer.refuse_unsupported_l2l``.
