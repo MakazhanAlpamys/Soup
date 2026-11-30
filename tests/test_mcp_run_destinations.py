@@ -11,6 +11,8 @@ from soup_cli.mcp_server.registry import build_registry
 @pytest.mark.parametrize("allow_execute", [False, True], ids=["plan-only", "execute-enabled"])
 @pytest.mark.parametrize("with_judge", [False, True], ids=["no-judge", "eval-gate-judge"])
 def test_train_start_destinations(tmp_path, monkeypatch, allow_execute, with_judge):
+    tmp_path = tmp_path / "user"
+    tmp_path.mkdir()
     monkeypatch.chdir(tmp_path)
     config = (
         "base: Qwen/Qwen2.5-0.5B\n"
@@ -27,7 +29,7 @@ def test_train_start_destinations(tmp_path, monkeypatch, allow_execute, with_jud
             "  - name: judge\n"
             "    type: judge\n"
             "    prompts: prompts.jsonl\n"
-            "    judge_model: 'https://user:secret@judge.example.com/private-model?key=token#fragment'\n"
+            "    judge_model: 'https://judgelogin:secret@judge.example.com/private-model?key=token#fragment'\n"
             "    threshold: 0.5\n",
             encoding="utf-8",
         )
@@ -49,7 +51,7 @@ def test_train_start_destinations(tmp_path, monkeypatch, allow_execute, with_jud
     if with_judge:
         assert result["judge_hosts"] == ["judge.example.com"]
         serialized = json.dumps(result)
-        for secret in ("user", "secret", "private-model", "key=token", "fragment"):
+        for secret in ("judgelogin", "secret", "private-model", "key=token", "fragment"):
             assert secret not in serialized
     else:
         assert "judge_hosts" not in result
@@ -57,6 +59,8 @@ def test_train_start_destinations(tmp_path, monkeypatch, allow_execute, with_jud
 
 @pytest.mark.parametrize("allow_execute", [False, True], ids=["plan-only", "execute-enabled"])
 def test_train_start_redacts_online_dpo_judge(tmp_path, monkeypatch, allow_execute):
+    tmp_path = tmp_path / "user"
+    tmp_path.mkdir()
     monkeypatch.chdir(tmp_path)
     (tmp_path / "soup.yaml").write_text(
         "base: Qwen/Qwen2.5-0.5B\n"
@@ -64,7 +68,7 @@ def test_train_start_redacts_online_dpo_judge(tmp_path, monkeypatch, allow_execu
         "data:\n  train: prompts.jsonl\n"
         "output: ./trained-model\n"
         "training:\n"
-        "  online_dpo_judge: 'https://user:secret@judge.example.com:8443/private-model?key=token#fragment'\n",
+        "  online_dpo_judge: 'https://judgelogin:secret@judge.example.com:8443/private-model?key=token#fragment'\n",
         encoding="utf-8",
     )
     manager = ExecutionManager() if allow_execute else None
@@ -77,5 +81,5 @@ def test_train_start_redacts_online_dpo_judge(tmp_path, monkeypatch, allow_execu
     assert result["output"] == "./trained-model"
     assert result["judge_hosts"] == ["judge.example.com:8443"]
     serialized = json.dumps(result)
-    for secret in ("user", "secret", "private-model", "key=token", "fragment"):
+    for secret in ("judgelogin", "secret", "private-model", "key=token", "fragment"):
         assert secret not in serialized
