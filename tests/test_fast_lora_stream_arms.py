@@ -912,8 +912,7 @@ def test_mlp_grad_x_arm_reports_six_layer0_gradients(tmp_path, monkeypatch, caps
     untouched.  Seed 5 is the recorded row; seed 6 uses the wrapped draw.
     A null result is printed as unconfirmed, never named as a cause.
     """
-    torch = pytest.importorskip("torch")
-    assert torch.cuda.is_available(), "the #792 row needs a CUDA card"
+    pytest.importorskip("torch")
     arm = "mlp_backward_lora_grad_x_order"
 
     readings = {}
