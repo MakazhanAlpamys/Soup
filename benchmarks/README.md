@@ -1,29 +1,20 @@
 # Measurement records
 
-Raw gate records for Soup's layer-streaming feature and its release gate,
-published as written.
+This index includes Soup layer-streaming gate records and standalone
+benchmark records.
 
-These are not a report assembled after the fact. They are the working records
-kept while each item was built and verified, so they contain the failures, the
-assumptions that turned out wrong, and the numbers that were measured and then
-discarded — in the order those things happened.
+The original gate records were kept while each item was built and verified.
+They include failures, revised assumptions, and measurements that were later
+discarded, in the order they happened.
 
-They are the evidence behind the preprint:
+The layer-streaming gate records are the evidence behind the preprint:
 
 > Makazhan, A. (2026). *Exact Layer Streaming: LoRA Fine-Tuning of an 8B Model
 > on a 4 GB Laptop GPU.* Zenodo.
 > [10.5281/zenodo.21771064](https://doi.org/10.5281/zenodo.21771064)
 
-| File | What it gates | Headline |
+| File | Question or gate | Headline |
 |---|---|---|
-| [Exact Moonlight MBR speed and training](mbr-exact-speed-rtx3060-2026-11-20.md) | Native L2L parity and fixed-window step time | Exact prototype matched native L2L gradient digests and deterministic short-run adapters. Fixed-window steps were faster than native grouped MBR on both RTX 3060 hosts. |
-| [Moonlight MBR batch invariance](mbr-batch-invariance-rtx3060-2026-11-19.md) | Exactness and overhead of segmented expert GEMM | Segmented MBR matched native L2L gradient bits and took 43.1% longer than native grouped MBR on RTX 3060. |
-| [Moonlight MBR phase profile](mbr-phase-profile-rtx3060-2026-11-19.md) | Expert I/O and a paired timing gate | Direct expert reads dominated the synchronous profile. Packed transfer, prefetch and a warm host cache passed the timing gate on RTX 3060. |
-| [CUDA graphs for segmented expert GEMM](cuda-graphs-segmented-gemm-rtx3060-2026-11-19.md) | Segment-shape reuse in one Moonlight step | Whole-call segment shapes rarely repeated. Capture speed and exactness remain unverified in the retained evidence. |
-| [Moonlight CLI quality screen](mbr-cli-quality-rtx3070-2026-11-18.md) | Short paired training with route-preserving MBR | The RTX 3070 campaign reports a resumed fine-tune and held-out evaluation. The paired NLL evidence is unavailable. |
-| [MBR group-size sweep](mbr-group-size-rtx3060ti-2026-11-17.md) | Reuse and numerical drift across group sizes | Larger groups reduced logical expert reads and step time on RTX 3060 Ti and changed the gradients and routes. |
-| [Moonlight FP8 activation storage and paired evaluation](moonlight-fp8-activation-quality-rtx4090-2026-11-13.md) | Boundary-store footprint and a numerical gate | FP8 cut the persistent boundary store and passed the numerical gate on RTX 4090. Independent quality verification requires the paired scoring data. |
-| [DeepSeek FP8 activation pilot gate](deepseek-fp8-pilot-gate-rtx3060-2026-11-10.md) | Native BF16 fixture admission for a full-model pilot | The tiny fixture completed on RTX 3060 and exceeded the frozen relative-L2 limit. |
 | [`quant-check-performance-smoke-2026-11-10.md`](quant-check-performance-smoke-2026-11-10.md) | Functional validation of opt-in combined quality/performance reporting ([#2677](https://github.com/MakazhanAlpamys/Soup/issues/2677)) | Real Qwen FP16/NF4 on H200 and identical tiny CPU checkpoints; four CLI reports, null CPU VRAM, quality exit-code regression and full CPU suite. Not a speedup or model-quality claim |
 | [`flash-liger-h200-2026-11-10.md`](flash-liger-h200-2026-11-10.md) | Sequence/checkpointing sweep for #378; measurement, no default change | 120 timings and 32 probes on a shared H200: Liger 1.197-1.229x SDPA with 21.6-54.7% less allocated peak at feasible points; separate FA2 0.929-0.989x. Eight long-sequence checkpoint-off probe OOMs and all 40 unrun timing slots retained. |
 | [`protocol-378-h200.md`](protocol-378-h200.md) | Frozen protocol for the H200 sequence/checkpointing sweep of [#378](https://github.com/MakazhanAlpamys/Soup/issues/378), written before the timed matrix; the results are in [`flash-liger-h200-2026-11-10.md`](flash-liger-h200-2026-11-10.md) | Llama-3.1-8B, resident BF16 base with LoRA r=16 on all seven projections, batch 4, sequence 1024/2048/4096/8192 with checkpointing off and on, four arms (default SDPA, FA2, Liger, FA2+Liger), five interleaved repetitions per feasible cell, 5 warm-up and 80 measured updates. Activation probes run before timing, and a failed probe is retained rather than turned into a ratio. A second Hopper measurement, not a reproduction of the older H100 values. |
@@ -49,6 +40,14 @@ They are the evidence behind the preprint:
 | [`gate-674-quest-mixed-route.md`](gate-674-quest-mixed-route.md) | Evaluation-only confirmation of the mixed W4/A4+A16 route retained after strict W4A4 failed ([#674](https://github.com/MakazhanAlpamys/Soup/issues/674)); not training-quality or efficiency evidence | **Gate passed:** the predeclared seven-A16 rescue measured 0.086344 nat [0.080241, 0.093190] above fixed FP over 704 examples / 25,017 targets and improved native W4A4 by -0.015452 [-0.017552, -0.013528]. Three training seeds, one model, fake quantization, zero backwards/updates; FINAL256 remains untouched. |
 | [`quest-674-rtx3050-capacity.md`](quest-674-rtx3050-capacity.md) | Two bounded batch-1 capacity runs for the experimental QuEST mixed route ([#674](https://github.com/MakazhanAlpamys/Soup/issues/674)); no parity or quality claim | Both runs completed 8/8 updates on an 8 GiB RTX 3050 Laptop. Initial run: 10m41s, 59-token maximum, torch 2.14.1+cu130; follow-up: 45-token maximum, torch 2.15.0+cu132. Follow-up ran after the initial draft was reported over the requested row limit. `nvidia-smi` sampled up to 8032/8192 MiB; allocator counters remain unexplained. |
 | [`gate-674-quest-w4a4-sft.md`](gate-674-quest-w4a4-sft.md) | Experimental QuEST W4A4 SFT feasibility ([#674](https://github.com/MakazhanAlpamys/Soup/issues/674)); not an integration | **Gate failed:** 0.114 nat [0.099, 0.130] above the strongest retained FP on the same panel. One training seed, one model, fake quantization; no parity or efficiency claim. Retains failed directions, costs, source/result hashes and spent-panel history; FINAL256 remains untouched. |
+| [Exact Moonlight MBR speed and training](mbr-exact-speed-rtx3060-2026-11-20.md) | Native L2L parity and fixed-window step time | Exact prototype matched native L2L gradient digests and deterministic short-run adapters. Fixed-window steps were faster than native grouped MBR on both RTX 3060 hosts. |
+| [Moonlight MBR batch invariance](mbr-batch-invariance-rtx3060-2026-11-19.md) | Exactness and overhead of segmented expert GEMM | Segmented MBR matched native L2L gradient bits and took 43.1% longer than native grouped MBR on RTX 3060. |
+| [Moonlight MBR phase profile](mbr-phase-profile-rtx3060-2026-11-19.md) | Expert I/O and a paired timing gate | Direct expert reads dominated the synchronous profile. Packed transfer, prefetch and a warm host cache passed the timing gate on RTX 3060. |
+| [CUDA graphs for segmented expert GEMM](cuda-graphs-segmented-gemm-rtx3060-2026-11-19.md) | Segment-shape reuse in one Moonlight step | Whole-call segment shapes rarely repeated. Capture speed and exactness remain unverified in the retained evidence. |
+| [Moonlight CLI quality screen](mbr-cli-quality-rtx3070-2026-11-18.md) | Short paired training with route-preserving MBR | The RTX 3070 campaign reports a resumed fine-tune and held-out evaluation. The paired NLL evidence is unavailable. |
+| [MBR group-size sweep](mbr-group-size-rtx3060ti-2026-11-17.md) | Reuse and numerical drift across group sizes | Larger groups reduced logical expert reads and step time on RTX 3060 Ti and changed the gradients and routes. |
+| [Moonlight FP8 activation storage and paired evaluation](moonlight-fp8-activation-quality-rtx4090-2026-11-13.md) | Boundary-store footprint and a numerical gate | FP8 cut the persistent boundary store and passed the numerical gate on RTX 4090. Independent quality verification requires the paired scoring data. |
+| [DeepSeek FP8 activation pilot gate](deepseek-fp8-pilot-gate-rtx3060-2026-11-10.md) | Native BF16 fixture admission for a full-model pilot | The tiny fixture completed on RTX 3060 and exceeded the frozen relative-L2 limit. |
 | [`fast-lora-mlp-cuda-t4-2026-11-08.md`](fast-lora-mlp-cuda-t4-2026-11-08.md) | [#837](https://github.com/MakazhanAlpamys/Soup/issues/837) | Colab T4, one synthetic Llama-3.1-8B-shaped SwiGLU MLP (N=2048, d=4096, f=14336, r=64), adapters on gate/up/down, five warm-ups and 30 paired forward/backward iterations per arm and dtype. Raw saved-tensor counts plus derived activation-only accounting; one process per dtype, so timing verdict is **no measurable difference** | [`fast_lora_mlp_bench.py`](harness/fast_lora_mlp_bench.py) and [`fast_lora_mlp_report.py`](harness/fast_lora_mlp_report.py); CUDA T4 required for the measurement. CPU protocol tests require Torch only |
 | [`quest-674-postfit-development-results.md`](quest-674-postfit-development-results.md) | Best retained post-fit QuEST checkpoint against the strongest retained FP on the reused DEV704 panel ([#674](https://github.com/MakazhanAlpamys/Soup/issues/674)); descriptive after selection | **Gate failed:** Q/FP response-NLL ratio 1.038367, gap +0.078519 nat/target with paired 95% interval [+0.071493, +0.086026] over 704 examples / 25,017 targets. Preserves the checkpoint recipe and nine negative or inconclusive follow-ups; FINAL256 remains untouched. |
 | [`quest-674-development-followup.md`](quest-674-development-followup.md) | W4A16 reconstruction and native QuEST follow-ups for [#674](https://github.com/MakazhanAlpamys/Soup/issues/674) | W4A16 DEV2048 ratios 1.016327 / 1.016500; zero-margin parity still fails. Keeps all replicas, 642 audited aggregate contrasts, native strict/mixed negative results and the prospective acceptance question. No production or efficiency claim. |
