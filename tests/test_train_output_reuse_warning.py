@@ -188,7 +188,7 @@ def test_helper_warns_on_the_fresh_path(tmp_path: Path, capsys: pytest.CaptureFi
     _seed_adapter_files(tmp_path / "out" / "exp1")
     _warn_existing_output_files(_silent_cfg(tmp_path), resume=None, hf_resume=False)
     captured = capsys.readouterr()
-    assert "already has adapter_model.safetensors" in captured.out + captured.err
+    assert "alreadyhasadapter_model.safetensors" in _squash(strip_ansi(captured.out + captured.err))
 
 
 def test_only_chief_worker_warns(
