@@ -118,9 +118,8 @@ def test_split_gpu_count_outside_bounds(value, message):
         ),
         (
             {"stream_loss_chunk": 16},
-            "training.l2l cannot be combined with training.stream_loss_chunk: each builds "
-            "its own trainer or replaces how the loss is computed (the L2L loss bypasses "
-            "the chunked-loss hook), so L2L would skip it. Remove one of the two.",
+            "training.l2l_split_gpus cannot be combined with training.stream_loss_chunk: "
+            "the chunked loss has not been checked on a split window. Remove one of the two.",
         ),
     ],
 )

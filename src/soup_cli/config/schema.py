@@ -9262,12 +9262,18 @@ class SoupConfig(BaseModel):
                 raise ValueError("training.liger_components must not contain duplicate entries")
         if not (tcfg.use_liger and tcfg.stream_layers):
             return self
-        # task / backend / modality / use_cut_ce are refused earlier by main's guards
+        # task / backend / modality are refused earlier by main's guards
         # (use_liger's task gate #806, stream_layers' backend and modality gates, #1206).
         if tcfg.l2l:
             raise ValueError(
                 "training.l2l cannot be combined with training.use_liger: streamed Liger "
                 "is not wired into the L2L window step. Set use_liger=false or l2l=false."
+            )
+        if tcfg.use_cut_ce:
+            raise ValueError(
+                "training.use_cut_ce cannot be combined with training.use_liger under "
+                "training.stream_layers: streamed Liger has not been checked with the streamed "
+                "Cut Cross-Entropy loss. Set one of the two to false."
             )
         if tcfg.stream_recompute != "on":
             raise ValueError(
@@ -9406,6 +9412,11 @@ class SoupConfig(BaseModel):
         if tcfg.l2l_split_gpus > 1 and self.task != "sft":
             raise ValueError(
                 f"training.l2l_split_gpus requires task='sft'; got task={self.task!r}."
+            )
+        if tcfg.l2l_split_gpus > 1 and tcfg.stream_loss_chunk is not None:
+            raise ValueError(
+                "training.l2l_split_gpus cannot be combined with training.stream_loss_chunk: "
+                "the chunked loss has not been checked on a split window. Remove one of the two."
             )
         if tcfg.l2l_routing_oracle and tcfg.l2l_activation_codec == "fp8_e4m3":
             raise ValueError(

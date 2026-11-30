@@ -1229,10 +1229,10 @@ class StreamingSetupMixin:
             raise ValueError("training.l2l_auto_k requires a DeepSeek-V3 model")
         if split_gpus > 1:
             # A split window refuses routed experts before the tokenizer or any weight loads.
+            from soup_cli.trainer.l2l_trainer import PER_EXPERT_ARCHS
             from soup_cli.utils.l2l_split import ROUTED_EXPERTS_REFUSAL
-            from soup_cli.utils.l2l_step import MOE_ARCHS
 
-            moe = stream_arch_of(model_config) in MOE_ARCHS
+            moe = stream_arch_of(model_config) in PER_EXPERT_ARCHS
             if moe or self._stream_total_experts(model_config):
                 raise ValueError(ROUTED_EXPERTS_REFUSAL)
 
