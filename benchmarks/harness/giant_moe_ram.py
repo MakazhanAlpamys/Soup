@@ -33,6 +33,27 @@ def ram_constraint(sample):
     raise ValueError("pilot requires an actual RAM limit <=32 GiB, not process RSS alone")
 
 
+def swap_proof(samples):
+    """Why a zero swap reading means no swap: sampled zeros alone can miss a burst."""
+    if all(r.get("host_swap_total") == 0 for r in samples):
+        return "no_host_swap"
+    if all(r.get("swap_max") == 0 for r in samples):
+        return "cgroup_swap_disabled"
+    if type(samples[-1].get("swap_peak")) is int:
+        return "kernel_swap_high_water_mark"
+    return None
+
+
+def workload_contained(samples, constraint):
+    """A cgroup limit binds only a workload that was observed inside that cgroup."""
+    if not constraint["kind"].startswith("cgroup_v"):
+        return True
+    placement = [r.get("workload_in_sampled_cgroup") for r in samples]
+    return any(value is True for value in placement) and all(
+        value in (True, None) for value in placement
+    )
+
+
 def summarize_ram(samples, constraint, returncode):
     phases = sorted({row["phase"] for row in samples})
     first = samples[0].get("events", {}).get("oom_kill")
@@ -56,8 +77,12 @@ def summarize_ram(samples, constraint, returncode):
             r.get("host_total") == constraint["hard_limit_bytes"] and r.get("host_swap_total") == 0
             for r in samples
         )
+    proof = swap_proof(samples)
+    contained = workload_contained(samples, constraint)
     passed = (
         stable
+        and contained
+        and proof is not None
         and returncode == 0
         and REQUIRED_PHASES.issubset(phases)
         and events_known
@@ -77,6 +102,8 @@ def summarize_ram(samples, constraint, returncode):
         "samples": len(samples),
         "oom_kill_delta": oom_delta,
         "swap_peak_observed_bytes": swap_peak,
+        "swap_absence_proof": proof,
+        "workload_in_sampled_cgroup": contained,
         "host_oom_kill_delta": host_oom_delta,
         "max_sampled_cgroup_bytes": max(currents, default=None),
         "kernel_cgroup_peak_bytes": max(peaks, default=None),
@@ -86,15 +113,21 @@ def summarize_ram(samples, constraint, returncode):
     }
 
 
-def locate_memory_cgroup(proc):
-    """Resolve this process's controller membership against the mounted root."""
+def memory_memberships(text):
+    """Map cgroup version to the memory-controller member path in a /proc/*/cgroup file."""
     memberships = {}
-    for line in (proc / "self/cgroup").read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         hierarchy, controllers, member = line.split(":", 2)
         if "memory" in controllers.split(","):
             memberships[1] = member
         elif hierarchy == "0" and not controllers:
             memberships[2] = member
+    return memberships
+
+
+def locate_memory_cgroup(proc):
+    """Resolve this process's controller membership against the mounted root."""
+    memberships = memory_memberships((proc / "self/cgroup").read_text(encoding="utf-8"))
 
     def unescape(value):
         return re.sub(r"\\([0-7]{3})", lambda match: chr(int(match[1], 8)), value)
@@ -122,7 +155,7 @@ def locate_memory_cgroup(proc):
     return None, None
 
 
-def snapshot(phase_file, *, cgroup=None, proc=Path("/proc")):
+def snapshot(phase_file, *, cgroup=None, proc=Path("/proc"), workload_pid=None):
     if cgroup is None:
         cgroup, version = locate_memory_cgroup(proc)
     else:
@@ -191,6 +224,19 @@ def snapshot(phase_file, *, cgroup=None, proc=Path("/proc")):
         swap_peak = number("memory.swap.peak")
     if swap is None and meminfo["SwapTotal"] == 0:
         swap = 0
+    workload = None
+    if workload_pid is not None and version is not None:
+        try:
+            theirs = memory_memberships(
+                (proc / str(workload_pid) / "cgroup").read_text(encoding="utf-8")
+            )
+            ours = memory_memberships((proc / "self/cgroup").read_text(encoding="utf-8"))
+        except (FileNotFoundError, ProcessLookupError):
+            pass  # The workload exited between polls; this sample says nothing.
+        else:
+            workload = theirs.get(version) is not None and theirs.get(version) == ours.get(
+                version
+            )
     return {
         "unix": time.time(),
         "phase": phase,
@@ -208,6 +254,7 @@ def snapshot(phase_file, *, cgroup=None, proc=Path("/proc")):
         "host_swap_total": meminfo["SwapTotal"],
         "host_oom_kills": counters(proc / "vmstat").get("oom_kill"),
         "host_swap_used": meminfo["SwapTotal"] - meminfo["SwapFree"],
+        "workload_in_sampled_cgroup": workload,
         "processes": processes,
         "process_rss_bytes": sum(r["VmRSS"] for r in processes),
     }
@@ -232,7 +279,11 @@ def run(args):
         try:
             while child.poll() is None:
                 time.sleep(args.interval)
-                samples.append(snapshot(phase))
+                row = snapshot(phase, workload_pid=child.pid)
+                if child.poll() is not None:
+                    # A zombie's cgroup file no longer names its group: not evidence.
+                    row["workload_in_sampled_cgroup"] = None
+                samples.append(row)
                 record(samples[-1])
         finally:
             if child.poll() is None:

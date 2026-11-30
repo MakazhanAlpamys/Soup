@@ -230,6 +230,9 @@ def test_v2_host_namespace_resolves_membership_instead_of_host_root(tmp_path):
         "missing_phase",
         "failure",
         "limit_changed",
+        "sampled_zero_swap_only",
+        "left_cgroup",
+        "never_seen_in_cgroup",
         "none",
     ],
 )
@@ -254,6 +257,7 @@ def test_ram_fit_is_not_claimed_after_failed_or_incomplete_run(defect):
             events={"oom_kill": 0},
             process_rss_bytes=8,
             memory_max=32 * 2**30,
+            workload_in_sampled_cgroup=True,
         )
         for phase in phases
     ]
@@ -271,6 +275,15 @@ def test_ram_fit_is_not_claimed_after_failed_or_incomplete_run(defect):
         code = 1
     elif defect == "limit_changed":
         samples[-1]["memory_max"] = 64 * 2**30
+    elif defect == "sampled_zero_swap_only":
+        # Zero at every poll, but no kernel high-water mark and swap was never disabled.
+        for sample in samples:
+            sample["swap_peak"] = None
+    elif defect == "left_cgroup":
+        samples[3]["workload_in_sampled_cgroup"] = False
+    elif defect == "never_seen_in_cgroup":
+        for sample in samples:
+            sample["workload_in_sampled_cgroup"] = None
     result = summarize_ram(samples, {"kind": "cgroup_v2", "hard_limit_bytes": 32 * 2**30}, code)
     assert result["ram_32gib_constrained_pilot_passed"] is (defect == "none")
 
@@ -285,14 +298,17 @@ def test_missing_kernel_peak_is_reported_as_unavailable_instead_of_zero():
             memory_peak=None,
             swap_current=0,
             swap_peak=None,
+            swap_max=0,
             events={"oom_kill": 0},
             process_rss_bytes=8,
             memory_max=32 * 2**30,
+            workload_in_sampled_cgroup=True,
         )
         for phase in sorted(REQUIRED_PHASES)
     ]
     result = summarize_ram(samples, {"kind": "cgroup_v2", "hard_limit_bytes": 32 * 2**30}, 0)
     assert result["ram_32gib_constrained_pilot_passed"] is True
+    assert result["swap_absence_proof"] == "cgroup_swap_disabled"
     assert result["max_sampled_cgroup_bytes"] == 10
     assert result["kernel_cgroup_peak_bytes"] is None
 
@@ -401,6 +417,7 @@ def test_combined_verdict_requires_all_prospective_evidence(defect, failures):
             process_rss_bytes=8,
             memory_max=32 * 2**30,
             host_total=128 * 2**30,
+            workload_in_sampled_cgroup=True,
         )
         for i, phase in enumerate(phases)
     ]
@@ -432,3 +449,62 @@ def test_combined_verdict_requires_all_prospective_evidence(defect, failures):
     answer = acceptance_verdict(events, index, 8151, samples, 0, protocol_path, data_path)
     assert answer["acceptance_measurements_complete"] is (not failures)
     assert answer["failures"] == failures
+
+
+@pytest.mark.parametrize(
+    ("rows", "proof"),
+    [
+        ([{"host_swap_total": 0, "swap_peak": None}] * 2, "no_host_swap"),
+        ([{"host_swap_total": 1, "swap_max": 0, "swap_peak": None}] * 2, "cgroup_swap_disabled"),
+        ([{"swap_max": 0}, {"swap_max": 1, "swap_peak": 0}], "kernel_swap_high_water_mark"),
+        ([{"swap_max": 0}, {"swap_max": 1, "swap_peak": None}], None),
+        ([{"host_swap_total": 0}, {"host_swap_total": 4, "swap_current": 0}], None),
+    ],
+)
+def test_zero_swap_needs_a_proof_beyond_sampled_zeros(rows, proof):
+    from benchmarks.harness.giant_moe_ram import swap_proof
+
+    assert swap_proof(rows) == proof
+
+
+def test_physical_host_constraint_needs_no_cgroup_placement():
+    from benchmarks.harness.giant_moe_ram import workload_contained
+
+    rows = [{"workload_in_sampled_cgroup": None}]
+    assert workload_contained(rows, {"kind": "physical_host"}) is True
+    assert workload_contained(rows, {"kind": "cgroup_v2"}) is False
+
+
+@pytest.mark.parametrize(
+    ("workload", "expected"),
+    [("0::/workload/owned\n", True), ("0::/elsewhere\n", False), (None, None)],
+)
+def test_snapshot_records_whether_the_workload_is_in_the_sampled_cgroup(
+    tmp_path, workload, expected
+):
+    from benchmarks.harness.giant_moe_ram import snapshot
+
+    proc, mount = tmp_path / "proc", tmp_path / "unified"
+    (proc / "self").mkdir(parents=True)
+    owned = mount / "workload/owned"
+    owned.mkdir(parents=True)
+    for name, value in {
+        "memory.max": str(32 * 2**30),
+        "memory.current": "10",
+        "memory.swap.max": "0",
+        "memory.swap.current": "0",
+    }.items():
+        (owned / name).write_text(value, encoding="utf-8")
+    (proc / "self/cgroup").write_text("0::/workload/owned\n", encoding="utf-8")
+    (proc / "self/mountinfo").write_text(
+        f"1 0 0:1 / {mount} ro - cgroup2 cgroup rw\n", encoding="utf-8"
+    )
+    (proc / "meminfo").write_text(
+        "MemTotal: 134217728 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n", encoding="utf-8"
+    )
+    if workload is not None:
+        (proc / "4242").mkdir()
+        (proc / "4242/cgroup").write_text(workload, encoding="utf-8")
+    row = snapshot(tmp_path / "phase.txt", proc=proc, workload_pid=4242)
+    assert row["workload_in_sampled_cgroup"] is expected
+    assert snapshot(tmp_path / "phase.txt", proc=proc)["workload_in_sampled_cgroup"] is None

@@ -22,6 +22,10 @@ observed hard limit of at most 32 GiB. The Linux monitor accepts a bounded cgrou
 physical host within the pilot's RAM range with host swap disabled. It resolves the
 current process's controller against its mounts and records RAM, swap, OOM and RSS
 accounting. Keep the monitor and all measured phases in the same constrained scope.
+Every sample checks that the measured process is still in the sampled cgroup, and a
+cgroup run fails unless it was seen there and never elsewhere. A zero swap reading
+counts only with a proof that no swap happened between samples: no host swap, a cgroup
+`memory.swap.max` of 0 throughout, or the kernel's `memory.swap.peak` high-water mark.
 The measured command must write these phase names to the phase file as it runs:
 `download`, `preparation`, `training`, `evaluation_before`, `evaluation_after`,
 and `reload`.
