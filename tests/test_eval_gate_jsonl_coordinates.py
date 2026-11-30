@@ -1,7 +1,9 @@
 """#3247: a malformed judge JSONL row reports file-level line and column.
 
 The decoder is fed one row per line, so its coordinates are row-local only
-when the line ending is kept; the loader strips the line ending alone, so
+when the line ending is kept; the loader strips the line ending plus any
+surrounding Unicode whitespace (padding stripped columns back with ASCII
+spaces), so
 leading indentation and trailing spaces stay in the coordinates, which
 therefore match the physical file position the way they already do for
 malformed objects and fields.
@@ -97,7 +99,6 @@ def test_run_gate_returns_task_error_without_generation_or_judging(
 def test_syntax_error_on_an_unindented_row_keeps_column_1_based(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch: pytest.MonkeyPatch
     monkeypatch.chdir(tmp_path)
     Path("prompts.jsonl").write_text(
         json.dumps({"prompt": "valid"}) + "\n" + "{oops}\n", encoding="utf-8",
@@ -107,7 +108,7 @@ def test_syntax_error_on_an_unindented_row_keeps_column_1_based(
     assert "line 2 column 2: Expecting property name" in str(caught.value)
 
 
-def test_valid_rows_still_load_after_the_rebase(
+def test_valid_indented_rows_are_judged(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -119,12 +120,6 @@ def test_valid_rows_still_load_after_the_rebase(
     )
     from soup_cli.eval.judge import JudgeEvaluator
 
-    monkeypatch.setattr(
-        JudgeEvaluator, "_call_llm",
-        lambda self, prompt: json.dumps(
-            {"scores": {"helpfulness": 5, "accuracy": 5, "safety": 5}}
-        ),
-    )
     seen: list[str] = []
     judged: list[str] = []
     monkeypatch.setattr(
@@ -151,13 +146,16 @@ def test_row_wrapped_in_unicode_blanks_still_parses_and_keeps_columns(
     # are stripped before decoding, exactly like the base loader.
     from soup_cli.eval.judge import JudgeEvaluator
 
+    judged: list[str] = []
     monkeypatch.setattr(
         JudgeEvaluator, "_call_llm",
-        lambda self, prompt: json.dumps(
-            {"scores": {"helpfulness": 5, "accuracy": 5, "safety": 5}},
+        lambda self, prompt: judged.append(prompt) or json.dumps(
+            {"scores": {"helpfulness": 5, "accuracy": 5, "safety": 5}}
         ),
     )
-    gate._run_judge_task(task(), lambda prompt: "synthetic")
+    score = gate._run_judge_task(task(), lambda prompt: "synthetic")
+    assert len(judged) == 1, judged
+    assert score == 1.0, score
     Path("prompts.jsonl").write_text(
         "\u00a0" + '{"prompt": }' + "\u00a0\n", encoding="utf-8"
     )
