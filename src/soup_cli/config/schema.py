@@ -32,6 +32,10 @@ from soup_cli.config.deprecation import (
     warn_unconsumed_field,
 )
 
+# The packed-LoRA kernels' settings and the reasons they refuse a run live with the kernels
+# (pure Python: no torch, no Triton).
+from soup_cli.kernels.packed_lora.config import PackedLoraConfig, packed_lora_problem
+
 # Stream-buffer, read-ahead and noise-floor bounds come from a dependency-free
 # leaf that layer_stream, async_disk_source and ship_verdict re-export, so the
 # schema bound and the runtime validator's message are the same object, and the
@@ -3514,16 +3518,58 @@ class TrainingConfig(BaseModel):
             "target_parameters, Spectrum, LISA and FP8 training."
         ),
     )
+    packed_lora: Optional[PackedLoraConfig] = Field(
+        default=None,
+        description=(
+            "Triton kernels for the Qwen2 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
+            "SwiGLU, a logit-free head and loss, an int8 MLP input gradient with a "
+            "start-up check, saved activations in GPU or pinned host memory instead of "
+            "gradient checkpointing). Off by default; yaml only. task='sft' on the "
+            "transformers backend with text, quantization 4bit and lora.dropout 0; "
+            "refused with the reason beside the other kernel switches."
+        ),
+    )
     # Performance — FlashAttention
     use_flash_attn: bool = Field(
         default=False,
         description="Enable FlashAttention (auto-detects v2/v3/v4 for faster attention)",
     )
-    # Performance — Ring FlashAttention (sequence parallelism)
+    # Performance — Ring FlashAttention (sequence parallelism). Refused at
+    # config load until a trainer applies it (#2044); see _refuse_ring_attention.
     use_ring_attention: bool = Field(
         default=False,
-        description="Enable Ring FlashAttention for sequence parallelism across GPUs",
+        description=(
+            "Refused at config load (#2044): no trainer sets up Ring "
+            "FlashAttention or sequence parallelism, so a run that asked for it "
+            "would train with ordinary attention. Use rope_scaling_type with "
+            "plain LoRA to extend the context."
+        ),
     )
+
+    @field_validator("use_ring_attention")
+    @classmethod
+    def _refuse_ring_attention(cls, value: bool) -> bool:
+        """#2044 — refuse ``use_ring_attention: true`` until a trainer applies it.
+
+        The field is validated in ``commands/train.py`` (CUDA, the extra, two
+        GPUs, max_length >= 8192) and then read by no trainer, so a run that
+        passes those checks trains each rank on the full sequence under
+        ordinary attention without saying the flag was ignored. Runs after
+        pydantic's bool coercion, so every true spelling is refused. The
+        validator and the mutual-exclusion checks stay in place for a real
+        implementation.
+        """
+        if value:
+            raise ValueError(
+                "training.use_ring_attention: true is refused (#2044): no "
+                "trainer sets up Ring FlashAttention or sequence parallelism, "
+                "so the run would train with ordinary attention while each rank "
+                "holds the full sequence. To extend the context, set "
+                "training.rope_scaling_type (linear, dynamic, yarn or llama3) "
+                "and train plain LoRA; remove use_ring_attention or set it to "
+                "false."
+            )
+        return value
     # Long-context — RoPE scaling
     rope_scaling_type: Optional[
         Literal["linear", "dynamic", "yarn", "llama3"]
@@ -3858,6 +3904,32 @@ class TrainingConfig(BaseModel):
             "on every other task, whose trainers pick their own precision."
         ),
     )
+    # fp16 GradScaler starting scale. Refused outside
+    # task='sft' + backend='transformers' by SoupConfig._validate_fp16_init_scale_task.
+    fp16_init_scale: Optional[int] = Field(
+        default=None,
+        description=(
+            "Starting loss scale of the fp16 GradScaler: a power of two from 1 to 65536 "
+            "(unset keeps torch's 65536). The scaler halves on every step whose gradients "
+            "overflow and skips that step, so a model that overflows well below the default "
+            "skips its first optimizer steps; a lower start trains from the first step. "
+            "task='sft' with the transformers backend only; ignored (with a note) when the "
+            "run has no plain fp16 GradScaler (a bf16 run, or fp16 under DeepSpeed or FSDP)."
+        ),
+    )
+
+    @field_validator("fp16_init_scale")
+    @classmethod
+    def _validate_fp16_init_scale(cls, value: Optional[int]) -> Optional[int]:
+        """Power of two in [1, 65536]; bool is refused earlier by the wildcard guard."""
+        if value is None:
+            return value
+        if value < 1 or value > 65536 or value & (value - 1):
+            raise ValueError(
+                f"training.fp16_init_scale must be a power of two from 1 to 65536, got {value}"
+            )
+        return value
+
     # Live grad-accum monitoring (v0.32.0 Part B)
     grad_accum_auto_tune: bool = Field(
         default=False,
@@ -7049,6 +7121,22 @@ class SoupConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _validate_fp16_init_scale_task(self) -> "SoupConfig":
+        """``training.fp16_init_scale`` is applied by the transformers
+        SFT wrapper's ``_finish_setup`` only; elsewhere it would be accepted and never reach
+        the scaler. Refused on every other task and backend, naming both gates.
+        """
+        if self.training.fp16_init_scale is None:
+            return self
+        if self.task != "sft" or self.backend != "transformers":
+            raise ValueError(
+                "training.fp16_init_scale is applied only with task='sft' and "
+                f"backend='transformers' (got task={self.task!r}, "
+                f"backend={self.backend!r}); remove it here."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _validate_hub_supported(self) -> "SoupConfig":
         """v0.51.0 Part E — ``hub`` other than ``hf`` requires a non-mlx
         backend.
@@ -7435,6 +7523,16 @@ class SoupConfig(BaseModel):
             )
         if reason is not None:
             raise ValueError(f"training.fast_lora {reason}")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_packed_lora_supported(self) -> "SoupConfig":
+        """``training.packed_lora``: the kernels run one Qwen2 QLoRA SFT step; every other
+        setting is refused with its reason (``kernels/packed_lora/config.py``) rather than
+        left unpatched."""
+        problem = packed_lora_problem(self, self.training.packed_lora)
+        if problem is not None:
+            raise ValueError(problem)
         return self
 
     @model_validator(mode="after")
@@ -10880,7 +10978,7 @@ training:
   rope_scaling_type: dynamic
   use_flash_attn: true
   # use_liger: true       # pip install "soup-cli[liger]" for fused ops
-  # use_ring_attention: true  # Multi-GPU sequence parallelism
+  # use_ring_attention: true  # Refused (#2044): use rope_scaling_type instead
 
 output: ./output_longctx
 """,
