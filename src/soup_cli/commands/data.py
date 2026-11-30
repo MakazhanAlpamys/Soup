@@ -548,6 +548,23 @@ def _semantic_dedup(
     return report
 
 
+def _minhash_highest_threshold(lsh_class: Any, num_perm: int) -> Optional[float]:
+    """The highest threshold, in steps of 0.01, that ``lsh_class`` can band.
+
+    Probed against the installed datasketch rather than hard-coded, because
+    the limit comes from its band and row search (0.98 at 128 permutations
+    with datasketch 2.0). ``None`` when no step builds.
+    """
+    for hundredths in range(100, -1, -1):
+        candidate = hundredths / 100
+        try:
+            lsh_class(threshold=candidate, num_perm=num_perm)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
 @app.command()
 def dedup(
     path: str = typer.Argument(..., help="Path to dataset file"),
@@ -557,6 +574,9 @@ def dedup(
     ),
     threshold: float = typer.Option(
         0.8, "--threshold",
+        min=0.0,
+        max=1.0,
+        callback=refuse_nan,
         help="Similarity threshold (0.0-1.0): MinHash Jaccard by default, "
              "embedding cosine under --semantic.",
     ),
@@ -633,11 +653,31 @@ def dedup(
         )
         raise typer.Exit(1)
 
+    # MinHash LSH cannot build two or more bands for a threshold near 1.0
+    # (#3492). Build it before any row is hashed, and refuse such a value
+    # with the highest one the installed datasketch accepts.
+    num_perm = 128
+    try:
+        lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
+    except ValueError:
+        highest = _minhash_highest_threshold(MinHashLSH, num_perm)
+        accepted = (
+            f"; the highest it accepts (in steps of 0.01) is {highest:.2f}. "
+            f"Use {highest:.2f} or lower"
+            if highest is not None
+            else ". Use a lower value"
+        )
+        console.print(
+            f"--threshold {threshold} is too high for MinHash with {num_perm} "
+            f"permutations{accepted}, or --semantic --threshold 1.0 to remove "
+            "exact duplicates only.",
+            markup=False, highlight=False, emoji=False,
+        )
+        raise typer.Exit(1) from None
+
     console.print(f"[dim]Deduplicating {len(data)} rows (threshold={threshold})...[/]")
 
     # Build MinHash for each row
-    num_perm = 128
-    lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
     minhashes = []
 
     for idx, row in enumerate(data):
