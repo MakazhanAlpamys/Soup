@@ -375,6 +375,54 @@ def test_session_refuses_data_parallel(tmp_path):
             pass
 
 
+@pytest.mark.parametrize("warm_rotary", [False, True], ids=["fresh", "after-frequency-update"])
+def test_session_refuses_dynamic_rope(tmp_path, warm_rotary):
+    config = MistralConfig(**COMMON, rope_parameters={"rope_type": "dynamic", "factor": 2.0})
+    model = MistralForCausalLM(config).eval().requires_grad_(False)
+    decoder = model.model
+    original_forward = decoder.forward
+    if warm_rotary:
+        original_inv_freq = decoder.rotary_emb.inv_freq.clone()
+        inputs, mask, positions = batch()
+        with torch.no_grad():
+            model(
+                input_ids=inputs,
+                attention_mask=mask,
+                position_ids=positions + config.max_position_embeddings,
+                use_cache=False,
+            )
+        assert not torch.equal(decoder.rotary_emb.inv_freq, original_inv_freq)
+
+    with pytest.raises(ValueError) as error:
+        with frozen_prefix_session(model, cutoff=2, output_dir=tmp_path, model_revision="tiny"):
+            pytest.fail("A dynamic RoPE model entered a frozen-prefix cache session")
+
+    assert str(error.value) == (
+        "training.frozen_prefix_cache requires static RoPE. Rotary type 'dynamic' is unsupported."
+    )
+    assert decoder.forward == original_forward
+    assert not list(tmp_path.iterdir())
+
+
+def test_session_reuses_a_prefix_with_static_rope_scaling(tmp_path):
+    config = MistralConfig(**COMMON, rope_parameters={"rope_type": "linear", "factor": 2.0})
+    model = MistralForCausalLM(config).eval().requires_grad_(False)
+    inputs, mask, positions = batch()
+    kwargs = dict(input_ids=inputs, attention_mask=mask, position_ids=positions, use_cache=False)
+
+    with torch.no_grad():
+        reference = model(**kwargs).logits
+        with frozen_prefix_session(
+            model, cutoff=2, output_dir=tmp_path, model_revision="tiny"
+        ) as runner:
+            cold = model(**kwargs).logits
+            warm = model(**kwargs).logits
+
+    assert (runner.misses, runner.hits) == (1, 1)
+    torch.testing.assert_close(cold, reference, rtol=0, atol=0)
+    torch.testing.assert_close(warm, reference, rtol=0, atol=0)
+
+
 def test_session_writes_only_under_the_output_directory(tmp_path):
     model = MistralForCausalLM(MistralConfig(**COMMON)).eval().requires_grad_(False)
     inputs, mask, _ = batch()
