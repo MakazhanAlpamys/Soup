@@ -250,8 +250,6 @@ def test_block64_store_accounts_for_padding_and_restores_ragged_slots(device, re
     torch = request.getfixturevalue("cpu_float8") if device == "cpu" else _torch()
     from soup_cli.utils.activation_codec import FP8_BLOCK64
 
-    if device == "cuda" and not torch.cuda.is_available():
-        pytest.skip("CUDA is unavailable")
     budget = HostMemoryBudget(1 << 20)
     store = _store(
         budget, chunk_shape=(4, 65), mb_shapes=[(1, 3, 65), (2, 2, 65)],
