@@ -627,7 +627,12 @@ def read_control_bytes(path: str, field: str) -> bytes:
     if not os.path.lexists(path):
         raise LedgerError(f"{field} {quote_path(path)} does not exist")
     with _open_regular(path, field) as handle:
-        data = handle.read(MAX_CONTROL_FILE_BYTES + 1)
+        try:
+            data = handle.read(MAX_CONTROL_FILE_BYTES + 1)
+        except OSError as exc:
+            raise LedgerError(
+                f"{field} {quote_path(path)} cannot be read: {type(exc).__name__}: {exc}"
+            ) from exc
     if len(data) > MAX_CONTROL_FILE_BYTES:
         raise LedgerError(f"{field} {quote_path(path)} exceeds {MAX_CONTROL_FILE_BYTES} bytes")
     return data
