@@ -622,7 +622,7 @@ def _micro_batches(count: int) -> List[Any]:
 
 def _build(
     tmp_path: Any, *, dtype: str = "float32", quant: str = "none",
-    dropout: float = 0.0, shared_adapters: bool = False, **levers: Any,
+    dropout: float = 0.0, shared_adapters: bool = False, device: str = "cpu", **levers: Any,
 ) -> Any:
     pytest.importorskip("peft")
     import torch
@@ -656,7 +656,7 @@ def _build(
         }
     model, runtime = build_streamed_model(
         model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
-        lora_config=lora, device="cpu", dtype=dtype, quant=quant, buffers=2, pin=False, seed=3,
+        lora_config=lora, device=device, dtype=dtype, quant=quant, buffers=2, pin=False, seed=3,
         **levers,
     )
     with torch.no_grad():  # integer-arithmetic adapter values: every lora_B is non-zero
