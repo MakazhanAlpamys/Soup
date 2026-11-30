@@ -2525,8 +2525,8 @@ class StreamingSetupMixin:
     ) -> Any:
         """Build the trainer that runs each accumulation window as one L2L step.
 
-        ``loss`` is the task's ``WindowLoss``; ``None`` is SFT. The window length is HF's
-        accumulation count,
+        ``loss`` is the task's ``WindowLoss``; ``None`` is SFT (chunked under
+        ``stream_loss_chunk``). The window length is HF's accumulation count,
         which this builder checks against the recipe and never changes. An activation
         codec the launch has not opened is refused here as well as in
         ``resolve_l2l_recipe``, so a caller that skips the recipe cannot reach the trainer.
@@ -2552,6 +2552,8 @@ class StreamingSetupMixin:
         if split_gpus > 1:
             refuse_if_distributed_launch(split_gpus)
         refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
+        if loss is None and getattr(tcfg, "stream_loss_chunk", None) is not None:
+            loss = sft_chunked_window_loss(int(tcfg.stream_loss_chunk))
         codec = str(tcfg.l2l_activation_codec)
         if codec not in AVAILABLE_CODECS:
             raise ValueError(
@@ -2597,11 +2599,6 @@ class StreamingSetupMixin:
             dtype=getattr(torch, resolve_stream_dtype(str(self.device))),
             loss=loss,
             activation_codec=codec,
-            loss=(
-                None
-                if getattr(tcfg, "stream_loss_chunk", None) is None
-                else sft_chunked_window_loss(int(tcfg.stream_loss_chunk))
-            ),
             spill_dir=tcfg.l2l_spill_dir,
             weight_dirs=self._stream_weight_dirs,
             effective_k=effective_k,
@@ -2616,6 +2613,8 @@ class StreamingSetupMixin:
             memory_plan=memory_plan,
             host_budget=host_budget_plan.activations if memory_plan is not None else None,
             split_devices=devices,
+            split_overlap=getattr(tcfg, "l2l_split_overlap", False),
+            split_defer_read=getattr(tcfg, "l2l_split_defer_read", False),
         )
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "

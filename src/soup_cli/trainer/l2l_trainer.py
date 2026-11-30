@@ -201,6 +201,8 @@ class L2LState:
     #: The recipe's effective k (``soup_cli.utils.l2l_recipe``); None when the caller gave none.
     effective_k: Optional[int] = None
     split_devices: Tuple[str, ...] = ()
+    split_overlap: bool = False
+    split_defer_read: bool = False
     two_read_experts: bool = False
     grouped_expert_routes: bool = False
     route_preserving_mbr: bool = False
@@ -455,7 +457,7 @@ def sft_chunked_window_loss(chunk: int) -> WindowLoss:
 
 
 @contextmanager
-def _timed_capture(state: L2LState) -> Iterator[None]:
+def _timed_capture(state: L2LState, device: Any) -> Iterator[None]:
     """Add one capture, its layer loads and its wall time to the state's totals."""
     import time
 
@@ -464,8 +466,8 @@ def _timed_capture(state: L2LState) -> Iterator[None]:
     from soup_cli.utils.l2l_step import count_loads
 
     def sync() -> None:
-        if torch.cuda.is_available():
-            torch.cuda.synchronize()
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
 
     sync()
     start = time.perf_counter()
@@ -493,7 +495,7 @@ def _calls_for(state: L2LState, model: Any, ids_list: Sequence[Any]) -> List[Any
             if len(state.calls_by_shape) >= MAX_CACHED_SHAPES:
                 state.calls_by_shape.clear()
             # Only a model with dropout needs the full forward, to record the draws.
-            with _timed_capture(state):
+            with _timed_capture(state, ids.device):
                 call = capture_layer_call(model, ids, draws=state.has_dropout)
             state.calls_by_shape[shape] = call
         calls.append(call)
@@ -506,7 +508,14 @@ def _l2l_step_for(state: L2LState, model: Any, ids_list: List[Any]) -> Tuple[Any
 
     calls = _calls_for(state, model, ids_list)
     if state.stepper is None:
-        state.stepper = L2LStep(model, state.runtime, calls[0], split_devices=state.split_devices)
+        state.stepper = L2LStep(
+            model,
+            state.runtime,
+            calls[0],
+            split_devices=state.split_devices,
+            split_overlap=state.split_overlap,
+            split_defer_read=state.split_defer_read,
+        )
     return state.stepper, calls
 
 
@@ -892,6 +901,8 @@ def attach_l2l_state(
     weight_dirs: Sequence[str] = (),
     effective_k: Optional[int] = None,
     split_devices: Sequence[str] = (),
+    split_overlap: bool = False,
+    split_defer_read: bool = False,
     two_read_experts: bool = False,
     grouped_expert_routes: bool = False,
     route_preserving_mbr: bool = False,
@@ -928,6 +939,8 @@ def attach_l2l_state(
         host_budget=host_budget,
         effective_k=effective_k,
         split_devices=tuple(split_devices),
+        split_overlap=split_overlap,
+        split_defer_read=split_defer_read,
         spill_dir=spill_dir,
         weight_dirs=tuple(str(path) for path in weight_dirs),
         two_read_experts=two_read_experts,

@@ -4439,6 +4439,20 @@ class TrainingConfig(BaseModel):
             "primary GPU only."
         ),
     )
+    l2l_split_overlap: bool = Field(
+        default=False,
+        description=(
+            "BETA. Copy split L2L weights and activations on separate CUDA streams. "
+            "Can increase GPU memory use. Requires multiple GPUs in a split SFT window."
+        ),
+    )
+    l2l_split_defer_read: bool = Field(
+        default=False,
+        description=(
+            "BETA. Queue a split L2L layer's compute before asking for the next layer. "
+            "Requires multiple GPUs in a split SFT window."
+        ),
+    )
     l2l_activation_codec: Literal["none", "fp8_e4m3"] = Field(
         default="none",
         description=(
@@ -5243,6 +5257,7 @@ class TrainingConfig(BaseModel):
     @field_validator(
         "l2l", "l2l_auto_k", "l2l_two_read_experts", "l2l_grouped_expert_routes",
         "l2l_route_preserving_mbr", "l2l_mbr_split_backward", "l2l_mbr_ordered_backward",
+        "l2l_split_overlap", "l2l_split_defer_read",
         mode="before",
     )
     @classmethod
@@ -9308,6 +9323,16 @@ class SoupConfig(BaseModel):
             "l2l_mbr_split_backward": tcfg.l2l_mbr_split_backward,
             "l2l_mbr_ordered_backward": tcfg.l2l_mbr_ordered_backward,
         }
+        for name in ("l2l_split_overlap", "l2l_split_defer_read"):
+            if getattr(tcfg, name) and (
+                not tcfg.l2l
+                or tcfg.l2l_split_gpus == 1
+                or (self.task, self.backend, self.modality) != ("sft", "transformers", "text")
+            ):
+                raise ValueError(
+                    f"training.{name} requires training.l2l=true and "
+                    "training.l2l_split_gpus>1 for text SFT with backend='transformers'."
+                )
         options = {
             "l2l_spill_dir": tcfg.l2l_spill_dir is not None,
             "l2l_activation_codec": tcfg.l2l_activation_codec != "none",
