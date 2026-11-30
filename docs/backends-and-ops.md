@@ -171,8 +171,9 @@ and final `soup_run.json`; see [Recorded base identity](#recorded-base-identity)
 An imported non-HF provider keeps its existing loading behavior, records no Hub
 revision and prints an explanatory line for a remote base. Local directories
 keep the ordinary unknown-identity message; cache paths keep their unverified-hint
-message. This does not bind MLX sweeps or
-independent inference, chat, serve, merge and export consumers.
+message. Single-process native MLX `soup sweep` uses the same identity rules per
+arm. Independent inference, chat, serve, merge and export consumers resolve their
+own bases.
 
 Native MLX LoRA adapters record an existing local base directory as its absolute,
 real path in `adapter_config.json`, including when training uses a relative path
@@ -229,9 +230,14 @@ embedding matrix in-place:
   $\Delta V \times D \times \text{sizeof(dtype)}$ bytes for tied embeddings (doubled for untied models).
   For example, adding 100 tokens to a 4096-dim bf16 model takes only 800 KB of parameters.
 - **Artifacts:** Checkpoints save adapter weights in standard `adapters.safetensors` (cleaned
-  of new vocabulary weights) alongside `added_tokens.safetensors` and `added_tokens_info.json`.
-  Downstream inference (`soup infer`, `soup chat`) and merge (`soup merge`) currently refuse
-  expanded vocabulary MLX checkpoints until consumer loading is unified ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
+  of new vocabulary weights) alongside `added_tokens.safetensors`, `added_tokens_info.json`
+  and tokenizer files. `soup chat --backend mlx`, `soup infer --backend mlx` (text), and
+  `soup merge --backend mlx` can read those files for dense tied and untied Llama bases
+  trained with ordinary linear LoRA. Keep the complete adapter directory. The merged model
+  contains the enlarged embeddings and tokenizer and reloads independently of the adapter.
+  Expanded adapters remain unsupported in serve, export and evaluation.
+  Quantized bases, DoRA and adaptation of the vocabulary modules themselves are outside this
+  loading path ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
 
 #### DPO on MLX
 
@@ -1368,6 +1374,21 @@ Every arm builds the trainer `soup train` builds for the config's `task` and
 `backend`, so an arm on a `task: distill` config distills, and an arm on
 `backend: mlx` uses the MLX wrapper.
 
+The summary ranks the arms by their last validation loss when every ranked arm
+recorded one (`data.val_split` above 0, the default 0.1). It ranks by final training
+loss, as before, in two cases. One is when any ranked arm has no validation loss, or its
+last one is not a finite number. The other is when the sweep changes a `data.` setting
+such as `data.val_split` or `data.max_length`, because then each arm measures
+validation loss on different rows.
+The `data.replay` settings are the exception: replay rows go into the training split
+only, so every arm keeps the same validation rows and the ranking stays on validation
+loss.
+Failed arms and arms with no finite training loss are listed last and never ranked, as
+before. A line under the table names the metric it ranked by, and the `Best run` line
+names the table's first row. The training loss keeps falling while a run memorizes its
+data, so on training loss the arm with the most epochs tends to rank first.
+`--early-stop` still compares final training losses.
+
 
 ## Model Comparison
 
@@ -1475,6 +1496,9 @@ report receipts literally, preserving emoji aliases and backslashes. Terminal co
 and bidi marks are removed from the display only; measurement inputs and JSON reports
 keep their original values.
 Backend parsing and its diagnostic messages retain their existing behavior.
+
+If an HTTP client fails to provide status metadata, Soup can still recognize explicit
+HTTP 401 or 403 wording in the error message and show an authentication or permissions hint.
 
 Soup shows friendly error messages by default (2-3 lines with a fix suggestion). For full tracebacks:
 
@@ -1697,6 +1721,14 @@ commits if the Hub moves during a sweep; each arm's `runs` row shows which one i
 used. Each completed arm writes `soup_run.json` beside its final artifact, so a
 copied adapter retains the commit for `soup merge` and `soup export`. A sweep arm's
 training-data hash stays unknown in both its row and file.
+
+Single-process native MLX sweep arms also bind one commit per arm when the
+imported MLX-LM loader uses Hugging Face Hub. The commit covers the first RoPE
+config read and native model, weights and tokenizer loads. The configured base ID
+stays the same in the run row and `soup_run.json`. Local, cached and unknown
+identities follow the native training behavior above. If a download of a resolved
+commit fails, the arm fails with the download error. Retry when that snapshot is
+available.
 
 For a multi-process Hugging Face Transformers `soup train` launch, global rank zero
 resolves the base once and broadcasts its nullable result before trainer setup.
@@ -1965,7 +1997,12 @@ soup why run_2026_abc    # specific run id (or prefix)
 
 Detects: NaN/Inf loss, plateau (≥30 steps with <0.5% change), divergence
 (loss > 3× initial), persistent high gradient norm, learning rate outside the
-typical `[1e-6, 5e-3]` band. Pure rule-based — no model calls.
+typical `[1e-6, 5e-3]` band, and a validation loss that ended at least 5% above
+its lowest value when the lowest came at an earlier evaluation (`val_loss_rose`).
+That finding names the epoch with the lowest validation loss, the minutes the run
+spent after it, and the `training.epochs` value to try next. It does not change the
+run: the saved adapter is still the one from the end of training. Pure rule-based —
+no model calls.
 
 ### `soup tui`
 

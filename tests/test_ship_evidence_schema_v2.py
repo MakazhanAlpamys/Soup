@@ -318,6 +318,7 @@ def test_the_0_77_reader_refuses_a_v2_file_and_names_schema_version():
 def test_the_registry_adds_exactly_the_v2_fields_to_the_0_77_sets():
     assert EVIDENCE_SCHEMA_FIELDS["root"] == _OLD_FIELDS["root"] | {
         "schema_version", "judged", "task_rows",
+        "gate", "corrections", "held_out", "canary_decides",
     }
     assert EVIDENCE_SCHEMA_FIELDS["task"] == _OLD_FIELDS["task"] | {
         "rows", "truncated", "generation_failures", "reward", "paired",
@@ -337,6 +338,22 @@ def test_the_registry_adds_exactly_the_v2_fields_to_the_0_77_sets():
     assert EVIDENCE_SCHEMA_FIELDS["paired"] == {
         "n", "better", "worse", "same", "mean_difference", "ci_low", "ci_high", "confidence",
         "resamples", "seed", "underpowered",
+    }
+    # --gate loop-v2 evidence (see tests/test_ship_loop_gate_evidence.py)
+    assert EVIDENCE_SCHEMA_FIELDS["corrections"] == {
+        "fixed", "broken", "ties", "n_edits", "n_paraphrases", "p_value", "scoring", "outcome",
+        "edits",
+    }
+    assert EVIDENCE_SCHEMA_FIELDS["correction_edit"] == {
+        "edit_id", "old_hits", "new_hits", "n_paraphrases",
+    }
+    assert EVIDENCE_SCHEMA_FIELDS["held_out"] == {
+        "better", "worse", "ties", "n", "p_value", "scoring", "outcome", "style", "edits",
+    }
+    assert EVIDENCE_SCHEMA_FIELDS["held_out_edit"] == {"edit_id", "old_recall", "new_recall"}
+    assert EVIDENCE_SCHEMA_FIELDS["loop_scoring"] == {"method", "threshold", "template"}
+    assert EVIDENCE_SCHEMA_FIELDS["loop_style"] == {
+        "preferred_new", "preferred_old", "n", "p_value",
     }
 
 
