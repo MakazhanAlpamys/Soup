@@ -36,6 +36,8 @@ benchmarks/evidence/qwen14b-stream-capacity-rtx5060ti-2026-10-20/** -text
 benchmarks/evidence/resident-lora-stack-comparison-a100-2026-10-14/** -text
 benchmarks/evidence/stream-cache-placement-rtx4060ti-2026-11-04/** -text
 
+benchmarks/evidence/double-quant-prevalence-m5-2026-10-13/** -text
+benchmarks/evidence/moe-serving-scope-epyc-2026-10-09/** -text
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
 tests/fixtures/expert_shard_main_7b7697307/** -text
