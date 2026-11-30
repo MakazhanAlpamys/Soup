@@ -227,6 +227,9 @@ def test_a_mlx_sweep_preserves_each_arms_artifacts_and_tracker_paths(
         def fail_run(self, run_id, **kwargs):
             pass
 
+        def get_metrics(self, run_id):
+            return []
+
     monkeypatch.setattr("soup_cli.trainer.dispatch.build_trainer", build_trainer)
     monkeypatch.setattr(
         "soup_cli.data.loader.load_dataset", lambda *a, **kw: {"train": [{}]}
