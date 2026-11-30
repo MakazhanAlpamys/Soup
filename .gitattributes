@@ -1,6 +1,4 @@
 tests/fixtures/recipe_config_snapshots.json text eol=lf
 benchmarks/evidence/flash-liger-378-h200/*.json text eol=lf
 benchmarks/evidence/flash-liger-378-preflight/*.json text eol=lf
-
-# Source snapshots are verified byte-for-byte against their published SHA-256.
-benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/** -text
+tests/fixtures/expert_shard_main_7b7697307/** -text
