@@ -175,6 +175,13 @@ def test_energy_file_with_non_ascii_source_reads_as_utf8_under_ascii_locale(tmp_
     env["PYTHONCOERCECLOCALE"] = "0"
     env["PYTHONUTF8"] = "0"
     env["PYTHONIOENCODING"] = "utf-8"
+    # The child runs with cwd=tmp_path, so a relative "src" entry in
+    # PYTHONPATH would point at tmp_path/src. Give it the absolute path.
+    src = str(Path(__file__).resolve().parents[1] / "src")
+    entries = [src]
+    if env.get("PYTHONPATH"):
+        entries.append(env["PYTHONPATH"])
+    env["PYTHONPATH"] = os.pathsep.join(entries)
     result = subprocess.run(
         [
             sys.executable, "-m", "soup_cli", "bom", "emit",
