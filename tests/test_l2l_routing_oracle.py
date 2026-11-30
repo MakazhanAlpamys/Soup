@@ -1,4 +1,4 @@
-"""Native DeepSeek-V3 routing replay on CPU."""
+"""Native DeepSeek-V3 routing replay on CPU, with a CUDA window parity check."""
 
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -298,3 +298,52 @@ def test_trainer_reuses_oracle_on_larger_window_and_restores_gate(window, monkey
     finally:
         state.close()
     assert gate.forward == original
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(("count", "mode", "group_size"), [(2, "regular", 2), (4, "decoupled", 3)])
+def test_cuda_bf16_mbr_replay_preserves_losses_and_lora_gradients(
+    tmp_path, count, mode, group_size,
+):
+    import torch
+
+    from soup_cli.utils.l2l_activations import ActivationStore
+    from soup_cli.utils.l2l_step import L2LStep, capture_layer_call
+    from tests.test_l2l_moe import HIDDEN, LEVERS, SEQ, _build, _grads, _micro_batches
+
+    model, runtime = _build(tmp_path, dtype="bfloat16", device="cuda", **LEVERS["pool-all-levers"])
+    try:
+        batches = [ids.cuda() for ids in _micro_batches(count)]
+        calls = [capture_layer_call(model, ids) for ids in batches]
+        stepper = L2LStep(model, runtime, calls[0])
+        options = {
+            "route_preserving_mbr": True, "mbr_group_size": group_size,
+            "collect_phase_stats": True, "mbr_decoupled_subwindow": mode == "decoupled",
+        }
+
+        def run(**extra):
+            model.zero_grad(set_to_none=True)
+            store = ActivationStore(
+                n_layers=len(stepper.layers), k=len(batches), chunk_shape=(1, SEQ, HIDDEN),
+                mb_shapes=[(*ids.shape, HIDDEN) for ids in batches],
+                dtype=stepper.owner.embed_tokens.weight.dtype, device="cuda", pin=False,
+            )
+            try:
+                losses = stepper.run(batches, store, calls=calls, **options, **extra)
+            finally:
+                store.close()
+            torch.cuda.synchronize()
+            return losses, _grads(model)
+
+        expected_losses, expected_grads = run()
+        with DeepseekRoutingOracle(model, pin=False) as oracle:
+            losses, grads = run(routing_oracle=oracle)
+            assert oracle.report()["steps_completed"] == 1
+            assert stepper.routing_oracle_stats["complete"]
+        assert all(torch.equal(a, b) for a, b in zip(losses, expected_losses, strict=True))
+        assert grads.keys() == expected_grads.keys()
+        for name, want in expected_grads.items():
+            assert grads[name].device.type == "cuda"
+            assert torch.equal(grads[name], want), name
+    finally:
+        runtime.close()
