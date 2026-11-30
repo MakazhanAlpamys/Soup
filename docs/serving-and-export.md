@@ -841,6 +841,14 @@ registered but never named, so every answer came from the base model while the
 response reported the adapter's name (#1724). A full model's requests name no
 adapter.
 
+When an adapter's recorded Hugging Face commit matches the selected base and
+the adapter config has no conflicting revision, SGLang uses that commit for the
+base and runtime tokenizer. Soup still checks the adapter-local tokenizer first
+and uses the recorded commit for the base fallback. The startup output reports
+the commit or an unknown revision. ModelScope keeps its existing resolution.
+If the recorded commit cannot be loaded, startup fails without retrying at the
+current Hub revision.
+
 It also honours `--trust-remote-code` like every other backend. **This changed:**
 the SGLang runtime and its tokenizer previously loaded with `trust_remote_code`
 hardcoded on, so a model's custom repo code executed whether or not you opted in
