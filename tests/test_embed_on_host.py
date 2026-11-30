@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import re
 
 import pytest
@@ -99,11 +100,23 @@ def test_rows_logits_hooks_and_module_survive_host_placement():
     assert torch.equal(output, rows)
     assert torch.equal(model(input_ids=ids).logits, logits)
 
+    reference = copy.deepcopy(model).to(torch.float32)
     model.to(torch.float32)
     assert embedding.weight is weight
-    assert weight.dtype is torch.bfloat16
+    # A dtype conversion reaches the host embedding too, so its rows match the decoder.
+    assert weight.dtype is torch.float32
     assert weight.device.type == "cpu"
     assert model.get_output_embeddings().weight.dtype is torch.float32
+    assert torch.equal(model(input_ids=ids).logits, reference(input_ids=ids).logits)
+
+
+def test_half_conversion_follows_while_the_host_placement_holds():
+    model = _tiny_model(torch.float32)
+    model.requires_grad_(False)
+    embedding_on_host(model)
+    model.half()
+    weight = model.get_input_embeddings().weight
+    assert weight.dtype is torch.float16 and weight.device.type == "cpu"
 
 
 def test_custom_embedding_forward_is_preserved():
@@ -210,3 +223,82 @@ def test_resident_qlora_step_with_host_embedding(tmp_path, monkeypatch):
     embedding = model.get_input_embeddings()
     assert embedding.weight.is_pinned()
     assert embedding.weight.grad is None
+
+
+def _cuda_host_model():
+    model = _tiny_model(torch.bfloat16)
+    model.is_loaded_in_4bit = False
+    model.cuda().requires_grad_(False)
+    return model
+
+
+@pytest.mark.gpu
+def test_cuda_caller_trusting_model_device_still_reaches_the_decoder():
+    model = _cuda_host_model()
+    ids = torch.tensor([[1, 2, 3]], device="cuda")
+    mask = torch.ones_like(ids)
+    expected = model(input_ids=ids, attention_mask=mask).logits
+    embedding_on_host(model)
+    # model.device names the first parameter: now the host embedding.
+    assert model.device.type == "cpu"
+    host_ids = ids.to(model.device)
+    rows = model.get_input_embeddings()(host_ids)
+    assert rows.device.type == "cuda"
+    logits = model(input_ids=host_ids, attention_mask=mask.to(model.device)).logits
+    assert logits.device.type == "cuda"
+    assert torch.equal(logits, expected)
+
+
+@pytest.mark.gpu
+def test_cuda_dtype_conversion_keeps_host_rows_in_step_with_the_decoder():
+    model = _cuda_host_model()
+    reference = copy.deepcopy(model).to(torch.float32)
+    embedding_on_host(model)
+    model.to(torch.float32)
+    weight = model.get_input_embeddings().weight
+    assert weight.device.type == "cpu" and weight.is_pinned()
+    assert weight.dtype is torch.float32
+    ids = torch.tensor([[1, 2, 3]], device="cuda")
+    rows = model.get_input_embeddings()(ids)
+    assert rows.device.type == "cuda" and rows.dtype is torch.float32
+    torch.testing.assert_close(
+        model(input_ids=ids).logits, reference(input_ids=ids).logits, rtol=0, atol=0
+    )
+
+
+@pytest.mark.gpu
+def test_cuda_trainer_trains_with_the_host_embedding(tmp_path):
+    import transformers
+
+    model = _tiny_model(torch.bfloat16)
+    model.is_loaded_in_4bit = False
+    model.cuda()
+    model.get_input_embeddings().requires_grad_(False)
+    embedding_on_host(model)
+    rows = [{"input_ids": [1, 2, 3, 4 + index]} for index in range(4)]
+
+    def collate(items):
+        ids = torch.tensor([item["input_ids"] for item in items])
+        return {"input_ids": ids, "attention_mask": torch.ones_like(ids), "labels": ids}
+
+    trainer = transformers.Trainer(
+        model=model,
+        args=transformers.TrainingArguments(
+            output_dir=str(tmp_path),
+            per_device_train_batch_size=2,
+            max_steps=2,
+            learning_rate=1e-3,
+            logging_steps=1,
+            save_strategy="no",
+            report_to=[],
+            disable_tqdm=True,
+        ),
+        train_dataset=rows,
+        data_collator=collate,
+    )
+    trainer.train()
+    losses = [entry["loss"] for entry in trainer.state.log_history if "loss" in entry]
+    assert len(losses) == 2 and all(torch.isfinite(torch.tensor(losses)))
+    embedding = model.get_input_embeddings()
+    assert embedding.weight.device.type == "cpu" and embedding.weight.is_pinned()
+    assert model.lm_head.weight.device.type == "cuda"

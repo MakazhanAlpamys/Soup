@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import weakref
 from functools import wraps
 from inspect import signature
 from typing import Any
@@ -52,6 +53,17 @@ def embedding_on_host(model: Any) -> int:
         embedding.cpu()  # Also move buffers used by embedding subclasses.
 
     warned = False
+    owner = weakref.ref(model)
+
+    def compute_device(fallback: Any) -> Any:
+        # The decoder's device. model.device names the first parameter, which is now
+        # this host embedding, so a caller that trusts it sends CPU tensors.
+        current = owner()
+        if current is not None:
+            for param in current.parameters():
+                if param.device.type != "cpu":
+                    return param.device
+        return fallback
 
     @wraps(lookup)
     def forward(*args: Any, **kwargs: Any) -> Any:
@@ -61,24 +73,46 @@ def embedding_on_host(model: Any) -> int:
             console.print(f"[yellow]Host input embedding moved to {device}[/]")
             warned = True
         ids = args[0] if args else kwargs[input_name]
-        if ids.device == device:
+        target = ids.device if ids.device.type != "cpu" else compute_device(ids.device)
+        if ids.device == device == target:
             return lookup(*args, **kwargs)
         local_ids = ids.to(device)
         if args:
             rows = lookup(local_ids, *args[1:], **kwargs)
         else:
             rows = lookup(**{**kwargs, input_name: local_ids})
-        if device.type == "cpu" and ids.is_cuda:
+        if device.type == "cpu" and target.type == "cuda":
             rows = rows.pin_memory()
-        return rows.to(ids.device, non_blocking=True)
+        return rows.to(target, non_blocking=True)
+
+    def inputs_to_compute_device(module: Any, args: tuple, kwargs: dict) -> Any:
+        target = compute_device(None)
+        if target is None:
+            return None
+
+        def move(value: Any) -> Any:
+            if isinstance(value, torch.Tensor) and value.device.type == "cpu":
+                return value.to(target, non_blocking=True)
+            return value
+
+        return tuple(move(value) for value in args), {
+            key: move(value) for key, value in kwargs.items()
+        }
 
     def keep_on_host(fn: Any, recurse: bool = True) -> Any:
-        # Parent Module.to() and .cuda() use _apply to move parameters and buffers.
+        # Parent Module.to(), .cuda(), .half() reach here through _apply. Follow a dtype
+        # change so the rows match the converted decoder; never follow a device change.
+        weight = embedding.weight
+        converted = fn(torch.empty(0, dtype=weight.dtype)).dtype
+        if converted != weight.dtype:
+            host = weight.detach().to(converted)
+            weight.data = host.pin_memory() if weight.is_pinned() else host
         return embedding
 
     embedding.forward = forward
     embedding._apply = keep_on_host
     embedding._soup_embed_on_host = True
+    model.register_forward_pre_hook(inputs_to_compute_device, with_kwargs=True)
     if freed:
         torch.cuda.empty_cache()
     return freed
