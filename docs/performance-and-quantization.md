@@ -1529,6 +1529,7 @@ training:
 |-----|---------|---------|
 | `l2l` | `false` | Layer-major step. Needs `stream_layers: true` and `task: sft` or `task: dpo` on the transformers text path. A bool only (`1` and `yes` are refused). |
 | `l2l_spill_dir` | `null` | Where activations that do not fit the host-RAM budget are spilled. Default: `_l2l_spill` in the run's output directory. |
+| `l2l_split_gpus` | `1` | Number of visible CUDA devices sharing one dense SFT window in one process (1–8). |
 | `l2l_activation_codec` | `none` | How activations are stored between layers. Only `none` launches. |
 | `l2l_auto_k` | `false` | Pick the largest accumulation window that fits host RAM, up to `gradient_accumulation_steps`. Requires DeepSeek-V3 per-expert streaming and a fixed batch size. |
 | `l2l_two_read_experts` | `false` | Experimental. Replay routing during recompute. |
@@ -1581,6 +1582,18 @@ L2L using the same GEMM on the same GPU and software stack. Set
 `torch.use_deterministic_algorithms(True)` for the rest of the model.
 
 - **Scope.** Llama and Mistral models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU, bf16 or fp32 (not fp16: the step runs backward itself, so the grad scaler would never see the loss). A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`. With `stream_loss_chunk` (task `sft`) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; `use_cut_ce` is refused beside `l2l`.
+- **Split a window.** Set `l2l_split_gpus: 2` and make two CUDA devices visible to
+  `soup train`. Leave out `--gpus` and start one process. Each layer is read into the
+  primary GPU's pool and copied to the other GPU, and the GPUs run alternating
+  micro-batches. The primary runs the embedding and loss and receives the adapter
+  gradients for one optimizer update. Each GPU takes whole micro-batches, so
+  `l2l_split_gpus` may not exceed `gradient_accumulation_steps` (refused at config load),
+  and a short last window uses fewer GPUs. Each participating GPU needs room for a decoder
+  layer and its share of the compute. The VRAM pre-flight and its measured probe run on
+  the primary GPU only: a secondary GPU's capacity is not checked before the first
+  window, so check it yourself. Split windows require `lora.dropout: 0`, zero model
+  dropout and a frozen embedding. Routed experts, reference passes and frozen-prefix
+  caching are refused.
 - **Automatic window.** For DeepSeek-V3 per-expert SFT on CPU FP32 or CUDA BF16, set
   `l2l_auto_k: true` and leave `l2l_spill_dir` unset. Soup measures host RAM after the weight
   buffers are live and reserves a RAM-only window for activations and routing. Startup fails if

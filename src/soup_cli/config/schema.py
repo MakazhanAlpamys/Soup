@@ -4411,9 +4411,9 @@ class TrainingConfig(BaseModel):
             "k micro-batches, then the optimizer takes one step on the adapters. k is "
             "gradient_accumulation_steps by default. Needs stream_layers=true and a Llama, "
             "Mistral or (with stream_expert_layout='per_expert') DeepSeek-V3-family "
-            "model on a single GPU; a MoE model with the fused expert layout is "
-            "refused. k=1 behaves like plain streaming. A bool only: 1 or 'yes' is "
-            "refused."
+            "model. Runs on one GPU unless l2l_split_gpus is set; a MoE model with the "
+            "fused expert layout is refused. k=1 behaves like plain streaming. A bool only: "
+            "1 or 'yes' is refused."
         ),
     )
     l2l_spill_dir: Optional[str] = Field(
@@ -4425,6 +4425,18 @@ class TrainingConfig(BaseModel):
             "(realpath, so symlinks and Windows short names cannot step outside), and "
             "is refused at launch on RAM-backed, overlay and network filesystems and on "
             "a drive without room. Only valid with training.l2l=true."
+        ),
+    )
+    l2l_split_gpus: int = Field(
+        default=1,
+        ge=1,
+        le=8,
+        description=(
+            "BETA. Split a dense SFT L2L window across this many visible CUDA devices in "
+            "one process. Values above 1 require training.l2l=true and zero dropout, and "
+            "at most gradient_accumulation_steps (one device per micro-batch; a short last "
+            "window uses fewer). Launch without --gpus. The VRAM pre-flight measures the "
+            "primary GPU only."
         ),
     )
     l2l_activation_codec: Literal["none", "fp8_e4m3"] = Field(
@@ -9303,6 +9315,7 @@ class SoupConfig(BaseModel):
             "l2l_two_read_experts": tcfg.l2l_two_read_experts,
             "l2l_grouped_expert_routes": tcfg.l2l_grouped_expert_routes,
             **mbr_options,
+            "l2l_split_gpus": tcfg.l2l_split_gpus != 1,
         }
         if not tcfg.l2l:
             for name, is_set in options.items():
@@ -9348,6 +9361,10 @@ class SoupConfig(BaseModel):
                     raise ValueError(
                         f"training.{name} requires training.l2l_route_preserving_mbr=true"
                     )
+        if tcfg.l2l_split_gpus > 1 and self.task != "sft":
+            raise ValueError(
+                f"training.l2l_split_gpus requires task='sft'; got task={self.task!r}."
+            )
         if self.task not in L2L_SUPPORTED_TASKS:
             raise ValueError(
                 f"training.l2l supports task in {list(L2L_SUPPORTED_TASKS)}; "
@@ -9359,6 +9376,17 @@ class SoupConfig(BaseModel):
             raise ValueError(
                 "training.l2l requires backend='transformers' and modality='text'; "
                 f"got backend={self.backend!r}, modality={self.modality!r}."
+            )
+        if tcfg.l2l_split_gpus > 1 and tcfg.lora.dropout:
+            raise ValueError("training.l2l_split_gpus requires training.lora.dropout=0 for SFT.")
+        if tcfg.l2l_split_gpus > tcfg.gradient_accumulation_steps:
+            # Devices take whole micro-batches, so a window of k uses at most k of them.
+            raise ValueError(
+                f"training.l2l_split_gpus={tcfg.l2l_split_gpus} needs at least that many "
+                "micro-batches per window: an L2L window runs "
+                f"training.gradient_accumulation_steps={tcfg.gradient_accumulation_steps}, "
+                "one device per micro-batch. Raise gradient_accumulation_steps or lower "
+                "l2l_split_gpus."
             )
         own_trainer = [
             name

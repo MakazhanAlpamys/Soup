@@ -944,6 +944,25 @@ visible GPU through `torch.nn.DataParallel`, `output_router_logits` and `output_
 when training starts. The resident cache also refuses decoder calls with KV caching. For an
 OLMoE model set `training.moe_aux_loss_coeff: 0`, because the cached prefix has no router logits.
 
+#### Layer streaming and L2L
+
+With `training.stream_layers: true`, set `training.frozen_prefix_cache: true` and choose layers
+with `training.lora_layers`. A progressive policy starts caching when it freezes a decoder prefix.
+When the cutoff rises, a row can resume at its earlier cutoff and run the newly frozen layers.
+The streamed cache supports Llama, Mistral, Qwen2, Qwen3 and Qwen3.5. L2L uses its existing
+architecture and SFT input limits.
+
+The streamed cache keeps rows in host RAM for one run. `training.frozen_prefix_cache_gib`
+sets its ceiling, 8 GiB by default, further capped at one quarter of the available host RAM when
+measurable. At the limit, new rows are computed as usual. Evaluation and calls with a KV cache
+run the full decoder.
+Ordinary streaming resumes a batch when its rows share a cached cutoff. L2L can resume each
+micro-batch separately. The training summary and `lora_layers.json` record cache activity.
+
+Use frozen input embeddings, zero LoRA and attention dropout, and a fixed or progressively
+growing frozen prefix. Packing, multipack, prefix trees, LISA resampling and L2L reference passes
+are incompatible with the streamed cache.
+
 ## LISA — Layerwise Importance Sampling (v0.71.34)
 
 LISA (Layerwise Importance Sampled AdamW, [arXiv:2403.17919](https://arxiv.org/abs/2403.17919)) targets full-fine-tuning quality at LoRA-like memory. **Measured at 7B+, it delivers the first half and not the second** — see [what it actually costs](#what-lisa-actually-costs-measured-at-3b-and-8b) below before choosing it over LoRA. Instead of picking layers once (that's Spectrum's static `unfrozen_parameters`), LISA re-samples a small random set of decoder layers **every N steps** and freezes the rest; the input embeddings, the LM head, and the final norm stay trainable throughout by default (set `lisa_train_embeddings: false` to freeze that group too — see [the memory trade-off](#reclaiming-the-always-on-overhead-lisa_train_embeddings) below).

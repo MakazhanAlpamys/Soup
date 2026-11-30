@@ -699,13 +699,19 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         # Auto-k resolves its recipe once the fixed streaming allocations are live.
         self._l2l_recipe = None
         if tcfg.l2l:
-            from soup_cli.trainer.stream_setup import _distributed_launch
+            from soup_cli.trainer.stream_setup import (
+                _distributed_launch,
+                refuse_if_distributed_launch,
+            )
             from soup_cli.utils.l2l_recipe import (
                 refuse_distributed_l2l,
                 resolve_l2l_recipe,
                 validate_l2l_options,
             )
 
+            split_gpus = getattr(tcfg, "l2l_split_gpus", 1)
+            if split_gpus > 1:
+                refuse_if_distributed_launch(split_gpus)
             refuse_distributed_l2l(
                 _distributed_launch() or bool(getattr(self, "_distributed_stream", False))
             )
