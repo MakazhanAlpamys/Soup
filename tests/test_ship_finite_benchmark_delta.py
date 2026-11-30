@@ -85,7 +85,10 @@ def test_the_mcp_tool_refuses_an_overflowing_delta(base, tuned):
         Path("ev.json").write_text(json.dumps(_evidence(base, tuned)), encoding="utf-8")
         with pytest.raises(McpToolError) as exc_info:
             tool_ship_evidence({"evidence": "ev.json"})
-    assert "must be finite" in str(exc_info.value)
+    message = str(exc_info.value)
+    assert "must be finite" in message
+    # the MCP error is path- and input-free: the benchmark name from the file stays redacted
+    assert "sample" not in message
 
 
 @pytest.mark.parametrize(
