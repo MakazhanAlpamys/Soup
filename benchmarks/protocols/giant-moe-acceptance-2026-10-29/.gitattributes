@@ -1,0 +1,2 @@
+*.json text eol=lf
+evaluation-data.json -text

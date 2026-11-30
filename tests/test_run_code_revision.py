@@ -61,6 +61,8 @@ def git_processes(monkeypatch, tmp_path):
 
     calls = []
     monkeypatch.setattr(code_revision, "find_tool", lambda name: str(tmp_path / "git"))
+    # The fake processes answer at once; a stalled runner must not spend the 2 s probe budget.
+    monkeypatch.setattr(code_revision, "_PROBE_TIMEOUT_SECONDS", 60.0)
 
     def install(outputs):
         results = iter(outputs)
