@@ -385,6 +385,7 @@ def synthesise_forge_rows(
     uncertainty_threshold: float = 0.0,
     max_chunk_chars: int = 1000,
     stats: Optional[ForgeJudgeStats] = None,
+    oversized_docs: Optional[List[str]] = None,
 ) -> List[ForgeRow]:
     """Run the pipeline: chunk → judge → active-prune → ForgeRow rows.
 
@@ -420,7 +421,19 @@ def synthesise_forge_rows(
             continue
         try:
             chunks = chunk_document(text, max_chunk_chars=max_chunk_chars)
-        except (TypeError, ValueError) as exc:
+        except ValueError as exc:
+            if oversized_docs is not None and "text exceeds" in str(exc):
+                # #3531 — name each dropped document instead of hiding it at DEBUG.
+                _LOG.warning(
+                    "skipped %s: document exceeds the %d char limit",
+                    doc_path,
+                    _MAX_DOC_CHARS,
+                )
+                oversized_docs.append(doc_path)
+                continue
+            _LOG.debug("chunk failed for %s: %s", doc_path, exc)
+            continue
+        except TypeError as exc:
             _LOG.debug("chunk failed for %s: %s", doc_path, exc)
             continue
 

@@ -208,6 +208,7 @@ def forge(
         raise typer.Exit(1) from exc
 
     judge_stats = ForgeJudgeStats()
+    oversized_docs: list[str] = []
     rows = synthesise_forge_rows(
         doc_paths,
         task=plan.task,
@@ -217,7 +218,17 @@ def forge(
         uncertainty_threshold=plan.uncertainty_threshold,
         max_chunk_chars=max_chunk_chars,
         stats=judge_stats,
+        oversized_docs=oversized_docs,
     )
+
+    for skipped_path in oversized_docs:
+        console.print(
+            Text.assemble(
+                ("Skipped ", "yellow"),
+                (strip_control(skipped_path), "yellow"),
+                (": document exceeds the 4 MiB limit.", "yellow"),
+            )
+        )
 
     failure_summary = ""
     if judge_stats.failures:
@@ -243,9 +254,15 @@ def forge(
         raise typer.Exit(1)
 
     if not rows:
+        skipped_note = (
+            f" {len(oversized_docs)} document(s) were skipped for exceeding the "
+            "4 MiB limit."
+            if oversized_docs
+            else ""
+        )
         console.print(
-            "[yellow]No rows produced.[/] Try a lower --uncertainty-threshold "
-            "or check your --docs directory."
+            f"[yellow]No rows produced.{skipped_note}[/] Try a lower "
+            "--uncertainty-threshold or check your --docs directory."
         )
         raise typer.Exit(1)
 

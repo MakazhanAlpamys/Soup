@@ -544,6 +544,29 @@ def test_synthesise_forge_rows_judge_failure_swallowed(tmp_path):
     assert rows == [] or all(r.task == "sft" for r in rows)
 
 
+def test_synthesise_forge_rows_names_oversized_doc(tmp_path):
+    from soup_cli.utils.data_forge import _MAX_DOC_CHARS, synthesise_forge_rows
+
+    small = tmp_path / "small.txt"
+    small.write_text("alpha beta gamma", encoding="utf-8")
+    large = tmp_path / "large.txt"
+    large.write_text("x" * (_MAX_DOC_CHARS + 10), encoding="utf-8")
+
+    oversized: list = []
+    rows = synthesise_forge_rows(
+        [str(large), str(small)],
+        task="sft",
+        target_rows=5,
+        judge=_fake_judge,
+        teacher="fake",
+        oversized_docs=oversized,
+    )
+    # The oversized document is named, and only the small one yields rows.
+    assert oversized == [str(large)]
+    assert rows
+    assert all(r.provenance.source_doc.endswith("small.txt") for r in rows)
+
+
 # ---------------------------------------------------------------------------
 # write_forge_dataset + write_provenance
 # ---------------------------------------------------------------------------
@@ -711,6 +734,55 @@ def test_data_forge_cli_happy(tmp_path, monkeypatch):
     assert result.exit_code == 0, (result.output, repr(result.exception))
     assert Path("forge.jsonl").is_file()
     assert Path("forge_provenance.json").is_file()
+
+
+def test_data_forge_cli_names_oversized_doc(tmp_path, monkeypatch):
+    runner = CliRunner()
+    monkeypatch.chdir(tmp_path)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "small.txt").write_text("alpha beta gamma", encoding="utf-8")
+    (docs / "large.txt").write_text("x" * (4 * 1024 * 1024 + 10), encoding="utf-8")
+
+    result = runner.invoke(
+        _make_app(),
+        [
+            "data", "forge",
+            "--docs", str(docs),
+            "--task", "sft",
+            "--target-rows", "4",
+            "--output", "forge.jsonl",
+            "--provenance", "forge_provenance.json",
+        ],
+    )
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    # The large document is named in the output with the limit.
+    assert "large.txt" in result.output
+    assert "4 MiB" in result.output
+    assert Path("forge.jsonl").is_file()
+
+
+def test_data_forge_cli_all_docs_oversized_fails(tmp_path, monkeypatch):
+    runner = CliRunner()
+    monkeypatch.chdir(tmp_path)
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "large.txt").write_text("x" * (4 * 1024 * 1024 + 10), encoding="utf-8")
+
+    result = runner.invoke(
+        _make_app(),
+        [
+            "data", "forge",
+            "--docs", str(docs),
+            "--task", "sft",
+            "--target-rows", "4",
+        ],
+    )
+    # A run whose documents were all skipped is not a normal success.
+    assert result.exit_code != 0
+    assert "large.txt" in result.output
+    assert "4 MiB" in result.output
+    assert "No rows produced" in result.output
 
 
 def test_data_forge_cli_unknown_task(tmp_path, monkeypatch):
