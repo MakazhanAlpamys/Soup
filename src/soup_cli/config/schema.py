@@ -9239,6 +9239,13 @@ class SoupConfig(BaseModel):
                 "reference forward draws NEFTune noise between the policy forwards, an "
                 "order the layer-major walk does not reproduce."
             )
+        if tcfg.stream_expert_layout == "per_expert":
+            raise ValueError(
+                "training.l2l with task='dpo' does not support "
+                "training.stream_expert_layout='per_expert': the routed-expert window is "
+                "checked for task='sft' only. Set stream_expert_layout to 'fused' or "
+                "training.l2l to false."
+            )
 
     @model_validator(mode="after")
     def _validate_streaming_liger(self) -> "SoupConfig":

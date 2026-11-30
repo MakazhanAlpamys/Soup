@@ -760,6 +760,11 @@ _NEFTUNE = (
     "forward draws NEFTune noise between the policy forwards, an order the layer-major walk "
     "does not reproduce."
 )
+_ROUTED_EXPERTS = (
+    "training.l2l with task='dpo' does not support training.stream_expert_layout='per_expert': "
+    "the routed-expert window is checked for task='sft' only. Set stream_expert_layout to "
+    "'fused' or training.l2l to false."
+)
 
 
 @pytest.mark.parametrize(
@@ -770,6 +775,7 @@ _NEFTUNE = (
         ({"dpo_beta_end": 0.05}, _BETA_FIXED),
         ({"dpo_ref_regen_epochs": 1}, _REF_FIXED),
         ({"neftune_alpha": 5.0}, _NEFTUNE),
+        ({"stream_expert_layout": "per_expert"}, _ROUTED_EXPERTS),
     ],
 )
 def test_the_schema_refuses_what_changes_the_reference_between_steps(extra, message):
@@ -863,7 +869,7 @@ def test_fp8_is_refused_by_the_dpo_wrapper_before_the_model_load(monkeypatch):
 
 def test_auto_k_is_refused_by_the_dpo_wrapper_before_the_model_load(monkeypatch):
     wrapper = _launch_wrapper(monkeypatch, l2l_auto_k=True)
-    with pytest.raises(ValueError, match="l2l_auto_k is not available yet for this model"):
+    with pytest.raises(ValueError, match="l2l_auto_k requires DeepSeek-V3 per_expert streaming"):
         wrapper.setup({})
 
 

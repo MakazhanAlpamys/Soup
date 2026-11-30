@@ -542,7 +542,10 @@ def test_decoupled_backward_requires_a_positive_integer_subwindow(window, size) 
     ("setting", "value", "error"),
     [
         ("expert_gemm", "batch_invariant", "requires native expert GEMM"),
-        ("group_compute", object(), "does not support grouped expert compute"),
+        (
+            "group_compute", SimpleNamespace(close=lambda: None),
+            "does not support grouped expert compute",
+        ),
     ],
 )
 def test_decoupled_backward_refuses_non_native_expert_compute(
