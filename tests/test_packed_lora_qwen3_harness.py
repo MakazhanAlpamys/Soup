@@ -10,6 +10,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import strip_ansi
+
 _HARNESS = Path(__file__).resolve().parents[1] / "benchmarks" / "harness"
 
 
@@ -128,5 +130,5 @@ class TestTheArmsTable:
         assert by_name["packed"]["tokens_per_s"] == pytest.approx(2 * by_name["plain"][
             "tokens_per_s"])
         assert evidence["base_heldout_loss"] == 2.2
-        text = capsys.readouterr().out
+        text = " ".join(strip_ansi(capsys.readouterr().out).split())
         assert "| packed |" in text and "base model, held-out loss: 2.2000" in text
