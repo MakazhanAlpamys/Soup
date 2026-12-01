@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import pytest
@@ -384,6 +385,24 @@ def _worker(rank, directory, case):
         distributed.destroy_process_group()
 
 
+def _run_and_leave(function, *args):
+    """Run ``function`` and end the process without interpreter finalization.
+
+    On macOS a worker that had finished its case could hang in the garbage
+    collection of the interpreter shutdown, after its process group was gone
+    (Soup #3539). The outcome of the case is known by then.
+    """
+    code = 0
+    try:
+        function(*args)
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def _abort_hung_worker(process):
     """Ask a hung worker to dump its Python traceback before it is killed.
 
@@ -461,6 +480,31 @@ def _run_workers(tmp_path, case):
         for rank in range(len(processes))
     ]
     pytest.fail("\n".join([failure, *logs]))
+
+
+@pytest.mark.parametrize("body,code,text", [
+    ("print('finished')", 0, "finished"),
+    ("raise AssertionError('case failed')", 1, "AssertionError: case failed"),
+])
+def test_worker_leaves_without_interpreter_finalization(body, code, text):
+    script = f"""
+import atexit
+import time
+from test_rl_checkpoint_distributed import _run_and_leave
+
+atexit.register(time.sleep, 60)
+
+def case():
+    {body}
+
+_run_and_leave(case)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=45,
+        encoding="utf-8", errors="replace", cwd=Path(__file__).parent,
+    )
+    assert result.returncode == code, (result.stdout, result.stderr)
+    assert text in result.stdout + result.stderr
 
 
 def test_callback_setup_failure_is_reported_while_peer_is_running(tmp_path, monkeypatch):
@@ -735,4 +779,4 @@ if __name__ == "__main__":
     # Dump the Python traceback if the watchdog aborts a hung worker
     # (Soup #3539): the timeout used to SIGKILL the worker silently.
     faulthandler.enable(all_threads=True)
-    _worker(int(sys.argv[1]), sys.argv[2], sys.argv[3])
+    _run_and_leave(_worker, int(sys.argv[1]), sys.argv[2], sys.argv[3])
