@@ -350,7 +350,11 @@ def register(app: typer.Typer, console: Console) -> None:
 
         # --- Summary panel (table format only) ---
         if fmt == "table":
-            if result.passed:
+            if result.stub:
+                summary = (
+                    "[red]EXPORT CHECK FAILED[/] — Stub generators cannot verify export fidelity."
+                )
+            elif result.passed:
                 summary = "[green]EXPORT CHECK PASSED[/] — adapter delta preserved."
             elif result.active_prompt_count == 0:
                 summary = (
