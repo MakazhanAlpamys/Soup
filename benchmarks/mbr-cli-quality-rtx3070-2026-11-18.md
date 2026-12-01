@@ -8,7 +8,7 @@ Measured by @Artix6034 on 2026-11-18.
 
 One RTX 3070 with 8 GiB VRAM, a Linux container with an approximately 42.5 GiB memory limit, and PyTorch 2.11.0+cu130. The model was Moonlight-16B-A3B with per-expert NF4 weights and BF16 computation. The CLI quality record does not specify the checkpoint revision, physical host RAM, kernel, driver or other package versions. The integration report also describes a separate RTX 3060 Ti Linux smoke and a Windows CPU audit.
 
-The preparation and evaluator scripts live at the evidence commit. The original CLI launch arguments, run configuration and exact evaluator snapshot were kept with the run archives.
+The preparation and evaluator scripts are not published with this record. The original CLI launch arguments, run configuration and exact evaluator snapshot were kept with the run archives.
 
 ```text
 benchmarks/harness/p3_prepare_fresh_metamath_eval.py
@@ -31,4 +31,6 @@ The control used L2L with two-read experts. The candidate also enabled MBR. Both
 
 The screen used one seed, short training and length-filtered examples from the same corpus, with no predeclared non-inferiority margin. The refreshed split narrows exact question overlap while leaving possible semantic overlap. The resumed run extends the earlier checkpoint screen. The fresh split supplements the earlier held-out set, and the earlier manual generation screen used different adapters. Later window and hook fixes have no matching quality rerun. The post-fix Linux smoke superseded the earlier integration smoke for that fix, and a clean post-fix full Windows suite remained unverified.
 
-Evidence: benchmarks/evidence/mbr-cli-quality-rtx3070-2026-11-18/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/mbr-cli-quality-rtx3070-2026-11-18/
+
+The one source file listed in its `SOURCES.md` is not published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

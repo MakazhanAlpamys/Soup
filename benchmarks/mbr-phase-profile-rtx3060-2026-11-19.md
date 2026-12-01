@@ -8,7 +8,7 @@ Measured by @M1kado0 on 2026-11-19.
 
 One RTX 3060 with 12,288 MiB VRAM, an AMD EPYC 7402 and 270,106,738,688 bytes of host RAM. The host receipt records Linux 5.15.0-190-generic, driver 610.57.04, CUDA runtime 13.0.96, cuBLAS 13.1.1.3, bitsandbytes 0.50.2 and Accelerate 1.15.0. It does not list a Python or PyTorch version. Moonlight-16B-A3B used BF16 compute and a per-expert NF4 cache. The window was 8 × 64 tokens, with a group of eight for the pending `training.l2l_route_preserving_mbr` mode.
 
-The harnesses live at the evidence commit.
+The harnesses are not published with this record.
 
 ```bash
 python benchmarks/harness/p72_prepare_moonlight_cache.py --root /workspace/p3-baseline
@@ -46,4 +46,6 @@ All 20 gated processes passed the required suspend and power checks and produced
 
 The warmed cache held the full Moonlight expert set. The result is bounded to that working set, host, model and window. The container could not attribute foreign reads to a block device. The individual transfer and cache series lacked the full validity and gradient checks of the combined gate. The corrected profiler superseded an earlier profile that dropped autograd worker-thread frames.
 
-Evidence: benchmarks/evidence/mbr-phase-profile-rtx3060-2026-11-19/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/mbr-phase-profile-rtx3060-2026-11-19/
+
+1 of the 4 source files listed in its `SOURCES.md` is published there. The measurement code is not published with this record.

@@ -8,7 +8,7 @@ Measured by @Batyrkhantzy111 on 2026-11-12 and 2026-11-13.
 
 RTX 4090 on Linux for training and final scoring, 24,564 MiB VRAM, driver 595.99.02, and approximately 60.2 GiB cgroup memory on the training host. The training runbook gives Python 3.12.3, PyTorch 2.11.0+cu130, CUDA 13.0, Transformers 5.19.0, PEFT 0.21.2, bitsandbytes 0.50.2, Accelerate 1.15.0 and safetensors 0.8.0. Physical host RAM and the kernel release are unreported in the bound training receipt. Moonlight-16B-A3B revision `476b36a473d4467f94469414bef6cee75c9c8172` used a per-expert NF4 cache without double quantization, BF16 compute and the same initial LoRA adapter in both arms.
 
-The runbook, training script and final evaluation launcher live at the evidence commit.
+The runbook, training script and final evaluation launcher are not published with this record.
 
 ```text
 benchmarks/p3-moonlight-quality-runbook.md
@@ -37,4 +37,6 @@ The committed final scoring summary records a non-inferiority decision. The pair
 
 Persistent boundary storage excludes other allocations, including the separate route replay buffer. The BF16 resource block at sequence length 1,024 was void. End-to-end performance, total activation memory and uncertainty across training seeds remain unestablished. The final piecewise evaluator superseded an interrupted evaluation and an attempt stopped before scoring. Its source ledger distinguishes reused scored pieces from the pieces completed in the final run.
 
-Evidence: benchmarks/evidence/moonlight-fp8-activation-quality-rtx4090-2026-11-13/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/moonlight-fp8-activation-quality-rtx4090-2026-11-13/
+
+3 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

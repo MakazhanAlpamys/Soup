@@ -8,7 +8,7 @@ Measured by @M1kado0 on 2026-11-19 and 2026-11-20.
 
 Two Linux hosts with an RTX 3060 each, one AMD Ryzen Threadripper PRO 3945WX and one Intel Xeon E5-2697A v4. The evidence records driver 615.71, PyTorch 2.14.1+cu130, CUDA 13.0 for PyTorch and a 12 GiB expert-cache allowance. The experimental kernel work used Triton 3.8.0 and nvmath-python 1.0.1 on the Threadripper host. Physical RAM, exact kernel releases and the full stack for both final runs are unreported. Moonlight-16B-A3B used BF16 compute and per-expert NF4 weights.
 
-The launchers, data preparation and reporting harnesses live at the evidence commit. Run the launchers in a fresh benchmark directory because they reset their output folders.
+The launchers, data preparation and reporting harnesses are not published with this record. Run the launchers in a fresh benchmark directory because they reset their output folders.
 
 ```bash
 bash benchmarks/results/a0-exact-levers-20261119/abc-run.sh
@@ -48,4 +48,6 @@ There were five valid blocks and zero void blocks per host. Exact MBR and native
 
 The timing protocol used ordinary execution. The padded training inputs needed deterministic algorithms and `CUBLAS_WORKSPACE_CONFIG=:4096:8` to obtain repeatable exactness. The deterministic training times are presented separately. The custom reduction follows the PyTorch 2.14 reduction order. Generalization across models, GPU types, library versions, seeds and longer fine-tunes remains untested. The balanced three-arm timing runs superseded the started two-arm timing series for the final prototype. Earlier variants without asynchronous leases served as development comparisons.
 
-Evidence: benchmarks/evidence/mbr-exact-speed-rtx3060-2026-11-20/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/mbr-exact-speed-rtx3060-2026-11-20/
+
+6 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

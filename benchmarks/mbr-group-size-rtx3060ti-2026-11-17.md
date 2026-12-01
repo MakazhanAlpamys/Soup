@@ -8,7 +8,7 @@ Measured by @Artix6034 on 2026-11-17.
 
 One RTX 3060 Ti (8 GiB class, 8,276,869,120 bytes visible) in a Linux container, Python 3.12.15, PyTorch 2.11.0+cu130 and CUDA 13.0. The preflight records a cgroup limit of 91,658,125,312 bytes, zero cgroup swap and an overlay mount. Physical RAM, the kernel version, the NVIDIA driver and the remaining package versions were unreported. The model was `moonshotai/Moonlight-16B-A3B` at `2a9a177f4841649f849ba941e41d2ee73c042314`, with BF16 compute and an NF4 per-expert cache.
 
-The sweep driver and its bridge live at the evidence commit. The recorded training source anchor was `5f02e9c57d4eae26fb697a7e5f63686d2d1b2c96`. The per-arm JSON binds the historical bridge and step implementation by hash. Later versions of those files may differ.
+The sweep driver and its bridge are not published with this record. The measured source revision is not published either. The per-arm JSON binds the historical bridge and step implementation by hash. Later versions of those files may differ.
 
 ```bash
 bash benchmarks/harness/run_p3_mbr_group_size_sweep.sh
@@ -36,4 +36,6 @@ The per-layer audit found that forward and input-gradient backward fetched the e
 
 This is one window and two timed observations per arm. The size-one timing difference has no independent speed verdict. Model quality and physical SSD traffic were outside the measurement. Temporary memory ballast consumed RAM inside the existing cgroup, so the run failed the hard 32 GiB capacity criterion. The four diagnostic passes preceded timing and are excluded from the medians. The reported sweep supersedes no earlier group-size sweep.
 
-Evidence: benchmarks/evidence/mbr-group-size-rtx3060ti-2026-11-17/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/mbr-group-size-rtx3060ti-2026-11-17/
+
+None of the 6 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

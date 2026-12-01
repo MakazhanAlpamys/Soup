@@ -8,7 +8,7 @@ Measured by @M1kado0 on 2026-11-19.
 
 One RTX 3060 12 GB, driver 615.71.09, CUDA 13.0 and PyTorch 2.14.1+cu130 on the Linux batch-invariance test host with a Threadripper PRO 3945WX. Physical host RAM, Linux release and additional library versions are unreported. The shape trace used Moonlight-16B-A3B, BF16 compute and per-expert NF4 weights. It exercised the pending `training.l2l_route_preserving_mbr` setting with segmented native matmul in the harness. The separate capture probe used one synthetic BF16 expert.
 
-The scripts live at the evidence commit.
+The scripts are not published with this record.
 
 ```bash
 bash benchmarks/results/mbr-batch-invariance-f1-20261119/micro/run-plans-stats.sh
@@ -32,4 +32,6 @@ The study reviewed CUDA graph capture, fixed shapes and numerical reproducibilit
 
 The result covers one step. It does not estimate reuse across steps, graph-pool memory or the gain from capturing individual segments. No earlier trace was superseded and no full-model capture timing was retained.
 
-Evidence: benchmarks/evidence/cuda-graphs-segmented-gemm-rtx3060-2026-11-19/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/cuda-graphs-segmented-gemm-rtx3060-2026-11-19/
+
+1 of the 2 source files listed in its `SOURCES.md` is published there. The measurement code is not published with this record.

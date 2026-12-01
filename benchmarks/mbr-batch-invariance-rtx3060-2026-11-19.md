@@ -8,7 +8,7 @@ Measured by @M1kado0 on 2026-11-19.
 
 One RTX 3060 12 GB, an AMD Ryzen Threadripper PRO 3945WX, driver 615.71.09, CUDA 13.0 and PyTorch 2.14.1+cu130. The run used a Linux container and a warm 12 GiB expert host cache for the timed segmented comparisons. Physical host RAM, Linux release and other library versions are unreported in the run environment receipt. Moonlight-16B-A3B ran in BF16 with per-expert NF4 weights, a fixed 8 × 64-token window and a group of eight.
 
-The launchers live at the evidence commit. The second launcher drives balanced fresh-process comparisons with the phase-profile bridge.
+The launchers are not published with this record. The second launcher drives balanced fresh-process comparisons with the phase-profile bridge.
 
 ```bash
 bash benchmarks/results/mbr-batch-invariance-gpu-20261119/remote-series.sh
@@ -41,4 +41,6 @@ The gradient series compared loss and raw-gradient digests. After exploratory re
 
 Row-wise arithmetic established a different reference from native L2L. The corrected route-weight reduction superseded the initial row-wise attempt, which matched loss and differed in gradients. The segmented comparisons were added after exploration. The row-wise timing pilot lacked required sensors and padding was only screened. The study measures a fixed window on one GPU and does not establish long-run quality or parity across library versions.
 
-Evidence: benchmarks/evidence/mbr-batch-invariance-rtx3060-2026-11-19/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/mbr-batch-invariance-rtx3060-2026-11-19/
+
+5 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
