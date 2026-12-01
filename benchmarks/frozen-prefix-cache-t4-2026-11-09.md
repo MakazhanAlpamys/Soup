@@ -52,7 +52,7 @@ approved quality or safety margin for this matrix, and independent
 equivalence to the Hugging Face Trainer sampler was unverified. The
 follow-up protocol for hybrid OLMoE with a cache specifies top 4 of 16,
 two T4s and router load-balancing loss disabled for all arms. It has no
-completed result at the evidence commit.
+completed result in this evidence.
 
 ## 4. Mistral recipe check and hybrid quality
 
@@ -147,7 +147,7 @@ this decision.
 
 ## 6. Reproduction and limits
 
-The measurement harnesses and notebooks live at the evidence commit.
+The measurement harnesses and notebooks are not published with this record.
 The first command pair shows the OLMoE run and comparison for one
 cached pair, with `$out` set to a fresh output directory. Repeat for
 K of 8 and 12 and run the uncached reference at K of 16.
@@ -198,4 +198,6 @@ The measured timing ratios apply to this Mistral setup.
 
 Measured by @nurseit14
 
-Evidence: benchmarks/evidence/frozen-prefix-cache-t4-2026-11-09/ (source commit ee4f4bed3d29)
+Evidence: benchmarks/evidence/frozen-prefix-cache-t4-2026-11-09/
+
+11 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
