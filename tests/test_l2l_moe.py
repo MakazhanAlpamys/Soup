@@ -529,7 +529,8 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
     monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", builder)
 
     def setup(
-        *, staging_bytes: int | None = None, pool_bytes: int = 0, **training: Any
+        *, staging_bytes: int | None = None, pool_bytes: int = 0, device: str = "cpu",
+        **training: Any
     ) -> None:
         if staging_bytes is not None:
             # Synthetic header sizes, with no matching allocations. A 6 GB decoder store
@@ -549,7 +550,7 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
         )
         wrapper = SFTTrainerWrapper.__new__(SFTTrainerWrapper)
         wrapper._trust_remote_code = False
-        wrapper.device = "cpu"
+        wrapper.device = device
         wrapper._setup_streaming_transformers(cfg, cfg.training)
 
     return setup, builder

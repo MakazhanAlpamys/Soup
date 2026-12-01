@@ -434,3 +434,90 @@ def test_the_activation_requires_cuda():
 
     with pytest.raises(ValueError, match="Triton SwiGLU requires CUDA"):
         fused_swiglu(_aligned((2, 4)), output_budget_bytes=1024)
+
+
+@pytest.mark.gpu(reason="the fused activation kernel requires CUDA")
+def test_cuda_activation_equals_the_native_pointwise_operations():
+    import torch
+
+    pytest.importorskip("triton")
+    # The gpu marker gates CUDA presence; this only checks for native BF16.
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires native CUDA BF16")
+    from soup_cli.utils.expert_group_activation import fused_swiglu, plan_swiglu
+
+    torch.manual_seed(5)
+    matrix = torch.randn(37, 2 * 24, dtype=torch.bfloat16, device="cuda") * 4
+    gate, up = matrix.chunk(2, dim=-1)
+    expected = torch.nn.functional.silu(gate) * up
+    budget = plan_swiglu(37, 24)["output_bytes"]
+    with torch.no_grad():
+        for _ in range(2):
+            assert torch.equal(fused_swiglu(matrix, output_budget_bytes=budget), expected)
+        empty = fused_swiglu(matrix[:0], output_budget_bytes=budget)
+        assert empty.shape == (0, 24) and empty.dtype == torch.bfloat16
+        with pytest.raises(ValueError, match="SwiGLU output exceeds declared budget"):
+            fused_swiglu(matrix, output_budget_bytes=budget - 1)
+        with pytest.raises(ValueError, match="forward-only and requires no_grad"):
+            fused_swiglu(matrix.clone().requires_grad_(True), output_budget_bytes=budget)
+    with pytest.raises(ValueError, match="forward-only and requires no_grad"):
+        fused_swiglu(matrix, output_budget_bytes=budget)
+
+
+@pytest.mark.gpu(reason="the grouped NF4 restore kernel requires CUDA")
+@pytest.mark.parametrize("nested", [False, True])
+def test_cuda_group_restore_equals_the_per_expert_restore(tmp_path, nested):
+    import torch
+
+    pytest.importorskip("triton")
+    pytest.importorskip("bitsandbytes")
+    # The gpu marker gates CUDA presence; this only checks for native BF16.
+    if torch.cuda.get_device_capability()[0] < 8:
+        pytest.skip("requires native CUDA BF16")
+    from soup_cli.utils.expert_shard import ExpertShardReader, write_expert_shard
+    from soup_cli.utils.expert_stream import ExpertBufferPool
+    from soup_cli.utils.layer_shard import NF4_CODE_KEY, NF4_NESTED_CODE_KEY
+
+    device = f"cuda:{torch.cuda.current_device()}"
+    torch.manual_seed(17)
+    path = str(tmp_path / "experts.safetensors")
+    pairs = [
+        (torch.randn(64, 32, dtype=torch.bfloat16) / 16,
+         torch.randn(32, 32, dtype=torch.bfloat16) / 16)
+        for _ in range(3)
+    ]
+    info = write_expert_shard(path, iter(pairs), quantise=True, double_quant=nested, device=device)
+    reader = ExpertShardReader(
+        path, count=info.count, shapes=info.shapes, quant_specs=info.quant_specs, dtype="bfloat16",
+    )
+    codes = {NF4_CODE_KEY: info.codes[0]}
+    if nested:
+        codes[NF4_NESTED_CODE_KEY] = info.codes[1]
+
+    def pool(**kwargs):
+        return ExpertBufferPool(
+            reader, device=device, dtype=reader.dtype, codes=codes, weight_budget_bytes=2**24,
+            **kwargs,
+        )
+
+    single, group = pool(), pool(group_width=3)
+    group.group_compute = SimpleNamespace(
+        gemm=object(), check_reference_policy=lambda: None, close=lambda: None,
+    )
+    try:
+        expected = []
+        for expert in range(3):
+            with single.lease(reader, expert) as pair:
+                expected.append([value.clone() for value in pair])
+        for experts in ((0, 1, 2), (0, 2), (1,)):
+            with group.lease_group(
+                reader, experts, phase=None, layer_idx=None, read_bytes=[],
+            ) as leased:
+                for expert, pair in zip(experts, leased):
+                    for value, reference in zip(pair, expected[expert]):
+                        assert torch.equal(value, reference)
+        assert float(expected[0][0].abs().sum()) > 0
+    finally:
+        single.close()
+        group.close()
+        reader.close()

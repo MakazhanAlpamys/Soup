@@ -70,7 +70,9 @@ def test_packed_metadata_validation_and_budget_boundary(nested):
 @pytest.mark.parametrize("backend", ["triton", "wmma"])
 @pytest.mark.parametrize("nested", [False, True])
 @pytest.mark.parametrize("transpose", [False, True])
-def test_cuda_grouped_packed_forward_and_transposed_projection(backend, nested, transpose):
+def test_cuda_grouped_packed_forward_and_transposed_projection(
+    monkeypatch, backend, nested, transpose
+):
     import sys
 
     import torch
@@ -81,6 +83,7 @@ def test_cuda_grouped_packed_forward_and_transposed_projection(backend, nested, 
         pytest.skip("requires native CUDA BF16")
     if backend == "wmma" and sys.platform != "linux":
         pytest.skip("WMMA uses Linux NVRTC and the CUDA driver")
+    from soup_cli.utils import expert_group_fused_wmma
     from soup_cli.utils.expert_group_fused import fused_group_linear
 
     device = torch.device("cuda", torch.cuda.current_device())
@@ -91,9 +94,16 @@ def test_cuda_grouped_packed_forward_and_transposed_projection(backend, nested, 
         torch.ones((rows, 32 if transpose else 64), dtype=torch.bfloat16, device=device)
         for rows in (129, 17, 0)
     ]
+    launches = []
+    launch = expert_group_fused_wmma.launch_grouped
+    monkeypatch.setattr(
+        expert_group_fused_wmma, "launch_grouped",
+        lambda *args, **kwargs: (launches.append(1), launch(*args, **kwargs)),
+    )
     outputs = fused_group_linear(
         inputs, weights, transpose=transpose, call_budget_bytes=2**20, backend=backend,
     )
+    assert len(launches) == (1 if backend == "wmma" else 0)
     for states, weight, output in zip(inputs, weights, outputs):
         dense = weight.code[1:3].repeat(1024).reshape(32, 64).to(torch.bfloat16)
         expected = states @ (dense if transpose else dense.T)
@@ -451,3 +461,101 @@ def test_cuda_hybrid_groups_keep_order_across_both_routes(monkeypatch, nested, t
     assert run(200) == []
     assert run(0) == []
     assert (len(policy), len(owner)) == (4, 7)
+
+
+class _DenseGemm:
+    """The packed runtime over dense float32 matrices."""
+
+    def __new__(cls):
+        from soup_cli.utils.expert_group_fused_runtime import PackedGemm
+
+        class Dense(PackedGemm):
+            calls = []
+
+            def linear(self, inputs, weights, *, transpose=False):
+                self.calls.append(transpose)
+                return [
+                    states.detach() @ (weight if transpose else weight.T)
+                    for states, weight in zip(inputs, weights)
+                ]
+
+        return Dense(backend="triton", call_budget_bytes=1)
+
+
+@pytest.mark.parametrize(
+    ("routed", "need_hidden", "need_routing"),
+    [
+        (False, True, False), (True, True, True), (True, True, False), (True, False, True),
+    ],
+)
+def test_the_packed_gradients_equal_autograd(routed, need_hidden, need_routing):
+    import torch
+
+    torch.manual_seed(3)
+    act = torch.nn.SiLU()
+    gate_up, down = torch.randn(12, 8), torch.randn(8, 6)
+    hidden = torch.randn(5, 8, requires_grad=need_hidden)
+    routing = torch.rand(5, 1, requires_grad=need_routing) if routed else None
+    gate, up = (hidden @ gate_up.T).chunk(2, dim=-1)
+    output = (act(gate) * up) @ down.T
+    if routed:
+        output = output * routing
+    grad = torch.randn_like(output)
+    wanted = [value for value in (hidden, routing) if value is not None and value.requires_grad]
+    expected = list(torch.autograd.grad(output, wanted, grad))
+    gemm = _DenseGemm()
+    grad_hidden, grad_routing = gemm.vjp(
+        act, hidden.detach(), (gate_up, down), grad,
+        routing.detach() if routed else None, need_hidden=need_hidden, need_routing=need_routing,
+    )
+    if need_hidden:
+        torch.testing.assert_close(grad_hidden, expected.pop(0))
+    else:
+        assert grad_hidden is None
+    if need_routing:
+        torch.testing.assert_close(grad_routing, expected.pop(0))
+    else:
+        assert grad_routing is None
+    assert expected == []
+    # forward gate_up, forward down (only for the routing product), then both transposes
+    assert gemm.calls == (
+        [False] + [False] * routed + [True, True] * need_hidden
+    )
+
+
+def test_wmma_names_a_missing_nvrtc(monkeypatch):
+    import torch
+
+    from soup_cli.utils import expert_group_fused_wmma
+
+    class _Empty:
+        def __init__(self, *args):
+            self.parents = [self, self]
+
+        def glob(self, pattern):
+            return []
+
+    monkeypatch.setattr(expert_group_fused_wmma, "Path", _Empty)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(expert_group_fused_wmma, "_CACHE", {})
+    with pytest.raises(RuntimeError, match="CUDA NVRTC library not installed"):
+        expert_group_fused_wmma.compile_kernel(torch.bfloat16)
+
+
+@pytest.mark.gpu(reason="NVRTC compiles for the CUDA device")
+def test_cuda_wmma_kernel_is_compiled_once_and_reports_its_log(monkeypatch):
+    import sys
+
+    import torch
+
+    if sys.platform != "linux":
+        pytest.skip("WMMA uses Linux NVRTC and the CUDA driver")
+    from soup_cli.utils import expert_group_fused_wmma
+
+    first = expert_group_fused_wmma.compile_kernel(torch.bfloat16)
+    assert expert_group_fused_wmma.compile_kernel(torch.bfloat16) is first
+    monkeypatch.setattr(expert_group_fused_wmma, "_CACHE", {})
+    monkeypatch.setattr(expert_group_fused_wmma, "SOURCE", "this is not C++")
+    with pytest.raises(RuntimeError, match="(?s)NVRTC compile failed: .*error"):
+        expert_group_fused_wmma.compile_kernel(torch.bfloat16)
+    assert expert_group_fused_wmma._CACHE == {}

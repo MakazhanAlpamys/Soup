@@ -100,3 +100,31 @@ def test_one_layer_cannot_mix_fused_and_separate_experts(tmp_path: Path) -> None
             _discover_safetensors(str(tmp_path)), dtype="float32", arch="olmoe",
             expert_layout="per_expert",
         )
+
+
+def test_sharding_refuses_a_layer_with_fused_and_separate_experts(tmp_path: Path) -> None:
+    import torch
+    from safetensors.torch import save_file
+
+    from soup_cli.utils.layer_shard import shard_checkpoint
+
+    experts = "model.layers.0.mlp.experts."
+    weights = tmp_path / "weights"
+    weights.mkdir()
+    save_file(
+        {
+            "model.layers.0.self_attn.q_proj.weight": torch.eye(4),
+            experts + "gate_up_proj": torch.ones(3, 6, 4),
+            experts + "down_proj": torch.ones(3, 4, 3),
+            experts + "0.gate_proj.weight": torch.ones(3, 4),
+            experts + "0.up_proj.weight": torch.ones(3, 4),
+            experts + "0.down_proj.weight": torch.ones(4, 3),
+            "model.norm.weight": torch.ones(4),
+        },
+        str(weights / "model.safetensors"),
+    )
+    with pytest.raises(ValueError, match="layer 0 contains both fused and separate expert weights"):
+        shard_checkpoint(
+            str(weights), str(tmp_path / "shards"), arch="olmoe", dtype="float32",
+            expert_layout="per_expert",
+        )

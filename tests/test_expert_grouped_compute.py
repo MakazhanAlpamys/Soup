@@ -714,3 +714,150 @@ def test_a_cpu_run_with_grouped_experts_keeps_the_trainer_on_the_cpu(
         wrapper.config.training.stream_experts = ExpertStreamConfig()
     wrapper.setup(dataset)
     assert wrapper.trainer.args.use_cpu is grouped
+
+
+def test_the_cuda_arena_is_not_charged_to_host_ram(expert_setup, monkeypatch):  # noqa: F811
+    import torch
+
+    from soup_cli.trainer import stream_setup
+    from soup_cli.utils import layer_stream
+
+    setup, builder = expert_setup
+    monkeypatch.setattr(stream_setup, "refuse_if_data_parallel", lambda device: None)
+    monkeypatch.setattr(layer_stream, "resolve_stream_dtype", lambda device: "float32")
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device=None: (10**11, 10**11))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device=None: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device=None: 0)
+    with pytest.raises(_ReachedRuntimeBuilderError):
+        setup(
+            l2l=True, stream_source="auto", staging_bytes=500_000_000,
+            pool_bytes=20_000_000_000, device="cuda:0", stream_experts={"backend": "sequential"},
+        )
+    assert builder.call_args.kwargs["tier"] == "ram"
+
+
+@pytest.mark.parametrize(
+    ("levers", "message"),
+    [
+        ({"expert_pool": False}, "training.stream_experts needs expert_pool=True"),
+        ({"expert_prefetch": True}, "requires synchronous expert transfer and native expert GEMM"),
+        (
+            {"expert_gemm": "batch_invariant"},
+            "requires synchronous expert transfer and native expert GEMM",
+        ),
+    ],
+)
+def test_the_runtime_names_a_lever_grouped_experts_cannot_use(tmp_path, levers, message):
+    from soup_cli.config.schema import ExpertStreamConfig
+
+    with pytest.raises(ValueError, match=message):
+        _build(tmp_path, **{"expert_pool": True, **levers}, stream_experts=ExpertStreamConfig())
+
+
+def test_the_builder_refuses_olmoe_without_grouped_experts():
+    from types import SimpleNamespace
+
+    from soup_cli.utils.layer_stream_runtime import build_streamed_model
+
+    with pytest.raises(ValueError, match="OLMoE streaming requires training.stream_experts"):
+        build_streamed_model(
+            model_id="unused", shard_dir="unused", index=SimpleNamespace(arch="olmoe"),
+            lora_config=None,
+        )
+
+
+@pytest.mark.parametrize("stage", ["pool", "install"])
+def test_a_failed_expert_setup_closes_what_it_opened(tmp_path, monkeypatch, caplog, stage):
+    from soup_cli.config.schema import ExpertStreamConfig
+    from soup_cli.utils import expert_stream
+    from soup_cli.utils.expert_training import ExpertGroupCompute
+
+    closed = []
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("setup failed")
+
+    compute_close = ExpertGroupCompute.close
+    pool_close = expert_stream.ExpertBufferPool.close
+    monkeypatch.setattr(
+        ExpertGroupCompute, "close", lambda self: (closed.append("compute"), compute_close(self))
+    )
+    monkeypatch.setattr(
+        expert_stream.ExpertBufferPool, "close",
+        lambda self: (closed.append("pool"), pool_close(self)),
+    )
+    target = (expert_stream.ExpertBufferPool, "__init__") if stage == "pool" else (
+        expert_stream, "install_expert_streaming"
+    )
+    monkeypatch.setattr(*target, fail)
+    with pytest.raises(RuntimeError, match="setup failed"):
+        _build(tmp_path, expert_pool=True, stream_experts=ExpertStreamConfig())
+    assert closed == (["compute"] if stage == "pool" else ["pool", "compute"])
+    assert "failed to clean up" not in caplog.text
+
+
+def test_a_failed_plain_expert_setup_without_a_pool_reports_only_its_own_error(
+    tmp_path, monkeypatch, caplog
+):
+    from soup_cli.utils import expert_stream
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("setup failed")
+
+    monkeypatch.setattr(expert_stream, "install_expert_streaming", fail)
+    with pytest.raises(RuntimeError, match="setup failed"):
+        _build(tmp_path, expert_pool=False)
+    assert "failed to clean up" not in caplog.text
+
+
+@pytest.mark.parametrize("closable", [False, True])
+def test_a_failed_streaming_setup_closes_a_source_that_can_close(
+    tmp_path, monkeypatch, caplog, closable
+):
+    from soup_cli.utils import layer_stream_runtime
+
+    closed = []
+    source = layer_stream_runtime.RamSource
+    if closable:
+        monkeypatch.setattr(source, "close", lambda self: closed.append(1), raising=False)
+    else:
+        monkeypatch.setattr(source, "close", None, raising=False)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("setup failed")
+
+    monkeypatch.setattr(layer_stream_runtime, "LayerBufferPool", fail)
+    with pytest.raises(RuntimeError, match="setup failed"):
+        _build(tmp_path)
+    assert closed == ([1] if closable else [])
+    assert "failed to clean up" not in caplog.text
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_the_step_keeps_the_item_tensor_for_grouped_experts_only(tmp_path, monkeypatch, grouped):
+    import torch
+
+    from soup_cli.config.schema import ExpertStreamConfig
+    from soup_cli.utils import l2l_step
+    from tests.test_l2l_moe import _store
+
+    seen = []
+    head = l2l_step.sft_head
+    monkeypatch.setattr(
+        l2l_step, "sft_head", lambda labels, total: (seen.append(total), head(labels, total))[1]
+    )
+    model, runtime = _build(
+        tmp_path, expert_pool=True,
+        **({"stream_experts": ExpertStreamConfig()} if grouped else {}),
+    )
+    try:
+        batches = _micro_batches(2)
+        step = l2l_step.L2LStep(
+            model, runtime, l2l_step.capture_layer_call(model, batches[0])
+        )
+        supplied = torch.tensor(13)
+        step.run(batches, _store(2), labels=batches, n_items=supplied)
+    finally:
+        runtime.close()
+    assert (seen[0] is supplied) is grouped
+    assert int(seen[0]) == 13
