@@ -74,6 +74,30 @@ def test_batch_invariant_expert_gemm_refuses_cpu(tmp_path):
         _build(tmp_path, **LEVERS["pool-all-levers"], expert_gemm=MODE)
 
 
+def test_install_refuses_an_unknown_gemm_and_invariant_without_its_levers():
+    pytest.importorskip("torch")
+    from soup_cli.utils.expert_stream import install_expert_streaming
+
+    for bad in ("other", None, True):
+        with pytest.raises(ValueError, match="stream_expert_gemm must be one of"):
+            install_expert_streaming([], {}, object(), expert_gemm=bad)
+    with pytest.raises(ValueError, match="requires pooled experts, two_reads=True"):
+        install_expert_streaming(
+            [], {}, object(), two_reads=True, grouped_expert_routes=True, expert_gemm=MODE
+        )
+
+
+@pytest.mark.parametrize("lever", ["two_reads", "grouped_expert_routes"])
+def test_install_refuses_invariant_gemm_without_each_lever(lever):
+    pytest.importorskip("torch")
+    from soup_cli.utils import expert_stream
+
+    pool = object.__new__(expert_stream.ExpertBufferPool)
+    levers = {"two_reads": True, "grouped_expert_routes": True, lever: False}
+    with pytest.raises(ValueError, match="requires pooled experts, two_reads=True"):
+        expert_stream.install_expert_streaming([], {}, pool, expert_gemm=MODE, **levers)
+
+
 def test_launch_refuses_cpu_before_loading_the_base():
     pytest.importorskip("torch")
     from soup_cli.trainer.stream_setup import StreamingSetupMixin
@@ -82,6 +106,36 @@ def test_launch_refuses_cpu_before_loading_the_base():
     owner = SimpleNamespace(device="cpu")
     with pytest.raises(ValueError, match="stream_expert_gemm.*CUDA"):
         StreamingSetupMixin._setup_streaming_transformers(owner, None, training)
+
+
+@pytest.mark.parametrize(("mode", "deterministic", "expected"), [
+    (MODE, False, 1), (MODE, True, 0), ("native", False, 0),
+])
+def test_launch_names_the_deterministic_kernels_it_needs(
+    monkeypatch, mode, deterministic, expected
+):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("peft")
+    from soup_cli.trainer import stream_setup
+    from soup_cli.utils import invariant_gemm
+
+    class StopError(Exception):
+        pass
+
+    def stop(*args, **kwargs):
+        raise StopError
+
+    printed = []
+    monkeypatch.setattr(invariant_gemm, "check_supported", lambda device, dtype: None)
+    monkeypatch.setattr(torch, "are_deterministic_algorithms_enabled", lambda: deterministic)
+    monkeypatch.setattr(stream_setup.console, "print", lambda *args, **_: printed.append(args))
+    # The next call after the notice.
+    monkeypatch.setattr(stream_setup, "refuse_if_data_parallel", stop)
+    training = _load(**{**PREREQUISITES, MBR: True, KEY: mode})
+    owner = SimpleNamespace(device="cpu")
+    with pytest.raises(StopError):
+        stream_setup.StreamingSetupMixin._setup_streaming_transformers(owner, None, training)
+    assert sum("CUBLAS_WORKSPACE_CONFIG" in str(args) for args in printed) == expected
 
 
 def test_native_experts_keep_the_native_linear_and_scaling(tmp_path):
