@@ -39,7 +39,7 @@ once per second and SMART temperatures about every five seconds. The protocol
 required mains power, an unobstructed laptop, a starting drive temperature
 at or below 40 °C and an experimental stop at 75 °C. It also required checking
 for suspend and other processes' disk reads. The selected run passed these
-checks, with mains power in all 1793 samples. No other process reached
+checks, with mains power in all 1793 samples (from an unpublished log). No other process reached
 1,000,000,000 logical read bytes and every process was inspectable.
 
 ## Results

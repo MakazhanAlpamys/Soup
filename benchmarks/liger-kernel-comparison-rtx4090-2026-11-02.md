@@ -54,7 +54,7 @@ the published series.
 python -B benchmarks/harness/h2_perf_abba.py \
   series "$OUTPUT" A,L "$MODEL" "$DEADLINE_UNIX_S" "$BLOCK_ESTIMATE_S" "$LABEL"
 python benchmarks/harness/h2_perf_abba.py review \
-  benchmarks/h2/reports/20261102_h2_close/evidence/stage_p_series.json
+  benchmarks/evidence/liger-kernel-comparison-rtx4090-2026-11-02/stage_p_series.json
 ```
 
 ## Results
