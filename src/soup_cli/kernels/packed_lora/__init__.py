@@ -8,7 +8,7 @@
 
 Scope: Qwen2 and dense Qwen3 QLoRA SFT (``support.OPEN_ARCHITECTURES``); the whole-run records
 against plain Soup are in ``benchmarks/packed-lora-wired-2026-11-08.md`` (Qwen2.5) and
-``benchmarks/packed-lora-qwen3-2026-11-09.md`` (Qwen3).
+``benchmarks/packed-lora-qwen3-2026-12-01.md`` (Qwen3).
 
 The pure half (no torch, no Triton; safe to import from the config and the CLI preflight)::
 

@@ -14,8 +14,9 @@ the installed torch, and the kernels' own start-up checks (``int8check.py``, ``s
 run on the first use.
 
 Qwen3 (dense, ``model_type`` ``qwen3``): gate open. Its layers are ported (per-head q/k norms in
-the rotary kernel), match the stock forward on a tiny random model and on Qwen3-1.7B, and a 500-step
-run on Qwen3-1.7B was set beside plain Soup's (``benchmarks/packed-lora-qwen3-2026-11-09.md``).
+the rotary kernel), match the stock forward on a tiny random model and on Qwen3-1.7B, and three
+500-step runs on Qwen3-1.7B were set beside plain Soup's
+(``benchmarks/packed-lora-qwen3-2026-12-01.md``).
 Qwen3 MoE (``qwen3_moe``) and every other ``model_type`` are refused.
 """
 

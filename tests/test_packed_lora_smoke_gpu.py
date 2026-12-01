@@ -4,7 +4,7 @@ Defaults to ``Qwen/Qwen2.5-1.5B-Instruct`` from the local Hugging Face cache; sk
 not there. ``SOUP_PACKED_LORA_SMOKE_MODEL`` picks another Qwen2 or Qwen3 checkpoint
 (``Qwen/Qwen2.5-7B-Instruct`` for the 7000 MiB plan of the 7B, which needs an 8 GB card with
 nothing else on it; ``Qwen/Qwen3-1.7B`` for the dense Qwen3 of
-``benchmarks/packed-lora-qwen3-2026-11-09.md``) and ``SOUP_PACKED_LORA_SMOKE_BUDGET_MIB`` the budget
+``benchmarks/packed-lora-qwen3-2026-12-01.md``) and ``SOUP_PACKED_LORA_SMOKE_BUDGET_MIB`` the budget
 of the second test.
 """
 

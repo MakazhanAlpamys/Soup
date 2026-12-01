@@ -1,4 +1,4 @@
-"""The scripts behind ``benchmarks/packed-lora-qwen3-2026-11-09.md``, without a GPU: the rule that
+"""The scripts behind ``benchmarks/packed-lora-qwen3-2026-12-01.md``, without a GPU: the rule that
 selects the rows, the held-out loss's mean, and the table that sets the arms side by side."""
 
 from __future__ import annotations
