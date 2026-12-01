@@ -119,12 +119,18 @@ MAX_CACHED_SHAPES = 64
 
 
 def refuse_unsupported_l2l(
-    model_config: Any, *, n_gpu: int, fp16: bool = False, expert_layout: str = "fused",
+    model_config: Any,
+    *,
+    n_gpu: int,
+    fp16: bool = False,
+    expert_layout: str = "fused",
+    task: str = "sft",
     routing_oracle: bool = False,
 ) -> None:
     """Refuse at launch what the schema cannot see: the model, the GPU count, fp16.
 
-    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``.
+    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``
+    and ``task`` sft: no other window loss has been checked on an MoE model.
     """
     arch = str(getattr(model_config, "model_type", ""))
     if routing_oracle and arch != "deepseek_v3":
@@ -137,6 +143,10 @@ def refuse_unsupported_l2l(
                 f"training.l2l with model_type {arch!r} requires "
                 f"training.stream_expert_layout={EXPERT_LAYOUT_PER_EXPERT!r}; "
                 f"got {expert_layout!r}."
+            )
+        if task != "sft":
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} supports task 'sft' only; got {task!r}."
             )
     elif arch not in PUBLIC_ARCHS:
         raise ValueError(
