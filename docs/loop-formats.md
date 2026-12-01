@@ -43,9 +43,10 @@ From Python, `soup_cli.utils.loop_formats` returns them: `load_schema(name)`,
 
 - **JSONL, append only.** One JSON object per line, UTF-8. A change is a new line; a
   writer never edits or deletes an earlier line.
-- **`schema_version: 1`** on every line. A line without `schema_version` is version 0
-  (see [conversation](#conversation)); a reader that meets a higher version it does not
-  know skips the line.
+- **`schema_version: 1`** on every line. A conversation line without `schema_version` is
+  version 0 (see [conversation](#conversation)); a feedback line without it is read at
+  the current version, and no feedback version 0 exists. A reader that meets a higher
+  version it does not know skips the line.
 - **Time** is ISO 8601 in UTC with the suffix `Z` or `+00:00`, for example
   `2026-11-05T11:00:00+00:00`. A reader skips (and counts, with a warning) a line whose time
   is more than 24 hours ahead of now: one such line would be the newest time and the
@@ -316,9 +317,10 @@ junction or a hard link in the way is refused. A line that cannot be written is 
 and a note on the iteration, and never stops the loop.
 
 **Several writers, no lock.** A desktop application may append to the same files. Soup
-decides everything from `.soup/loop.yaml` and never reads a line back, so it cannot be
-confused by lines it did not write; but two `soup loop watch` processes on one project
-would both change the version counter, and nothing prevents that. Run one.
+decides from `.soup/loop.yaml`. On startup `loop watch` reads the iteration and version
+lines back only to finish a half-done promotion (`utils/loop_reconcile.py`); a line it
+did not write cannot otherwise change a decision. But two `soup loop watch` processes
+on one project would both change the version counter, and nothing prevents that. Run one.
 
 **Iteration ids.** `soup loop` already names an iteration
 `iter-<UTC YYYYMMDDTHHMMSS>-<8 hex>`, the contract's form. That id is the directory of the
