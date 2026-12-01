@@ -277,8 +277,9 @@ class TestReadPrompts:
         ])
 
         assert result.exit_code == 2, (result.output, repr(result.exception))
-        assert "same file" in strip_ansi(result.output)
-        assert "--output" in strip_ansi(result.output)
+        collapsed = " ".join(strip_ansi(result.output).split())
+        assert "same file" in collapsed
+        assert "--output" in collapsed
         assert input_path.read_bytes() == original
 
 
