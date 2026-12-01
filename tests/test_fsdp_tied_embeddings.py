@@ -319,3 +319,123 @@ def test_clone_with_globals_rebinds_only_the_clone():
     clone = _clone_with_globals(_clone_fixture_upstream,
                                 {"_clone_fixture_helper": lambda: 2})
     assert clone() == 2 and _clone_fixture_upstream() == 1
+
+
+def _ram_efficient_accelerator(prepare, plugin=None):
+    from types import MethodType
+
+    plugin = plugin or SimpleNamespace(fsdp_version=2, cpu_ram_efficient_loading=True)
+    accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin))
+    accelerator._prepare_fsdp2 = MethodType(prepare, accelerator)
+    return accelerator
+
+
+def _upstream_caller(monkeypatch):
+    """A caller and a preparation function shaped like Accelerate's, on its real module."""
+    from types import FunctionType
+
+    pytest.importorskip("accelerate.utils.fsdp_utils")
+    from accelerate.utils import fsdp_utils
+
+    calls = []
+
+    def factory(plugin, model):
+        calls.append((plugin, model))
+        return "policy"
+
+    monkeypatch.setattr(fsdp_utils, "fsdp2_prepare_auto_wrap_policy", factory, raising=False)
+
+    def prepare_model_source(plugin, model):
+        return fsdp2_prepare_auto_wrap_policy(plugin, model)  # noqa: F821
+
+    def caller_source(self, plugin, model):
+        return fsdp2_prepare_model(plugin, model)  # noqa: F821
+
+    prepare_model = FunctionType(
+        prepare_model_source.__code__, {"fsdp2_prepare_auto_wrap_policy": factory}
+    )
+    caller = FunctionType(caller_source.__code__, {"fsdp2_prepare_model": prepare_model})
+    return caller, prepare_model, factory, calls
+
+
+def test_deferred_hook_shards_only_for_its_own_plugin(monkeypatch):
+    from soup_cli.utils import fsdp
+
+    caller, _, _, calls = _upstream_caller(monkeypatch)
+    _, _, model = _tied_model()
+    accelerator = _ram_efficient_accelerator(caller)
+    sharded = []
+    monkeypatch.setattr(
+        fsdp, "_shard_fsdp2_tied_embeddings", lambda acc, mod: sharded.append((acc, mod))
+    )
+    trainer = SimpleNamespace(model=model, accelerator=accelerator)
+    assert fsdp.prepare_fsdp2_tied_embeddings(trainer)
+    assert sharded == []  # deferred until Accelerate has captured the full weights
+    other = object()
+    assert accelerator._prepare_fsdp2(other, model) == "policy"
+    assert sharded == []
+    assert accelerator._prepare_fsdp2(accelerator.state.fsdp_plugin, model) == "policy"
+    assert sharded == [(accelerator, model)]
+    assert calls == [(other, model), (accelerator.state.fsdp_plugin, model)]
+
+
+def test_a_second_preparation_leaves_the_installed_hook_alone(monkeypatch):
+    from soup_cli.utils.fsdp import prepare_fsdp2_tied_embeddings
+
+    caller, _, _, _ = _upstream_caller(monkeypatch)
+    _, _, model = _tied_model()
+    accelerator = _ram_efficient_accelerator(caller)
+    trainer = SimpleNamespace(model=model, accelerator=accelerator)
+    assert prepare_fsdp2_tied_embeddings(trainer)
+    installed = accelerator._prepare_fsdp2
+    assert prepare_fsdp2_tied_embeddings(trainer) is False
+    assert accelerator._prepare_fsdp2 is installed
+
+
+def test_ram_efficient_loading_installs_nothing_for_an_untied_model(monkeypatch):
+    import torch.nn as nn
+
+    from soup_cli.utils.fsdp import prepare_fsdp2_tied_embeddings
+
+    caller, _, _, _ = _upstream_caller(monkeypatch)
+    embed, head = nn.Embedding(8, 4), nn.Linear(4, 8, bias=False)
+    embed.requires_grad_(False)
+    head.requires_grad_(False)
+    model = SimpleNamespace(get_input_embeddings=lambda: embed, get_output_embeddings=lambda: head)
+    accelerator = _ram_efficient_accelerator(caller)
+    installed = accelerator._prepare_fsdp2
+    trainer = SimpleNamespace(model=model, accelerator=accelerator)
+    assert prepare_fsdp2_tied_embeddings(trainer) is False
+    assert accelerator._prepare_fsdp2 is installed
+
+
+def test_placement_skips_a_model_whose_tie_was_lost_before_the_hook_ran(monkeypatch):
+    import torch.nn as nn
+    from torch.distributed import fsdp as torch_fsdp
+
+    from soup_cli.utils.fsdp import _shard_fsdp2_tied_embeddings
+
+    monkeypatch.setattr(
+        torch_fsdp, "fully_shard", lambda *a, **k: pytest.fail("unexpected placement")
+    )
+    embed, head, model = _tied_model()
+    head.weight = nn.Parameter(embed.weight.detach().clone(), requires_grad=False)
+    accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=SimpleNamespace()))
+    assert _shard_fsdp2_tied_embeddings(accelerator, model) is False
+
+
+@pytest.mark.parametrize("missing", [True, False])
+def test_an_unknown_policy_factory_is_refused_by_name(monkeypatch, missing):
+    from types import FunctionType
+
+    from soup_cli.utils.fsdp import _defer_fsdp2_tied_embeddings, _UnsupportedAccelerateError
+
+    caller, prepare_model, _, _ = _upstream_caller(monkeypatch)
+    bindings = {} if missing else {"fsdp2_prepare_auto_wrap_policy": lambda plugin, model: None}
+    foreign = FunctionType(prepare_model.__code__, bindings)
+    caller = FunctionType(caller.__code__, {"fsdp2_prepare_model": foreign})
+    accelerator = _ram_efficient_accelerator(caller)
+    message = "unknown FSDP2 auto-wrap-policy boundary"
+    with pytest.raises(_UnsupportedAccelerateError, match=message):
+        _defer_fsdp2_tied_embeddings(accelerator)
+    assert not hasattr(accelerator, "_soup_fsdp2_tied_embeddings")
