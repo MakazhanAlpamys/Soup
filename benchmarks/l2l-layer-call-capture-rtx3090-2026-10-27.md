@@ -1,6 +1,6 @@
 # Gate record - layer-call capture across sequence lengths
 
-**Verdict (2026-10-27) — Mixed.** Early capture cut redundant layer loads and kept loss parity. The throughput comparison with streamed gradient accumulation changed sign between the RTX 3070 and the RTX 3090.
+**Verdict (2026-10-27) — Mixed.** Early capture cut redundant layer loads and kept loss parity. The throughput comparison with streamed gradient accumulation changed sign between the two RTX 3090 campaigns: GA was faster in the first (184.8 against 154.8 tok/s) and slower in the five-block repeat (72.3 against 139.7 tok/s).
 
 Measured by @M1kado0.
 
