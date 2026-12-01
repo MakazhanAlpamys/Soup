@@ -26,8 +26,8 @@ Verdict taxonomy (matching the Soup gate taxonomy):
                   output the exported model reverted to the base; exit 2.
   LOW_AGREEMENT — agreement fell below ``min_agreement`` without a clean
                   delta-lost case; exit 2.
-  NO_EVIDENCE   — none of the prompts exposed an adapter change, so fidelity
-                  cannot be verified; exit 2.
+  NO_EVIDENCE   — no live prompts exposed an adapter change, or only stubs
+                  ran, so fidelity cannot be verified; exit 2.
 
 Only HuggingFace safetensors directories are supported for live
 generation.  Standalone GGUF files, MLX-fused directories, and other
@@ -578,12 +578,12 @@ def _aggregate_rows_and_nll(
             if dist_exp_base < dist_exp_ref:
                 nll_delta_lost = True
 
-    delta_lost = delta_lost_generation or nll_delta_lost
+    delta_lost = not stub and (delta_lost_generation or nll_delta_lost)
 
     if delta_lost:
         verdict = "DELTA_LOST"
         passed = False
-    elif not active_rows:
+    elif stub or not active_rows:
         verdict = "NO_EVIDENCE"
         passed = False
     elif overall_agreement < min_agreement:
