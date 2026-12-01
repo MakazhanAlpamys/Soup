@@ -279,6 +279,23 @@ def test_lorafa_counts_frozen_a_as_weights_only(tiny_config: tuple[str, Any]) ->
     assert all(not tensor.trainable for tensor in plan.tensors if ".lora_A." in tensor.name)
 
 
+def test_lorafa_on_fused_experts_has_no_verified_optimizer_budget(tmp_path: Any) -> None:
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+
+    config = transformers.Qwen3MoeConfig(
+        vocab_size=128, hidden_size=64, intermediate_size=128, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, moe_intermediate_size=128,
+        num_experts=4, num_experts_per_tok=2, max_position_embeddings=32,
+    )
+    config.save_pretrained(tmp_path)
+    plan = _plan((str(tmp_path), config), _settings(moe_lora=True, use_lorafa=True))
+    if not plan.lora_config.target_parameters:
+        pytest.skip("this transformers version does not store the experts fused")
+    assert plan.budget.profile == "unsupported: LoRA-FA on fused expert parameters"
+    assert plan.budget.total is None
+
+
 def test_optimizer_override_profiles_are_unverified() -> None:
     from soup_cli.utils.stream_adapter_preflight import _optimizer_profile
 
@@ -486,9 +503,24 @@ def test_recommendation_contains_attention_and_shared_experts_only(
         **_build_kwargs(dtype="float32"),
     )
     assert "attention only:" in message
-    assert "attention + shared expert:" in message
     assert settings.moe_lora is True
     assert settings.lora.target_modules == "auto"
+
+    # PEFT 0.20 and 0.21 rewrite this list to the routed experts as well; 0.22 keeps it.
+    # Where it is rewritten, the wider adapter must not be offered.
+    listed = deepcopy(settings)
+    listed.moe_lora = False
+    listed.lora.target_modules = [
+        "q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj", "o_proj",
+        "shared_experts.gate_proj", "shared_experts.up_proj", "shared_experts.down_proj",
+    ]
+    rewritten = any(
+        ".mlp.experts" in tensor.name
+        for tensor in _plan(deepseek_config, listed, dtype="float32").tensors
+    )
+    assert ("attention + shared expert:" in message) is not rewritten
+    if rewritten:
+        return
 
     proposed = deepcopy(settings)
     proposed.moe_lora = False
@@ -690,6 +722,20 @@ def test_recommendation_skips_owners_outside_the_suggested_pattern(
 ) -> None:
     stray = _fake_plan("base_model.model.model.layers.0.mlp.down_proj", (2, 2))
     assert _recommend(monkeypatch, tiny_config, stray) == _NO_ALTERNATIVE
+
+
+@pytest.mark.parametrize("owners", [
+    (_ATTN_OWNER, "base_model.model.model.layers.0.mlp.down_proj"),
+    ("base_model.model.model.layers.0.mlp.shared_expert.up_proj",),
+], ids=["attention and a stray owner", "shared experts without attention"])
+def test_recommendation_needs_attention_and_nothing_outside_the_pattern(
+    monkeypatch: pytest.MonkeyPatch, tiny_config: tuple[str, Any], owners: tuple[str, ...]
+) -> None:
+    candidate = _fake_plan(owners[0], (2, 2))
+    candidate.tensors = tuple(
+        tensor for owner in owners for tensor in _fake_plan(owner, (2, 2)).tensors
+    )
+    assert _recommend(monkeypatch, tiny_config, candidate) == _NO_ALTERNATIVE
 
 
 def test_recommendation_skips_a_candidate_that_is_not_smaller(

@@ -211,8 +211,9 @@ def recommend_stream_adapter_targets(
     shared = r".*\.(?:shared_expert|shared_experts)\.(?:gate_proj|up_proj|down_proj)"
     # A regex that names shared experts is rewritten by recent PEFT on fused-expert MoE
     # models: it also adapts the dense MLP and the routed experts, so the verified budget
-    # would describe an adapter the user did not ask for. An explicit suffix list is not
-    # rewritten, so that alternative is proposed as a list and verified against ``shared``.
+    # would describe an adapter the user did not ask for. PEFT 0.22 keeps an explicit suffix
+    # list as given, so that alternative is proposed as a list and verified against ``shared``.
+    # PEFT 0.20 and 0.21 rewrite the list as well: there the check below drops it.
     attention_names = (
         "q_proj", "k_proj", "v_proj", "o_proj", "q_a_proj", "q_b_proj",
         "kv_a_proj_with_mqa", "kv_b_proj",
