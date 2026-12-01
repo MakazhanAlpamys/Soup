@@ -2516,29 +2516,38 @@ loss smoke path was exercised with Transformers 5.22.1. This verifies that
 specific stack, not every Transformers version in Soup's supported range. Use a
 `torchaudio` build that matches the installed Torch; keep an existing matching
 build instead of resolving it independently. The script streams JSONL rows and
-expects each row to contain `audio` and `transcript` paths/strings:
-with `audio` and `transcript` paths/strings and writes ChatML rows:
+expects each row to contain `audio` and `transcript` paths/strings and writes
+ChatML rows. Relative audio paths are resolved from the process working
+directory. The adapter rejects symlinks, non-regular files, device paths, files
+over the shared audio byte cap, and clips over the shared duration cap before
+the Oute aligner opens them. It reports conversion failures with their JSONL
+row number and accepts UTF-8 files with or without a BOM.
 
 ```bash
 python scripts/tts/prepare_oute_v03.py raw.jsonl tts_pre_encoded.jsonl
 ```
 
 It fails closed on missing, reordered, overlapping, or invalid word spans and
-writes output atomically. Since the Oute prompt already contains its own
-`<|im_start|>` and `<|im_end|>` tokens, configure a pass-through template so
-Soup does not wrap it in a second chat turn:
-
-The recorded Colab run used Ubuntu 24.04.4 LTS, Linux kernel
-`6.6.159+ #1 SMP Thu Oct 22 03:07:54 UTC 2026`, CPython 3.13.16,
-Torch 2.14.1+cu130, torchaudio 2.11.0+cu130, Transformers 5.22.1, and a Tesla
-T4 (driver 580.82.07, CUDA 13.0). The run verified alignment and a single
-finite-loss smoke batch; it is not a throughput or full-training benchmark.
+writes output atomically. The Oute model and codec checkpoint revisions are
+currently unpinned; a future checkpoint update can change preprocessing
+results. Since the Oute prompt already contains its own `<|im_start|>` and
+`<|im_end|>` tokens, configure a pass-through template so Soup does not wrap it
+in a second chat turn:
 
 ```yaml
 data:
   chat_template: |
     {% for message in messages %}{% generation %}{{ message['content'] }}{% endgeneration %}{% endfor %}
 ```
+
+The recorded Colab run used Ubuntu 24.04.4 LTS, Linux kernel
+`6.6.159+ #1 SMP Thu Oct 22 03:07:54 UTC 2026`, CPython 3.13.16,
+Torch 2.14.1+cu130, torchaudio 2.11.0+cu130, Transformers 5.22.1, and a Tesla
+T4 (driver 580.82.07, CUDA 13.0). The recorded alignment feasibility run took
+18.58 seconds on `cuda:0`; all 9 normalized words matched in order and had valid
+spans within the 5.855-second clip. It confirmed the upstream next-word-start
+audio chunk boundaries. This is a smoke result, not a throughput or
+full-training benchmark.
 
 Spark remains upstream-pre-encoded. Sesame CSM uses the native
 multimodal path below, rather than this codec-string adapter.

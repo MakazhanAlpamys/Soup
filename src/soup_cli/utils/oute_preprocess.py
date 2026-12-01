@@ -6,7 +6,7 @@ import json
 import os
 import tempfile
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any
 
 
 def _validate_alignment(
@@ -71,9 +71,9 @@ def align_oute_words(
     """Normalize and CTC-align a clip, refusing any invalid word alignment."""
     if not isinstance(transcript, str) or not transcript.strip():
         raise ValueError("transcript must be a non-empty string")
-    path = os.fspath(audio_path)
-    if not os.path.isfile(path):
-        raise FileNotFoundError(path)
+    from soup_cli.utils.tts_codec import validate_audio_path
+
+    path = validate_audio_path(audio_path)
 
     processed = text_processor.process_text(transcript)
     expected_words = [str(item["word"]) for item in processed]
@@ -102,8 +102,7 @@ def encode_oute_words(
     """Encode validated Oute word spans with its upstream 75-token/s codec."""
     import torch
 
-    # This exactly follows Oute's data_creation_example: each chunk runs from
-    # its word's x0 to the next word's x0 (last word through its x1).
+    # Oute concatenates chunks from each CTC x0 to the next x0 (last through x1).
     audio = torch.cat([item["audio"] for item in aligned], dim=1)
     encoded_audio = audio_codec.convert_audio_tensor(
         audio=audio, sr=sample_rate
@@ -114,8 +113,7 @@ def encode_oute_words(
     words: list[dict[str, Any]] = []
     token_start = 0
     for item, word in zip(aligned, processed, strict=True):
-        # Oute's reference implementation assigns frames at each CTC word end,
-        # not the next word start; the interval may therefore include gaps.
+        # It assigns codec frames through each word's CTC x1, including gaps.
         token_end = min(len(values), round(item["x1"] / sample_rate * 75))
         word_codes = values[token_start:token_end]
         token_start = token_end
@@ -142,50 +140,64 @@ def serialize_oute_prompt(
 
 def _load_components(device: str | None = None) -> tuple[Any, ...]:
     """Load Oute's optional preparation modules lazily, without its eager init."""
-    import sys
     from importlib.metadata import distribution
-    from types import ModuleType
 
     try:
-        package_path = Path(distribution("outetts").locate_file("outetts"))
+        installed = distribution("outetts")
     except Exception as exc:
-        raise ImportError("Install OuteTTS 0.4.4 to use Oute v0.3 preprocessing") from exc
+        raise ImportError(
+            "OuteTTS version unavailable (installed: not installed; required: "
+            "0.4.4). Install OuteTTS 0.4.4 to use Oute v0.3 preprocessing."
+        ) from exc
+    version = installed.version
+    if version != "0.4.4":
+        raise ImportError(
+            f"OuteTTS version mismatch (installed: {version}; required: 0.4.4)."
+        )
+    package_path = Path(installed.locate_file("outetts"))
     if not package_path.is_dir():
         raise ImportError(f"OuteTTS package directory not found: {package_path}")
     import torch
+    aligner_class, prompt_class, text_class, codec_class = (
+        _import_oute_classes(package_path)
+    )
+    target = device or ("cuda" if torch.cuda.is_available() else "cpu")
+    aligner = aligner_class(device=target)
+    text_processor = text_class()
+    prompt_processor = prompt_class("OuteAI/OuteTTS-0.3-500M")
+    audio_codec = codec_class(device=target, load_decoder=False)
+    return aligner, text_processor, prompt_processor, audio_codec
 
-    sys.modules.pop("outetts", None)
+
+def _import_oute_classes(package_path: Path) -> tuple[Any, ...]:
+    """Import only Oute modules needed for preprocessing, then restore imports."""
+    import sys
+    from types import ModuleType
+
+    previous_modules = {
+        name: module
+        for name, module in sys.modules.items()
+        if name == "outetts" or name.startswith("outetts.")
+    }
+    for name in tuple(sys.modules):
+        if name == "outetts" or name.startswith("outetts."):
+            del sys.modules[name]
     package = ModuleType("outetts")
     package.__path__ = [str(package_path)]
     package.__package__ = "outetts"
     sys.modules["outetts"] = package
 
-    from outetts.version.v2.alignment import CTCForcedAlignment
-    from outetts.version.v2.prompt_processor import PromptProcessor
-    from outetts.version.v2.text_processor import TextProcessor
-    from outetts.wav_tokenizer.audio_codec import AudioCodec
-
-    target = device or ("cuda" if torch.cuda.is_available() else "cpu")
-    aligner = CTCForcedAlignment(device=target)
-    text_processor = TextProcessor()
-    prompt_processor = PromptProcessor("OuteAI/OuteTTS-0.3-500M")
-    audio_codec = AudioCodec(device=target, load_decoder=False)
-    return aligner, text_processor, prompt_processor, audio_codec
-
-
-def prepare_oute_rows(
-    rows: Iterable[dict[str, Any]], *, device: str | None = None
-) -> list[dict[str, Any]]:
-    """Load Oute components once and convert ``{audio, transcript}`` rows."""
-    components = _load_components(device=device)
-    return [
-        prepare_oute_row(
-            row["audio"], row["transcript"],
-            aligner=components[0], text_processor=components[1],
-            prompt_processor=components[2], audio_codec=components[3],
-        )
-        for row in rows
-    ]
+    try:
+        from outetts.version.v2.alignment import CTCForcedAlignment
+        from outetts.version.v2.prompt_processor import PromptProcessor
+        from outetts.version.v2.text_processor import TextProcessor
+        from outetts.wav_tokenizer.audio_codec import AudioCodec
+    finally:
+        for name in tuple(sys.modules):
+            if name == "outetts" or name.startswith("outetts."):
+                del sys.modules[name]
+        sys.modules.update(previous_modules)
+    return CTCForcedAlignment, PromptProcessor, TextProcessor, AudioCodec
 
 
 def convert_jsonl(
@@ -205,27 +217,28 @@ def convert_jsonl(
             "w", encoding="utf-8", dir=destination_path.parent, delete=False
         ) as handle:
             temporary = handle.name
-            with Path(source).open(encoding="utf-8") as source_file:
+            with Path(source).open(encoding="utf-8-sig") as source_file:
                 for line_number, line in enumerate(source_file, start=1):
                     if not line.strip():
                         continue
-                    row = json.loads(line)
-                    if not isinstance(row, dict):
-                        raise ValueError(f"JSONL row {line_number} must be an object")
-                    if "audio" not in row or "transcript" not in row:
-                        raise ValueError(
-                            f"JSONL row {line_number} must contain audio and transcript"
+                    try:
+                        row = json.loads(line)
+                        if not isinstance(row, dict):
+                            raise ValueError("row must be an object")
+                        if "audio" not in row or "transcript" not in row:
+                            raise ValueError("row must contain audio and transcript")
+                        if components is None:
+                            components = _load_components(device=device)
+                        prepared = prepare_oute_row(
+                            row["audio"],
+                            row["transcript"],
+                            aligner=components[0],
+                            text_processor=components[1],
+                            prompt_processor=components[2],
+                            audio_codec=components[3],
                         )
-                    if components is None:
-                        components = _load_components(device=device)
-                    prepared = prepare_oute_row(
-                        row["audio"],
-                        row["transcript"],
-                        aligner=components[0],
-                        text_processor=components[1],
-                        prompt_processor=components[2],
-                        audio_codec=components[3],
-                    )
+                    except Exception as exc:
+                        raise ValueError(f"JSONL row {line_number}: {exc}") from exc
                     handle.write(json.dumps(prepared, ensure_ascii=False) + "\n")
                     count += 1
         os.replace(temporary, destination_path)

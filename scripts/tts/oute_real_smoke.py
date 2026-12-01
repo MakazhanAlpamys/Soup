@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
 
 MODEL = "OuteAI/OuteTTS-0.3-500M"
@@ -30,24 +31,29 @@ def main() -> None:
     import torchaudio
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
-    from soup_cli.utils.oute_preprocess import prepare_oute_rows
+    from soup_cli.utils.oute_preprocess import _load_components, prepare_oute_row
 
-    # TorchCodec's Windows FFmpeg DLLs are absent in this environment. The
-    # public fixture is PCM WAV, so decode it with soundfile for this smoke run.
-    def load_wav(path):
-        samples, sample_rate = sf.read(path, dtype="float32", always_2d=True)
-        return torch.from_numpy(samples.T.copy()), sample_rate
+    # The fallback is only for local Windows hosts without TorchCodec's FFmpeg
+    # DLLs; leave the competition/Linux torchaudio decoder untouched.
+    use_torchcodec = os.environ.get("TORCHAUDIO_USE_TORCHCODEC", "").lower()
+    if os.name == "nt" and use_torchcodec not in {"1", "true", "yes"}:
+        def load_wav(path):
+            samples, sample_rate = sf.read(path, dtype="float32", always_2d=True)
+            return torch.from_numpy(samples.T.copy()), sample_rate
 
-    torchaudio.load = load_wav
+        torchaudio.load = load_wav
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
     dtype = torch.float16 if device == "cuda" else torch.float32
     with tempfile.TemporaryDirectory(prefix="soup-265-oute-") as tmp:
         clip = Path(tmp) / "sample.wav"
         urllib.request.urlretrieve(CLIP_URL, clip)
-        row = prepare_oute_rows(
-            [{"audio": str(clip), "transcript": TRANSCRIPT}], device=device
-        )[0]
+        components = _load_components(device=device)
+        row = prepare_oute_row(
+            str(clip), TRANSCRIPT,
+            aligner=components[0], text_processor=components[1],
+            prompt_processor=components[2], audio_codec=components[3],
+        )
 
         tokenizer = AutoTokenizer.from_pretrained(MODEL)
         tokenizer.chat_template = TEMPLATE
