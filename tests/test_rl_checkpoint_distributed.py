@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import faulthandler
 import os
+import signal
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import pytest
@@ -392,6 +395,46 @@ def _worker(rank, directory, case):
         distributed.destroy_process_group()
 
 
+def _run_and_leave(function, *args):
+    """Run ``function`` and end the process without interpreter finalization.
+
+    On macOS a worker that had finished its case could hang in the garbage
+    collection of the interpreter shutdown, after its process group was gone
+    (Soup #3539). The outcome of the case is known by then.
+    """
+    code = 0
+    try:
+        function(*args)
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
+def _abort_hung_worker(process):
+    """Ask a hung worker to dump its Python traceback before it is killed.
+
+    The worker runs with faulthandler enabled (Soup #3539), so SIGABRT
+    makes it write its traceback to its log before dying — without this
+    the watchdog SIGKILLs the hung worker and nobody knows where it hung.
+    If the abort does not kill the process (or the platform cannot send
+    SIGABRT), the caller's SIGKILL still applies. A worker that already
+    finished is left alone, so it keeps its own exit code.
+    """
+    if process.poll() is not None:
+        return
+    try:
+        process.send_signal(signal.SIGABRT)
+    except (ValueError, OSError):
+        return
+    try:
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 def _run_workers(tmp_path, case):
     import torch
 
@@ -434,6 +477,7 @@ def _run_workers(tmp_path, case):
                 deadline = time.monotonic() + 45
             if time.monotonic() >= deadline:
                 failure = f"Gloo worker {pending_rank} timed out for {case}"
+                _abort_hung_worker(processes[pending_rank])
                 break
             time.sleep(0.05)
     finally:
@@ -446,6 +490,31 @@ def _run_workers(tmp_path, case):
         for rank in range(len(processes))
     ]
     pytest.fail("\n".join([failure, *logs]))
+
+
+@pytest.mark.parametrize("body,code,text", [
+    ("print('finished')", 0, "finished"),
+    ("raise AssertionError('case failed')", 1, "AssertionError: case failed"),
+])
+def test_worker_leaves_without_interpreter_finalization(body, code, text):
+    script = f"""
+import atexit
+import time
+from test_rl_checkpoint_distributed import _run_and_leave
+
+atexit.register(time.sleep, 60)
+
+def case():
+    {body}
+
+_run_and_leave(case)
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=45,
+        encoding="utf-8", errors="replace", cwd=Path(__file__).parent,
+    )
+    assert result.returncode == code, (result.stdout, result.stderr)
+    assert text in result.stdout + result.stderr
 
 
 def test_collective_retention_ignores_an_older_partial_save(tmp_path):
@@ -490,6 +559,41 @@ def test_callback_setup_failure_is_reported_while_peer_is_running(tmp_path, monk
     assert path_context in str(error.value)
     assert "timed out" not in str(error.value)
     peer.kill.assert_called_once()
+
+
+def test_watchdog_aborts_hung_worker_before_killing_it(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    hung = Mock()
+    hung.poll.return_value = None
+    peer = Mock()
+    peer.poll.return_value = None
+
+    def start_worker(command, *, stdout, **_kwargs):
+        return hung if command[2] == "0" else peer
+
+    # First call sets the 45 s deadline, the next one is already past it.
+    monotonic = iter([0.0, 1000.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(monotonic, 1000.0))
+    monkeypatch.setattr(subprocess, "Popen", start_worker)
+    with pytest.raises(pytest.fail.Exception) as error:
+        _run_workers(tmp_path, "mock_flags")
+
+    assert "Gloo worker 0 timed out" in str(error.value)
+    hung.send_signal.assert_called_once_with(signal.SIGABRT)
+    hung.kill.assert_called_once()
+
+
+def test_watchdog_does_not_abort_a_finished_worker():
+    from unittest.mock import Mock
+
+    finished = Mock()
+    finished.poll.return_value = 0
+
+    _abort_hung_worker(finished)
+
+    finished.send_signal.assert_not_called()
+    finished.wait.assert_not_called()
 
 
 @pytest.mark.parametrize("case", ["restore", "unequal_grpo", "unequal_ppo", "mock_flags",
@@ -693,4 +797,7 @@ def test_other_mitigation_modes_do_not_enter_pid_collectives(tmp_path, monkeypat
 
 
 if __name__ == "__main__":
-    _worker(int(sys.argv[1]), sys.argv[2], sys.argv[3])
+    # Dump the Python traceback if the watchdog aborts a hung worker
+    # (Soup #3539): the timeout used to SIGKILL the worker silently.
+    faulthandler.enable(all_threads=True)
+    _run_and_leave(_worker, int(sys.argv[1]), sys.argv[2], sys.argv[3])

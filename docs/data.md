@@ -81,6 +81,14 @@ against your own data, and check what got dropped.
 `--threshold` means Jaccard for MinHash and cosine for `--semantic`. They are
 different scales; a value tuned for one is not meaningful for the other.
 
+With either backend, `--threshold` takes a value from 0.0 to 1.0: `nan`, `inf`
+or a value outside that range is a usage error (exit 2) before the file is read.
+MinHash also cannot use a threshold near 1.0, because the installed `datasketch`
+cannot split its 128 permutations into two or more bands there (from 0.985 with
+datasketch 2.0). Such a value exits 1 before any row is hashed or output
+written, and the message names the highest value MinHash accepts, in steps of
+0.01. To remove exact duplicates only, use `--semantic --threshold 1.0`.
+
 Semantic dedup compares with an absolute `1e-6` tolerance for float32 rounding.
 At a positive `--threshold`, a row must have strictly positive cosine and meet
 `cosine >= threshold - 1e-6`; the tolerance never makes an exact zero match.
@@ -1313,8 +1321,11 @@ soup data clean ./data/train.jsonl -o ./data/clean.jsonl --dry-run
 ```
 
 Alpaca holds one exchange per row, so `soup data convert --to alpaca` counts a
-conversation with more turns than that as failed instead of shortening it to
-its last exchange.
+conversation with more turns than that as failed instead of shortening it to its
+last exchange. A row with less than one exchange (a user message with no answer,
+a system message alone, or the answer before the question) is counted as failed
+too. `soup data download --format alpaca` leaves the same rows out and says how
+many.
 
 `soup data filter --perplexity` and `--score-only` require torch and transformers
 (install with `pip install "soup-cli[train]"`). If either package cannot be
@@ -1352,6 +1363,15 @@ failures emit a receipt and retain exit 1. An interrupt during validation emits
 without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
+
+Use `soup data validate ./data/train.jsonl --json` to print one JSON validation
+report on stdout, with the human messages on stderr. The report holds the resolved
+`format`, `valid_rows`, `total`, `skipped_rows`, the `issues` list and the
+validator's statistics. `total` and `issues` include the rows the loader skipped,
+so they match the decision behind the exit code. The exit codes are unchanged: a
+dataset that fails its validity gate still prints the report and exits `2`. An
+input error such as a missing file or an undetectable format exits `3` without a
+report. `--json` cannot be combined with `--result-json`.
 
 For converted conversations, `soup data validate` also reports empty assistant
 answers as an advisory issue. It counts affected rows and turns and shows the first
