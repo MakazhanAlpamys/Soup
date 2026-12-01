@@ -254,3 +254,214 @@ def test_olmoe_fused_checkpoint_uses_the_same_l2l_pool(tmp_path):
             runtime.close()
 
     _assert_same(trained_result("grouped"), trained_result("sequential"))
+
+
+def test_a_recipe_without_grouped_experts_writes_no_new_field(tmp_path, monkeypatch):
+    import json
+
+    from soup_cli.utils.l2l_recipe import RECIPE_NAME, resolve_l2l_recipe, write_recipe
+
+    monkeypatch.chdir(tmp_path)
+    common = {"l2l": True, "stream_expert_layout": "per_expert"}
+    write_recipe(tmp_path, resolve_l2l_recipe(_config(**common)))
+    assert "stream_experts" not in json.loads((tmp_path / RECIPE_NAME).read_text("utf-8"))
+    write_recipe(tmp_path, resolve_l2l_recipe(_config(stream_experts={}, **common)))
+    assert "stream_experts" in json.loads((tmp_path / RECIPE_NAME).read_text("utf-8"))
+
+
+def test_olmoe_l2l_requires_grouped_experts_and_no_router_loss():
+    from types import SimpleNamespace
+
+    from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+    def check(stream_experts=None, **config):
+        refuse_unsupported_l2l(
+            SimpleNamespace(model_type="olmoe", **config), n_gpu=1, expert_layout="per_expert",
+            stream_experts=stream_experts,
+        )
+
+    check(object())
+    check(object(), output_router_logits=False)
+    with pytest.raises(ValueError, match="on OLMoE requires training.stream_experts"):
+        check()
+    with pytest.raises(ValueError, match="on OLMoE requires output_router_logits=false"):
+        check(object(), output_router_logits=True)
+
+
+def test_olmoe_step_refuses_the_router_loss():
+    from transformers import OlmoeConfig, OlmoeForCausalLM
+
+    from soup_cli.utils.l2l_step import model_parts
+
+    model = OlmoeForCausalLM(OlmoeConfig(
+        vocab_size=16, hidden_size=16, intermediate_size=8, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2, num_experts=2, num_experts_per_tok=1,
+    ))
+    model.config.output_router_logits = False
+    assert model_parts(model)[0] is model
+    model.config.output_router_logits = True
+    with pytest.raises(ValueError, match="on OLMoE requires output_router_logits=false"):
+        model_parts(model)
+
+
+def _reader(tmp_path, count=3):
+    import torch
+
+    from soup_cli.utils.expert_stream import ExpertShardReader, write_expert_shard
+
+    path = str(tmp_path / "experts_001.safetensors")
+    pairs = [(torch.full((6, 4), float(e)), torch.full((4, 3), float(e))) for e in range(count)]
+    info = write_expert_shard(path, pairs, quantise=False)
+    return ExpertShardReader(
+        path, count=count, shapes=info.shapes, quant_specs={}, dtype="float32",
+    )
+
+
+def test_an_expert_file_changed_in_place_is_refused_before_a_group_read(tmp_path):
+    import os
+
+    reader = _reader(tmp_path)
+    reader.validate_identity()
+    with open(reader.path, "r+b") as handle:
+        handle.seek(-1, os.SEEK_END)
+        handle.write(b"!")
+    later = os.stat(reader.path).st_mtime_ns + 10**9
+    os.utime(reader.path, ns=(later, later))
+    with pytest.raises(ValueError, match="changed on disk"):
+        reader.validate_identity()
+    assert reader._handle is None
+
+
+@pytest.mark.parametrize("width", [0, 5, True, 2.0, "2"])
+def test_the_group_buffer_refuses_a_width_outside_one_to_four(tmp_path, width):
+    from soup_cli.utils.expert_stream import plan_grouped_expert_buffer
+
+    reader = _reader(tmp_path)
+    one = plan_grouped_expert_buffer(reader, dtype="float32", group_width=1)
+    four = plan_grouped_expert_buffer(reader, dtype="float32", group_width=4)
+    assert (four.dense_bytes, four.weight_bytes) == (4 * one.dense_bytes, 4 * one.weight_bytes)
+    assert four.host_staging_bytes == one.host_staging_bytes
+    with pytest.raises(ValueError, match="group_width must be an integer from 1 to 4"):
+        plan_grouped_expert_buffer(reader, dtype="float32", group_width=width)
+
+
+@pytest.mark.parametrize("dtype", ["bfloat16", "float32"])
+def test_packed_groups_need_bf16_and_quantized_weights(tmp_path, dtype):
+    from soup_cli.utils.expert_stream import plan_grouped_expert_buffer
+
+    reader = _reader(tmp_path)
+    with pytest.raises(ValueError, match="backend='fused_nf4' requires BF16 NF4 weights"):
+        plan_grouped_expert_buffer(reader, dtype=dtype, group_width=1, packed_only=True)
+
+
+def _pool(reader, **kwargs):
+    from soup_cli.utils.expert_stream import ExpertBufferPool
+
+    return ExpertBufferPool(
+        reader, device="cpu", dtype="float32", weight_budget_bytes=2**20, **kwargs
+    )
+
+
+@pytest.mark.parametrize("extra", [{"prefetch": True}, {"transfer": "packed"}])
+def test_groups_use_the_synchronous_transfer_only(tmp_path, extra):
+    with pytest.raises(ValueError, match="stream_experts needs synchronous expert transfer"):
+        _pool(_reader(tmp_path), group_width=2, **extra)
+
+
+def test_a_group_lease_takes_ascending_unique_ids_within_the_width(tmp_path):
+    import torch
+
+    reader = _reader(tmp_path)
+    pool = _pool(reader, group_width=2)
+
+    def lease(experts):
+        sizes = []
+        with pool.lease_group(
+            reader, experts, phase="init_forward", layer_idx=1, read_bytes=sizes
+        ) as pairs:
+            values = [(gate[0, 0].item(), down[0, 0].item()) for gate, down in pairs]
+            assert all(torch.equal(gate, gate[0, 0].expand(6, 4)) for gate, _ in pairs)
+        return values, sizes
+
+    try:
+        for experts in ((), (0, 1, 2), (1, 0), (1, 1), (0, 3), (-1, 0), (True,), (0.0,)):
+            with pytest.raises(ValueError, match="group IDs must be unique, ascending"):
+                lease(experts)
+        assert pool.fetches == pool.groups_loaded == 0
+        values, sizes = lease((0, 2))
+        assert values == [(0.0, 0.0), (2.0, 2.0)]
+        assert len(sizes) == 2 and sum(sizes) == pool.logical_bytes_read > 0
+        assert (pool.fetches, pool.groups_loaded) == (2, 1)
+    finally:
+        pool.close()
+        reader.close()
+
+
+def test_a_grouped_pool_checks_its_policy_and_file_before_each_lease(tmp_path, monkeypatch):
+    reader = _reader(tmp_path)
+    pool = _pool(reader, group_width=2)
+    calls = []
+
+    class Compute:
+        gemm = None
+
+        def check_reference_policy(self):
+            calls.append("policy")
+
+        def close(self):
+            calls.append("close")
+
+    monkeypatch.setattr(reader, "validate_identity", lambda: calls.append("file"))
+    with pool.lease(reader, 0):
+        pass
+    assert calls == []
+    pool.group_compute = Compute()
+    with pool.lease(reader, 0):
+        assert calls == ["policy", "file"]
+    pool.close()
+    assert calls == ["policy", "file", "close"]
+    reader.close()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_an_unknown_end_of_a_group_lease_retires_the_arena(tmp_path, monkeypatch, grouped):
+    from types import SimpleNamespace
+
+    reader = _reader(tmp_path)
+    pool = _pool(reader)
+    if grouped:
+        pool.group_compute = SimpleNamespace(
+            gemm=None, check_reference_policy=lambda: None, close=lambda: None,
+        )
+
+    def fail():
+        raise RuntimeError("wait failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pool, "_lease_end", fail)
+        with pytest.raises(RuntimeError, match="wait failed"):
+            with pool.lease(reader, 0):
+                pass
+    assert pool._closed is grouped
+    pool.close()
+    reader.close()
+
+
+def test_a_failed_group_lease_waits_in_full_and_closes_the_file(tmp_path, monkeypatch):
+    reader = _reader(tmp_path)
+    pool = _pool(reader)
+    ends = []
+    monkeypatch.setattr(pool, "_synchronize", lambda: ends.append("full"))
+    monkeypatch.setattr(pool, "_lease_end", lambda: ends.append("lease"))
+    with pool.lease(reader, 0):
+        pass
+    assert ends[-1] == "lease"
+    ends.clear()
+    with pytest.raises(RuntimeError, match="expert failed"):
+        with pool.lease(reader, 0):
+            ends.clear()
+            raise RuntimeError("expert failed")
+    assert ends == ["full"]
+    assert reader._handle is None
+    pool.close()
+    reader.close()

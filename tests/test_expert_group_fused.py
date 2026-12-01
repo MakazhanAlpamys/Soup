@@ -198,3 +198,165 @@ def test_cuda_packed_expert_adapter_step(tmp_path, two_reads):
         packed_pool.close()
         dense_pool.close()
         reader.close()
+
+
+@pytest.mark.parametrize(
+    ("rows", "shape", "flags", "message"),
+    [
+        ([], (32, 64), {}, "one through four expert row counts required"),
+        ((1,), (32, 64), {}, "one through four expert row counts required"),
+        ([513], (32, 64), {}, "expert rows must be integers from zero through 512"),
+        ([1], [32, 64], {}, "projection dimensions must be positive 32-aligned integers"),
+        ([1], (32,), {}, "projection dimensions must be positive 32-aligned integers"),
+        ([1], (32, 48), {}, "projection dimensions must be positive 32-aligned integers"),
+        ([1], (0, 64), {}, "projection dimensions must be positive 32-aligned integers"),
+        ([1], (32.0, 64), {}, "projection dimensions must be positive 32-aligned integers"),
+        ([1], (32, 64), {"transpose": 1}, "transpose must be boolean"),
+        ([1], (32, 64), {"native_small_rows": 1}, "native_small_rows must be boolean"),
+        ([1], (32, 64), {"native_small_rows": True}, "restricted to OLMoE projection geometry"),
+    ],
+)
+def test_fused_plan_names_the_refused_argument(rows, shape, flags, message):
+    with pytest.raises(ValueError, match=message):
+        plan_fused_group(rows, shape, **flags)
+
+
+def _validate(inputs=None, weights=None, *, nested=True, **kwargs):
+    import torch
+
+    from soup_cli.utils.expert_group_fused import validate_fused_group
+
+    if inputs is None:
+        inputs = [torch.ones((17, 64), dtype=torch.bfloat16)]
+    if weights is None:
+        weights = [_packed(torch, (32, 64), nested=nested, device="cpu") for _ in inputs]
+    return validate_fused_group(inputs, weights, **{"call_budget_bytes": 2**30, **kwargs})
+
+
+@pytest.mark.parametrize("budget", [0, True, 1.0])
+def test_the_fused_call_budget_is_a_positive_integer(budget):
+    with pytest.raises(ValueError, match="positive integer call budget required"):
+        _validate(call_budget_bytes=budget)
+
+
+def test_an_unknown_fused_backend_is_refused():
+    assert all(_validate(backend=name) for name in ("triton", "wmma"))
+    with pytest.raises(ValueError, match="unknown fused expert backend"):
+        _validate(backend="other")
+
+
+@pytest.mark.parametrize("case", ["tuple", "weights tuple", "empty", "five", "pairs", "type"])
+def test_a_fused_group_needs_matching_pairs(case):
+    import torch
+
+    hidden = torch.ones((17, 64), dtype=torch.bfloat16)
+    weight = _packed(torch, (32, 64), nested=False, device="cpu")
+    inputs, weights = {
+        "tuple": ((hidden,), [weight]),
+        "weights tuple": ([hidden], (weight,)),
+        "empty": ([], []),
+        "five": ([hidden] * 5, [weight] * 5),
+        "pairs": ([hidden, hidden], [weight]),
+        "type": ([hidden], [torch.ones(2)]),
+    }[case]
+    with pytest.raises(ValueError, match="one through four matching input/packed-weight pairs"):
+        _validate(inputs, weights)
+
+
+@pytest.mark.parametrize("value", [[[1.0] * 64], "vector"])
+def test_fused_inputs_are_matrices(value):
+    import torch
+
+    value = torch.ones(64, dtype=torch.bfloat16) if value == "vector" else value
+    with pytest.raises(ValueError, match="two-dimensional tensor inputs required"):
+        _validate([value])
+
+
+@pytest.mark.parametrize("field", ["blocksize", "nested_blocksize"])
+@pytest.mark.parametrize("size", [8, 8192, 48, 64.0])
+def test_fused_block_sizes_are_bounded_powers_of_two(field, size):
+    import torch
+
+    weight = _packed(torch, (32, 64), nested=True, device="cpu")
+    name = "nested NF4 blocksize" if field == "nested_blocksize" else "NF4 blocksize"
+    with pytest.raises(ValueError, match=f"invalid {name}"):
+        _validate(weights=[replace(weight, **{field: size})])
+
+
+def test_fused_weights_share_one_layout():
+    import torch
+
+    hidden = [torch.ones((17, 64), dtype=torch.bfloat16)] * 2
+    flat = _packed(torch, (32, 64), nested=False, device="cpu")
+    for other in (
+        _packed(torch, (32, 64), nested=True, device="cpu"),
+        _packed(torch, (64, 64), nested=False, device="cpu"),
+        replace(flat, blocksize=32),
+        replace(flat, nested_blocksize=128),
+    ):
+        with pytest.raises(ValueError, match="must share projection geometry and NF4 block"):
+            _validate(hidden, [flat, other])
+
+
+@pytest.mark.parametrize("field", ["nested_code", "offset"])
+def test_a_flat_weight_has_no_nested_state(field):
+    import torch
+
+    flat = _packed(torch, (32, 64), nested=False, device="cpu")
+    with pytest.raises(ValueError, match="partial nested NF4 state"):
+        _validate(weights=[replace(flat, **{field: torch.ones(1)})])
+
+
+@pytest.mark.parametrize("field", ["packed", "scales", "code", "nested_scales", "nested_code"])
+@pytest.mark.parametrize("case", ["list", "dtype", "strided", "gradient"])
+def test_fused_tensors_are_frozen_contiguous_and_typed(field, case):
+    import torch
+
+    weight = _packed(torch, (32, 64), nested=True, device="cpu")
+    tensor = getattr(weight, field)
+    if case == "gradient":
+        if not tensor.is_floating_point():
+            pytest.skip("integer tensors hold no gradient")
+        changed = tensor.clone().requires_grad_(True)
+    elif case == "strided":
+        if tensor.numel() < 2:
+            pytest.skip("one element is always contiguous")
+        changed = tensor.repeat_interleave(2)[::2]
+        assert not changed.is_contiguous()
+    else:
+        changed = tensor.tolist() if case == "list" else tensor.double()
+    with pytest.raises(ValueError, match="invalid frozen NF4 tensor extent, dtype"):
+        _validate(weights=[replace(weight, **{field: changed})])
+
+
+@pytest.mark.parametrize("case", ["dtype", "columns", "strided", "gradient"])
+def test_fused_inputs_are_frozen_contiguous_bf16(case):
+    import torch
+
+    hidden = torch.ones((17, 64), dtype=torch.bfloat16)
+    changed = {
+        "dtype": hidden.half(),
+        "columns": torch.ones((17, 32), dtype=torch.bfloat16),
+        "strided": torch.ones((64, 17), dtype=torch.bfloat16).T,
+        "gradient": hidden.clone().requires_grad_(True),
+    }[case]
+    with pytest.raises(ValueError, match="contiguous frozen BF16 inputs with matching"):
+        _validate([changed])
+    swapped = [torch.ones((17, 32), dtype=torch.bfloat16)]
+    assert _validate(swapped, transpose=True)
+    with pytest.raises(ValueError, match="contiguous frozen BF16 inputs with matching"):
+        _validate([hidden], transpose=True)
+
+
+def test_the_hybrid_budget_adds_restored_nested_statistics():
+    import torch
+
+    def call_bytes(nested, rows):
+        shape = (2048, 1024)
+        hidden = [torch.ones((rows, 1024), dtype=torch.bfloat16)]
+        weights = [_packed(torch, shape, nested=nested, device="cpu")]
+        return _validate(hidden, weights, backend="hybrid_wmma")["call_bytes"]
+
+    scratch = 2 * (2048 * 1024 // 64) * 4
+    assert call_bytes(True, 128) == call_bytes(False, 128) + scratch
+    assert call_bytes(True, 129) == call_bytes(False, 129)
