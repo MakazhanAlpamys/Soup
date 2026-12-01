@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
@@ -670,20 +670,54 @@ def _micro_batches(count: int) -> List[Any]:
     ]
 
 
-def _build(tmp_path: Any, *, device: str = "cpu", **levers: Any) -> Any:
+def _build(
+    tmp_path: Any, *, device: str = "cpu", dtype: str = "float32", quant: str = "none",
+    dropout: float = 0.0, shared_adapters: bool = False, **levers: Any,
+) -> Any:
     pytest.importorskip("peft")
     import torch
 
-    from soup_cli.utils.layer_stream_runtime import build_streamed_model
+    from soup_cli.utils.layer_stream_runtime import (
+        build_meta_skeleton,
+        build_streamed_model,
+        quantised_layer_suffixes,
+    )
     from tests.test_expert_stream import _lora, _shard, _tiny_deepseek_v3
 
     weights, _ = _tiny_deepseek_v3(tmp_path)
-    index = _shard(tmp_path, weights, expert_layout="per_expert")
-    model, runtime = build_streamed_model(
-        model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
-        lora_config=_lora(), device=device, dtype="float32", buffers=2, pin=False, seed=3,
-        **levers,
-    )
+    shard_options = {}
+    if quant == "nf4":
+        pytest.importorskip("bitsandbytes")
+        probe = build_meta_skeleton(weights, dtype=dtype, quant=quant)
+        shard_options = {
+            "quant": quant, "quant_suffixes": quantised_layer_suffixes(probe),
+            "quant_device": "cpu",
+        }
+        del probe
+    index = _shard(tmp_path, weights, dtype=dtype, expert_layout="per_expert", **shard_options)
+    lora = _lora()
+    lora.lora_dropout = dropout
+    keep_names: Any = nullcontext()
+    if shared_adapters:
+        # Bare projection names also match fused routed-expert parameters in PEFT.
+        # Bare projection names also match fused routed-expert parameters in PEFT.
+        lora.target_modules = set(lora.target_modules) | {
+            "shared_experts.gate_proj",
+            "shared_experts.up_proj",
+            "shared_experts.down_proj",
+        }
+        # PEFT 0.20 and later rewrite these names to the routed experts' fused parameters.
+        # This fixture adapts the shared experts only, as PEFT 0.19 does with the same list.
+        from peft.utils import transformers_weight_conversion as conversion
+
+        if hasattr(conversion, "_convert_peft_config_moe"):
+            keep_names = patch.object(conversion, "_convert_peft_config_moe", lambda *_a: None)
+    with keep_names:
+        model, runtime = build_streamed_model(
+            model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
+            lora_config=lora, device=device, dtype=dtype, quant=quant, buffers=2, pin=False, seed=3,
+            **levers,
+        )
     with torch.no_grad():  # integer-arithmetic adapter values: every lora_B is non-zero
         for name, parameter in model.named_parameters():
             if "lora_B" in name:
