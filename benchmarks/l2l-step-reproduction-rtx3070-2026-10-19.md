@@ -33,7 +33,7 @@ The stand required repeatable gradient accumulation (GA), matching per-microbatc
 
 ## 3. Commands
 
-The harness, saved runner and complete per-arm commands are not published with this record. The reproduction guide provides the setup for creating the local long-control runner from the archived template and binding it to the new parent session.
+The harness, saved runner, reproduction guide and complete per-arm commands are not published with this record.
 
 ```bash
 bash benchmarks/a0-bootstrap.sh
@@ -55,4 +55,4 @@ Power was operator-declared and telemetry visibility was limited to exposed cont
 
 Evidence: benchmarks/evidence/l2l-step-reproduction-rtx3070-2026-10-19/
 
-18 of the 21 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+18 of the 21 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

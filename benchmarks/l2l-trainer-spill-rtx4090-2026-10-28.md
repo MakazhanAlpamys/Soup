@@ -60,4 +60,4 @@ Cleanup after SIGKILL depends on a subsequent start using the same directory. Th
 
 Evidence: benchmarks/evidence/l2l-trainer-spill-rtx4090-2026-10-28/
 
-7 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+7 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -39,4 +39,4 @@ A device mismatch invalidated the first launch on the 8 GB host. The successful 
 
 Evidence: benchmarks/evidence/l2l-sft-padding-rtx3070-2026-10-26/
 
-9 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+9 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -48,4 +48,4 @@ The narrower readiness gate adds evidence and preserves the original all-window 
 
 Evidence: benchmarks/evidence/l2l-preference-readiness-rtx3060-2026-11-04/
 
-13 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+13 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -37,4 +37,4 @@ The second session reproduced the first and extended it with default-SDPA contro
 
 Evidence: benchmarks/evidence/l2l-dpo-precision-rtx3060-2026-11-04/
 
-4 of the 5 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+4 of the 5 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

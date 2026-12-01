@@ -26,7 +26,7 @@ The planned store bytes include pinned chunks, rounding and I/O staging rings. T
 
 ## 3. Commands
 
-The harness is not published with this record. Set the spill and weight-drive directories and prepare the pinned model and NF4 cache using the study runbook. The measured child commands and arguments are in the archived protocol.
+The harness, the study runbook and the archived protocol with the child commands are not published with this record.
 
 ```bash
 A0_PYTHON=python3.12 bash benchmarks/a0-bootstrap.sh
@@ -49,4 +49,4 @@ The same-drive result favors separating weight reads and spill writes for this s
 
 Evidence: benchmarks/evidence/l2l-activation-store-spill-rtx3090-2026-10-26/
 
-5 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+5 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

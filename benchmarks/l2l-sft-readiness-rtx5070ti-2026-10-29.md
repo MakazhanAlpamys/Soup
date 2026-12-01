@@ -50,4 +50,4 @@ The loss gate qualifies this one real model on one measured timing host. Cold we
 
 Evidence: benchmarks/evidence/l2l-sft-readiness-rtx5070ti-2026-10-29/
 
-13 of the 15 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+13 of the 15 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
