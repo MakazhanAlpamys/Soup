@@ -527,7 +527,7 @@ def test_the_setup_checks_the_backend_before_the_runtime_is_built(expert_setup):
     setup, builder = expert_setup
     with pytest.raises(ValueError, match="backend='triton' requires CUDA BF16"):
         setup(l2l=True, stream_experts={
-            "backend": "triton", "cublas_library": "/opt/libcublas.so.12",
+            "backend": "triton",
         })
     builder.assert_not_called()
 
@@ -909,7 +909,7 @@ def test_a_packed_weight_is_refused_after_its_lease():
             check()
 
 
-def _grouped_module(tmp_path, *, gemm=None, two_reads=False, **options):
+def _grouped_module(tmp_path, *, gemm=None, two_reads=False, act_fn=None, **options):
     import torch
 
     from soup_cli.config.schema import ExpertStreamConfig
@@ -922,7 +922,9 @@ def _grouped_module(tmp_path, *, gemm=None, two_reads=False, **options):
         reader, ExpertStreamConfig(group_width=2, **options), device="cpu", dtype="float32",
     )
     pool.group_compute.gemm = gemm
-    module = streamed_experts_class()(reader, pool, torch.nn.SiLU(), 0, two_reads=two_reads)
+    module = streamed_experts_class()(
+        reader, pool, act_fn or torch.nn.SiLU(), 0, two_reads=two_reads
+    )
     return module, pool, reader
 
 
@@ -972,6 +974,71 @@ def test_the_activation_budget_is_checked_before_any_read(tmp_path):
         with pytest.raises(ValueError, match="activation_budget_bytes exceeded before expert"):
             module(torch.ones(2, 4), torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1))
         assert pool.fetches == 0
+    finally:
+        pool.close()
+        reader.close()
+
+
+def _hooked_silu():
+    import torch
+
+    act = torch.nn.SiLU()
+    act.register_forward_hook(lambda *_args: None)
+    return act
+
+
+@pytest.mark.parametrize("backend", ["triton", "grouped"])
+@pytest.mark.parametrize("case", ["gelu", "hooked"])
+def test_the_fused_activation_refuses_another_activation_without_grad(
+    tmp_path, monkeypatch, backend, case
+):
+    import torch
+
+    from soup_cli.utils import expert_group_activation
+
+    monkeypatch.setattr(
+        expert_group_activation, "fused_swiglu", lambda *_a, **_k: pytest.fail("kernel was called")
+    )
+    act = torch.nn.GELU() if case == "gelu" else _hooked_silu()
+    module, pool, reader = _grouped_module(tmp_path, act_fn=act)
+    compute = pool.group_compute
+    compute.options = compute.options.model_copy(update={"backend": backend})
+    call = (torch.ones(2, 4), torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1))
+    try:
+        with torch.no_grad():
+            if backend == "triton":
+                with pytest.raises(
+                    ValueError, match=r"backend='triton' computes SiLU and requires an unmodified"
+                ):
+                    module(*call)
+                assert pool.fetches == 0
+            else:
+                assert module(*call).shape == (2, 4)
+    finally:
+        pool.close()
+        reader.close()
+
+
+def test_the_fused_activation_runs_for_a_plain_silu_without_grad(tmp_path, monkeypatch):
+    import torch
+
+    from soup_cli.utils import expert_group_activation
+
+    kernel = []
+
+    def fused(matrix, *, output_budget_bytes):
+        kernel.append(1)
+        gate, up = matrix.chunk(2, dim=-1)
+        return torch.nn.functional.silu(gate) * up
+
+    monkeypatch.setattr(expert_group_activation, "fused_swiglu", fused)
+    module, pool, reader = _grouped_module(tmp_path)
+    compute = pool.group_compute
+    compute.options = compute.options.model_copy(update={"backend": "triton"})
+    try:
+        with torch.no_grad():
+            module(torch.ones(2, 4), torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1))
+        assert kernel == [1]
     finally:
         pool.close()
         reader.close()
