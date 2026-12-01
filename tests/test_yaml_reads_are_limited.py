@@ -45,6 +45,7 @@ YAML_USERS = {
     "commands/adapters.py": ("YAMLError",),
     "commands/data_mix.py": ("YAMLError", "safe_dump"),
     "commands/deploy.py": ("YAMLError",),
+    "commands/init.py": ("YAMLError",),
     "commands/plan.py": ("YAMLError",),
     "commands/push.py": ("YAMLError",),
     "commands/quickstart.py": ("safe_dump",),
@@ -546,6 +547,28 @@ def test_push_training_config_falls_back_past_the_limit(tmp_path, monkeypatch, l
 
 
 @pytest.mark.parametrize("limit", sorted(_OVER_LIMIT))
+def test_init_chat_hint_falls_back_past_the_limit(tmp_path, monkeypatch, limit):
+    from soup_cli.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    base = "data:\n  train: ./missing.jsonl\n"
+    monkeypatch.setattr("soup_cli.commands.init.load_template", lambda _t: base)
+    ok = CliRunner().invoke(
+        app, ["init", "--template", "chat", "--output", "ok.yaml"], env={"COLUMNS": "250"}
+    )
+    assert ok.exit_code == 0, ok.output
+    assert "./missing.jsonl" in ok.output
+
+    over = base + _OVER_LIMIT[limit][0]()
+    monkeypatch.setattr("soup_cli.commands.init.load_template", lambda _t: over)
+    fallback = CliRunner().invoke(
+        app, ["init", "--template", "chat", "--output", "over.yaml"], env={"COLUMNS": "250"}
+    )
+    assert fallback.exit_code == 0, fallback.output
+    assert "./missing.jsonl" not in fallback.output
+
+
+@pytest.mark.parametrize("limit", sorted(_OVER_LIMIT))
 def test_license_frontmatter_falls_back_past_the_limit(tmp_path, monkeypatch, limit):
     from soup_cli.utils.license_matrix import _license_from_frontmatter
 
@@ -574,6 +597,7 @@ def test_every_routed_reader_has_a_case():
         "commands/adapters.py",  # tests/test_config_loader_limits.py
         "commands/recipes.py",  # tests/test_config_loader_limits.py
         "commands/deploy.py",
+        "commands/init.py",
         "commands/push.py",
         "utils/license_matrix.py",
     }
@@ -710,6 +734,29 @@ def test_push_training_config_falls_back_one_byte_over_its_cap(tmp_path, monkeyp
     assert _load_training_config(tmp_path) == {}
 
 
+def test_init_chat_hint_falls_back_one_byte_over_its_cap(tmp_path, monkeypatch):
+    from soup_cli.cli import app
+    from soup_cli.utils.yaml_limits import MAX_CONFIG_BYTES
+
+    monkeypatch.chdir(tmp_path)
+    base = "data:\n  train: ./missing.jsonl\n"
+    at_cap = base + _comment_of(MAX_CONFIG_BYTES - len(base))
+    monkeypatch.setattr("soup_cli.commands.init.load_template", lambda _t: at_cap)
+    ok = CliRunner().invoke(
+        app, ["init", "--template", "chat", "--output", "at_cap.yaml"], env={"COLUMNS": "250"}
+    )
+    assert ok.exit_code == 0, ok.output
+    assert "./missing.jsonl" in ok.output
+
+    over_cap = base + _comment_of(MAX_CONFIG_BYTES - len(base) + 1)
+    monkeypatch.setattr("soup_cli.commands.init.load_template", lambda _t: over_cap)
+    fallback = CliRunner().invoke(
+        app, ["init", "--template", "chat", "--output", "over_cap.yaml"], env={"COLUMNS": "250"}
+    )
+    assert fallback.exit_code == 0, fallback.output
+    assert "./missing.jsonl" not in fallback.output
+
+
 def test_license_frontmatter_falls_back_one_byte_over_its_cap(tmp_path, monkeypatch):
     from soup_cli.utils import license_matrix
 
@@ -730,6 +777,7 @@ _CAP_NAMES = {
     "cloud/runpod.py": {"_MAX_CONFIG_BYTES"},
     "commands/adapters.py": {"MAX_CONFIG_BYTES"},
     "commands/deploy.py": {"MAX_CONFIG_BYTES"},
+    "commands/init.py": {"MAX_CONFIG_BYTES"},
     "commands/plan.py": {"MAX_CONFIG_BYTES"},
     "commands/push.py": {"MAX_CONFIG_BYTES"},
     "commands/recipes.py": {"MAX_CONFIG_BYTES"},

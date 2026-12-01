@@ -156,7 +156,7 @@ train = [
 ]
 # v0.71.0 — convenience meta-extra pulling the main optional stacks.
 all = ["soup-cli[train,serve,ui,data,mcp]"]
-eval = ["lm-eval>=0.4.0"]
+eval = ["lm-eval>=0.4.1"]
 # Aider's normal CLI. Its Polyglot harness is source-only, so `soup eval aider`
 # additionally requires the upstream benchmark Docker image documented in
 # docs/evaluation.md; the wheel alone cannot supply benchmark/benchmark.py.
