@@ -581,6 +581,9 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         self.model = None
         self.tokenizer = None
         self.trainer = None
+        # Layers below this index are frozen by the freeze plan; read by the
+        # frozen-prefix cache. None until a plan resolves.
+        self._frozen_prefix_cutoff: Optional[int] = None
         self._is_raft = False  # set in setup() when data.format == 'raft'
         self._quest_metadata: Optional[dict[str, Any]] = None
         self._quest_base_identity_before: Optional[str] = None
@@ -1626,7 +1629,11 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
           correctly stays fp16 (``bf16_fp16_flags`` — the same helper
           ``_resolve_mixed_precision`` above calls for the SAME card
           question), the exact class of bug v0.73.1 (#385/#387) removed from
-          fourteen other places. One resolver instead of two duplicated
+          fourteen other places, and on a CPU without native bf16 units
+          (``cpu_supports_native_bf16`` — no AVX512-BF16/AMX), where ``"auto"``
+          would emulate every base matmul in bf16, measured 11.5x slower
+          end-to-end (#3164); a CPU whose bf16 units are native keeps
+          ``"auto"``. One resolver instead of two duplicated
           implementations (#492 review) — this was itself the finding that
           produced #492's helper.
         - ``auto_mixed_precision`` picking fp16 on a card that has bf16 (the
@@ -2001,6 +2008,7 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             if plan is not None:
                 cutoff, total_layers = plan
                 lora_freeze_plan = plan
+                self._frozen_prefix_cutoff = cutoff
                 # #1432: a zero cutoff freezes nothing, but peft still reads
                 # any layers_to_transform list as "restrict to these numbered
                 # layers only", which silently drops a target outside a
@@ -2736,15 +2744,21 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             # rejected resume must not overwrite the root artifact's previous
             # route declaration during setup.
             write_metadata(self._output_dir, self._quest_metadata)
-        l2l_recipe = getattr(self, "_l2l_recipe", None)
-        if l2l_recipe is not None:
-            from soup_cli.utils.l2l_recipe import validate_resume, write_recipe
 
+        from soup_cli.utils.l2l_recipe import (
+            checkpoint_recipe_context,
+            validate_resume_source,
+            write_run_recipe,
+        )
+
+        l2l_recipe = getattr(self, "_l2l_recipe", None)
+        if resume_from_checkpoint is not None:
             # Same order as the QuEST metadata: a rejected resume must not overwrite the
-            # recipe the checkpoint was trained with.
-            if resume_from_checkpoint is not None:
-                validate_resume(self._output_dir, l2l_recipe)
-            write_recipe(self._output_dir, l2l_recipe)
+            # recipe the checkpoint was trained with. The source checkpoint's recipe counts,
+            # which may sit in another run directory, and with training.l2l off as well.
+            l2l_recipe = validate_resume_source(resume_from_checkpoint, l2l_recipe)
+        if l2l_recipe is not None:
+            write_run_recipe(self._output_dir, l2l_recipe)
         offload_save_dir: Optional[str] = None
         if tcfg.activation_offloading == "disk":
             candidate = str(Path(self._output_dir) / "_activation_offload")
@@ -2767,6 +2781,49 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             train_ctx.callback(self._remove_stream_loss_chunk_hook)
             # training.packed_lora: the hook comes off and the pinned memory goes back.
             train_ctx.callback(self._close_packed_lora)
+            use_frozen_prefix_cache = getattr(tcfg, "frozen_prefix_cache", False)
+            if use_frozen_prefix_cache:
+                from soup_cli.utils.frozen_prefix_forward import frozen_prefix_session
+
+                # The cache is keyed per batch: with a larger batch the data order
+                # must be fixed, or no batch ever repeats and the cache only writes.
+                # Config load covers a sorted curriculum; pre-tokenised data and
+                # other paths can still hand the Trainer a random sampler.
+                if (
+                    self.trainer.args.per_device_train_batch_size > 1
+                    and getattr(self.trainer.args, "train_sampling_strategy", None)
+                    != "sequential"
+                ):
+                    raise ValueError(
+                        "training.frozen_prefix_cache with a batch size above 1 needs a "
+                        "fixed data order, but this run reads its rows in random order "
+                        "(a pre-tokenized dataset does this even with a curriculum), so "
+                        "no batch would repeat. Set training.batch_size: 1."
+                    )
+                try:
+                    train_rows = len(self.trainer.train_dataset)
+                except TypeError:
+                    train_rows = None
+                prefix_runner = train_ctx.enter_context(
+                    frozen_prefix_session(
+                        self.trainer.model,
+                        cutoff=self._frozen_prefix_cutoff or 0,
+                        output_dir=self._output_dir,
+                        rows=train_rows,
+                        max_length=self.config.data.max_length,
+                        console=console,
+                        model_revision=str(self.config.base),
+                        n_gpu=self.trainer.args.n_gpu,
+                        quantized=bool(
+                            getattr(self.trainer.model, "is_loaded_in_8bit", False)
+                            or getattr(self.trainer.model, "is_loaded_in_4bit", False)
+                        ),
+                    )
+                )
+                console.print(
+                    "[green]Frozen-prefix cache enabled:[/] "
+                    f"{self._frozen_prefix_cutoff} frozen layers"
+                )
             # LongLoRA S² shifted-sparse attention (v0.49.0 schema). The override
             # monkeypatches attention.forward for the duration of training and
             # was previously never installed (use_longlora validated but shipped
@@ -2795,8 +2852,23 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             )
             if resume_from_checkpoint is not None:
                 keep_trainable_dtype_on_resume(self.trainer)
-            with manual_save_context(self.trainer):
+            with (
+                checkpoint_recipe_context(self.trainer, self._output_dir, l2l_recipe),
+                manual_save_context(self.trainer),
+            ):
                 self.trainer.train(resume_from_checkpoint=resume_from_checkpoint)
+            if use_frozen_prefix_cache:
+                lookups = prefix_runner.hits + prefix_runner.misses
+                console.print(
+                    "[green]Frozen-prefix cache:[/] "
+                    f"hits={prefix_runner.hits}, misses={prefix_runner.misses}, "
+                    f"hit_rate={100 * prefix_runner.hits / lookups if lookups else 0:.1f}%"
+                )
+                if prefix_runner.cache.stop_reason is not None:
+                    console.print(
+                        "[yellow]The cache stopped writing during this run: "
+                        f"{for_terminal(prefix_runner.cache.stop_reason)}.[/]"
+                    )
         duration = time.time() - start
         self._report_rewind()
 

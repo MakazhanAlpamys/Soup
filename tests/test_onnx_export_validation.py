@@ -155,6 +155,19 @@ def test_bad_validation_options_stop_before_export(tmp_path, monkeypatch, args, 
     assert "ONNX Export Complete" not in result.output
 
 
+@pytest.mark.parametrize("suffix", [".json", ".JSON"])
+def test_json_prompt_file_is_refused_before_export(tmp_path, monkeypatch, suffix):
+    exporter = _fake_exporter(monkeypatch, action=AssertionError("unexpected export"))
+    prompts = tmp_path / f"prompts{suffix}"
+    prompts.write_text('["first", "second"]\n', encoding="utf-8")
+
+    result = _invoke(tmp_path, ["--validate-onnx", "--prompts", str(prompts)])
+
+    assert result.exit_code == 3, result.output
+    assert "--prompts does not support .json" in _plain(result.output)
+    exporter.assert_not_called()
+
+
 @pytest.mark.parametrize("flag", ["--verbose", "--no-install-deps"])
 @pytest.mark.parametrize("validation", [False, True])
 def test_legacy_option_conflict_exit_two_is_not_a_numerical_fail(
