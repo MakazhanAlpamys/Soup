@@ -379,6 +379,7 @@ def load_prompts_file(path: str) -> list[str]:
             if not line:
                 continue
 
+            prompt = line
             if line.startswith("{"):
                 try:
                     obj = json.loads(line)
@@ -398,7 +399,6 @@ def load_prompts_file(path: str) -> list[str]:
                             f"{path}:{lineno}: 'prompt' field must be a string, "
                             f"got {type(prompt).__name__}"
                         )
-                    result.append(prompt)
                 elif "instruction" in obj:
                     # Alpaca format: instruction + optional input
                     instruction = obj["instruction"]
@@ -412,7 +412,6 @@ def load_prompts_file(path: str) -> list[str]:
                         prompt = f"{instruction}\n\n{inp}".strip()
                     else:
                         prompt = instruction
-                    result.append(prompt)
                 elif "messages" in obj:
                     # ChatML format: list of messages dicts [{"role": ..., "content": ...}]
                     msgs = obj["messages"]
@@ -429,7 +428,7 @@ def load_prompts_file(path: str) -> list[str]:
                         raise ValueError(
                             f"{path}:{lineno}: 'messages' list contained no text content"
                         )
-                    result.append("\n\n".join(content_parts))
+                    prompt = "\n\n".join(content_parts)
                 else:
                     raise ValueError(
                         f"{path}:{lineno}: JSON object missing recognizable prompt key "
@@ -438,14 +437,14 @@ def load_prompts_file(path: str) -> list[str]:
             elif line.startswith('"') and line.endswith('"') and len(line) >= 2:
                 try:
                     obj = json.loads(line)
-                    if isinstance(obj, str):
-                        result.append(obj)
-                    else:
-                        result.append(line)
                 except json.JSONDecodeError:
-                    result.append(line)
-            else:
-                result.append(line)
+                    pass
+                else:
+                    if isinstance(obj, str):
+                        prompt = obj
+            if not prompt.strip():
+                raise ValueError(f"{path}:{lineno}: prompt must not be blank")
+            result.append(prompt)
     if not result:
         raise ValueError(f"'{path}' contains no prompts.")
     return result
