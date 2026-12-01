@@ -1,6 +1,6 @@
 # Gate record - layer-major micro-batching on an 8 GB RTX 3070
 
-**Verdict (2026-10-19) - Positive.** Each of the four layer-major gates passed. The longer ordinary-batch control established a batch bound of 4 and showed lower peak allocated VRAM for layer-major micro-batching. A speed advantage over ordinary batch 4 remains unestablished.
+**Verdict (2026-10-19) - Positive.** Each of the four layer-major gates passed (the original batch-control block stayed incomplete, see the sections below). The longer ordinary-batch control established a batch bound of 4 and showed lower peak allocated VRAM for layer-major micro-batching. A speed advantage over ordinary batch 4 remains unestablished.
 
 Measured by @Artix6034.
 
