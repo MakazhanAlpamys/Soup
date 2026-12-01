@@ -400,7 +400,7 @@ def _measure_cli_working_set(tmp_path, val_split):
     _write(tmp_path / "data.jsonl", [row, row])
     assert _invoke().exit_code == 0
     peaks = []
-    for count in (400, 6400):
+    for count in (200, 1600):
         with (tmp_path / "data.jsonl").open("w") as handle:
             for _ in range(count):
                 handle.write(json.dumps(row) + "\n")
@@ -439,8 +439,9 @@ def test_full_cli_python_working_set_is_bounded(tmp_path, val_split):
         assert process.exitcode == 0
         peaks, error = output.get(timeout=2)
         assert error is None, error
-        # Same row and token limits: 16x the corpus must not add a whole-corpus list.
-        assert peaks[1] < peaks[0] + 4 * 1024 * 1024, peaks
+        # At 200/1600 rows, b6b89703's eager traced peaks grew 5.2 -> 32.9 MB (flat)
+        # and 4.1 -> 24.3 MB (split). Allow 1 MiB for bounded buffer variation.
+        assert peaks[1] < peaks[0] + 1024 * 1024, peaks
     finally:
         if process.is_alive():
             process.terminate()
@@ -549,15 +550,24 @@ def test_validation_refuses_real_shard_damage(tmp_path, monkeypatch, corruption)
 
 
 def test_spooled_diagnostic_path_cannot_emit_terminal_controls(tmp_path, monkeypatch, capsys):
+    from soup_cli.data import loader
     from soup_cli.data.preprocess import preprocessing_rows
 
     cfg = _config(tmp_path, monkeypatch)
-    cfg.data.train = "bad\x1b[2J.jsonl"
-    _write(tmp_path / cfg.data.train, [{}, _ROW])
+    _write(tmp_path / "data.jsonl", [{}, _ROW])
+    report = loader._report_dropped_rows
+
+    def report_with_source(dropped, total, fmt, first_drop, source):
+        assert source == "data.jsonl"
+        report(dropped, total, fmt, first_drop, "bad\x1b[2J.jsonl")
+
+    # Exercise a hostile display name without creating a Windows-invalid filename.
+    monkeypatch.setattr(loader, "_report_dropped_rows", report_with_source)
     with preprocessing_rows(cfg.data, cfg.task) as rows:
         assert list(rows["train"]) == [_ROW]
     output = capsys.readouterr().out
     assert "rows dropped" in output
+    assert "bad" in output
     assert "\x1b" not in output
 
 
