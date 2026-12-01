@@ -423,7 +423,16 @@ def convert(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
-    src_fmt = detect_format(data)
+    try:
+        src_fmt = detect_format(data)
+    except ValueError as exc:
+        console.print(terminal_text(exc, "red"))
+        console.print(
+            "soup data convert reads the source format from the rows and has no --from "
+            "option: convert each source file on its own (before merging them), or fix "
+            "the rows so one format is detected."
+        )
+        raise typer.Exit(1) from exc
     console.print(f"[dim]Detected source format: {for_terminal(src_fmt)}[/]")
 
     if src_fmt == to:
