@@ -819,3 +819,59 @@ def test_decoupled_backward_refuses_a_hook_added_during_its_layer_call(window, m
     finally:
         for handle in handles:
             handle.remove()
+
+
+@pytest.mark.parametrize("case, message", [
+    ("no pool", "requires a two-read expert buffer pool"),
+    ("one read", "requires a two-read expert buffer pool"),
+    ("attached hidden", "requires detached inputs"),
+    ("attached weights", "requires detached inputs"),
+    ("attached grad", "requires detached inputs"),
+    ("grad shape", "grad_output shape must match hidden states"),
+    ("no sizes", "group sizes must cover the hidden states"),
+    ("short sizes", "group sizes must cover the hidden states"),
+    ("negative size", "group sizes must cover the hidden states"),
+    ("active", "expert forward is already active"),
+    ("active forward", "expert forward is already active"),
+])
+def test_the_direct_expert_backward_refuses_bad_inputs_before_a_read(
+    window, monkeypatch, case, message
+) -> None:
+    import torch
+
+    experts = window[1].layers[1].inner.mlp.experts
+    pool = experts.pool
+    hidden, grad = torch.randn(5, HIDDEN), torch.randn(5, HIDDEN)
+    weights = torch.rand(5, 2)
+    ids = torch.tensor([[0, 1], [2, 0], [1, 0], [1, 2], [0, 2]])
+    sizes = {"no sizes": [], "short sizes": [2, 2], "negative size": [6, -1]}.get(case, [2, 3])
+    if case.startswith("attached"):
+        tensor = {"hidden": hidden, "weights": weights, "grad": grad}[case.split()[1]]
+        tensor.requires_grad_()
+    elif case == "grad shape":
+        grad = grad[:, :-1]
+    elif case in ("no pool", "one read"):
+        monkeypatch.setattr(experts, "validate_decoupled_backward", lambda: None)
+        name, value = ("pool", None) if case == "no pool" else ("two_reads", False)
+        monkeypatch.setattr(experts, name, value)
+    before = pool.fetches
+    active = case.startswith("active")
+    if active:
+        assert experts._forward_lock.acquire(blocking=False)
+    try:
+        error = RuntimeError if active else ValueError
+        with pytest.raises(error, match=message):
+            if case == "active forward":
+                experts(hidden, ids, weights)
+            else:
+                experts.backward_from_inputs(
+                    hidden, ids, weights, grad, group_sizes=sizes,
+                    autocast_kwargs={"enabled": False},
+                )
+        assert pool.fetches == before
+    finally:
+        if active:
+            experts._forward_lock.release()
+    monkeypatch.undo()
+    assert experts._forward_lock.acquire(blocking=False)
+    experts._forward_lock.release()
