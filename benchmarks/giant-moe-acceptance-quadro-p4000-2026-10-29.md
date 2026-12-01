@@ -86,14 +86,14 @@ The evidence includes the two event journals and the constrained evaluation and 
 summaries. The original preparation is recorded in the October 28 failed-reload journal.
 
 ```text
-benchmarks/evidence/b6-20261028/real-giant/{events.jsonl,failed-reload-trial-events.jsonl}
-benchmarks/evidence/b6-20261029/real-giant/{events.jsonl,evaluation-summary.json,ram-summary.json}
+benchmarks/evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/2026-10-28/{events.jsonl,failed-reload-trial-events.jsonl}
+benchmarks/evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/2026-10-29/{events.jsonl,evaluation-summary.json,ram-summary.json}
 ```
 
 ## 4. Commands
 
 The historical scripts and protocol are not published with this record. The October 29 scope
-wrapped the retained `runner.sh`, which invoked the RAM monitor around `experiment.sh`.
+wrapped `runner.sh`, which invoked the RAM monitor around `experiment.sh`.
 The latter runs the header planner, downloads the pinned snapshot and trains with the
 original protocol and evaluation files. It sets the execution environment in the script.
 
@@ -115,14 +115,14 @@ systemd-run --scope --unit=b6-final -p MemoryMax=32G -p MemorySwapMax=0 \
   --ram-phase-file /root/b6/phase3.txt --source-plan /root/b6/results/attempt3/source-plan/plan.json
 ```
 
-On October 28 the timed repeat loaded the cache made by the earlier trial. The retained
+On October 28 the timed repeat loaded the cache made by the earlier trial. The
 `retry3.sh` used `--restart-incomplete-cache` with the following output path.
 
 ```text
 /root/b6/results/real-retry3
 ```
 
-The retained `retry4.sh` ran the following command.
+The `retry4.sh` script ran the following command.
 
 ```bash
 export PYTHONPATH=/root/b6/repo:/root/b6/repo/src
@@ -136,12 +136,11 @@ export TORCHDYNAMO_DISABLE=1 HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1
 ```
 
 The acceptance tooling for `training.stream_expert_layout: per_expert` is pending.
-Its monitor and replay commands are below. For a new run, point `PROTOCOL` and
-`EVALUATION_DATA` at the files under `benchmarks/protocols/giant-moe-acceptance-2026-10-29/`
-used by that run. For historical replay, use the original files identified in the
-[evidence manifest](evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/SOURCES.md)
-because the recorded journal binds their exact bytes. Decompress the retained
-`ram-samples.jsonl.gz` for `RAM_SAMPLES`.
+Its monitor and replay commands are below. The tooling and the fixtures under
+`benchmarks/protocols/giant-moe-acceptance-2026-10-29/` are pending with #3439. The recorded
+journal binds the exact bytes of the original protocol, and the original protocol and
+`ram-samples.jsonl.gz` are not published, so the recorded run cannot be replayed from this
+repository. The commands apply to a new run.
 
 ```bash
 # Monitor a new workload that emits the protocol's phase markers.
@@ -150,7 +149,7 @@ python -m benchmarks.harness.giant_moe_ram \
 # For a new run using the current fixtures:
 PROTOCOL=benchmarks/protocols/giant-moe-acceptance-2026-10-29/protocol.json
 EVALUATION_DATA=benchmarks/protocols/giant-moe-acceptance-2026-10-29/evaluation-data.json
-# Replay the prior pilot journal, or the constrained run with its RAM and evaluation receipts.
+# Check the journal of a new run with its RAM and evaluation receipts.
 python -m benchmarks.harness.giant_moe_verdict \
   --events "$EVENTS" --index "$INDEX" --gpu "$GPU_CSV" --output pilot-verdict.json
 python -m benchmarks.harness.giant_moe_acceptance_verdict \

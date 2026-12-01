@@ -69,12 +69,12 @@ threshold for `training.stream_source: ram` was 18.90 GB in this calculation.
 The Qwen header accounting totals 67,295,631,616 bytes for the inspected layout and
 20,990,515,456 bytes for the hypothetical layout. Both estimates include resident extras.
 
-The measurements and estimates above are retained in these files.
+The published files behind these measurements and estimates are below. The byte counts in
+`du.txt` and the console log `run.log` are not published.
 
 ```text
-benchmarks/evidence/b5-moonlight-20261109/attempt1/{run/journal.jsonl,acceptance-verdict.json}
-benchmarks/evidence/b5-moonlight-20261109/attempt1/{du.txt,nvidia-smi-samples.csv,run.log}
-benchmarks/evidence/b5-qwen35-20261109/{qwen35_plan.json,qwen35_tier.out}
+benchmarks/evidence/moe-adapter-and-ram-tier-rtx3070-2026-11-09/moonlight/{journal.jsonl,acceptance-verdict.json,nvidia-smi-samples.csv}
+benchmarks/evidence/moe-adapter-and-ram-tier-rtx3070-2026-11-09/qwen/{qwen35_plan.json,qwen35_tier.out}
 ```
 
 ## 4. Commands

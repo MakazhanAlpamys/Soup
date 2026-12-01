@@ -44,7 +44,7 @@ eviction request. The first step is reported separately from the median of steps
 |---|---:|
 | Planned / actual store bytes | 380,276,485,553 / 380,276,433,625 |
 | Preflight required / measured available before writing (bytes) | 405,632,188,590 / 509,206,491,136 |
-| Completed store files | 122 |
+| Completed store files (from the unpublished `store/resume.log`) | 122 |
 | Simulated preflight at 200,000,000,000 free bytes | Refused before writing |
 | Store page cache before / after eviction (bytes) | 78,781,139,337 / 0 |
 | Eviction time (seconds) | 6.3 |
