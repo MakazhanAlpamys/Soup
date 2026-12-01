@@ -908,7 +908,10 @@ class StreamingSetupMixin:
 
     #: Set by :meth:`_setup_streaming_transformers`; absent on a resident run.
     _stream_runtime = None
-    # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set.
+    # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set, or with
+    # `use_cut_ce` (Cut Cross-Entropy under streaming). Under `l2l` the window runs its own
+    # chunked head (utils/l2l_step.py); the hook is for the forwards outside the window
+    # (evaluation), which would otherwise build the full logits.
     _stream_loss_chunk_hook = None
     #: Set by :meth:`_stream_budget_lines` when the dense-retaining NF4 backward is
     #: predicted not to fit and the packed-state one is: the setup then routes the
@@ -1030,6 +1033,26 @@ class StreamingSetupMixin:
         # this configuration cannot work, and finding out minutes into disk I/O
         # is worse than finding out now.
         refuse_if_data_parallel(self.device)
+        if getattr(tcfg, "use_cut_ce", False):
+            # Also before the sharding: the kernel is first imported at the first labelled
+            # forward, and a missing package must not cost a shard write.
+            from soup_cli.utils.cut_ce import check_cut_ce_available
+
+            if not check_cut_ce_available():
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers needs the "
+                    "cut_cross_entropy package, which is not importable. Install it "
+                    "(pip install cut-cross-entropy) or set use_cut_ce=false."
+                )
+            targets = getattr(tcfg.lora, "target_modules", None)
+            names = [targets] if isinstance(targets, str) else list(targets or ())
+            if "lm_head" in names:
+                raise ValueError(
+                    "training.use_cut_ce cannot train the streamed output head: "
+                    "training.lora.target_modules includes 'lm_head', and the kernel reads "
+                    "only the base weight, so the adapter would get no gradient. Remove "
+                    "'lm_head' from lora.target_modules or set use_cut_ce=false."
+                )
 
         from soup_cli.utils.expert_stream import EXPERT_LAYOUT_PER_EXPERT
         from soup_cli.utils.fp8_block import (
@@ -1753,13 +1776,17 @@ class StreamingSetupMixin:
             raise
         if fast_lora_counts is not None:
             console.print(f"[green]{fast_lora_summary(fast_lora_counts)}[/]")
-        loss_chunk = getattr(tcfg, "stream_loss_chunk", None)
-        if loss_chunk is not None:
+        from soup_cli.utils.stream_loss_chunk import stream_loss_impl
+
+        loss_impl = stream_loss_impl(tcfg)
+        if loss_impl is not None:
             # #1693 -- before the probe, so that it measures the step that runs.
             from soup_cli.utils.stream_loss_chunk import ChunkedHeadLoss, causal_lm_of
 
             try:
-                self._stream_loss_chunk_hook = ChunkedHeadLoss(causal_lm_of(model), loss_chunk)
+                self._stream_loss_chunk_hook = ChunkedHeadLoss(
+                    causal_lm_of(model), getattr(tcfg, "stream_loss_chunk", None), loss_impl
+                )
             except Exception:
                 # As for #792's patch above: training's cleanup context has
                 # not started yet, so release the runtime here.
@@ -1980,6 +2007,7 @@ class StreamingSetupMixin:
             attach_l2l_state,
             make_l2l_trainer_class,
             refuse_unsupported_l2l,
+            sft_chunked_window_loss,
             unready_task_warning,
         )
         from soup_cli.utils.l2l_recipe import AVAILABLE_CODECS, refuse_distributed_l2l
@@ -2015,6 +2043,8 @@ class StreamingSetupMixin:
                 "gradient_accumulation_steps must equal the L2L recipe's effective k; "
                 "L2L does not resize the optimizer schedule or trim batches"
             )
+        if loss is None and getattr(tcfg, "stream_loss_chunk", None) is not None:
+            loss = sft_chunked_window_loss(int(tcfg.stream_loss_chunk))
         trainer = make_l2l_trainer_class(base_cls)(**trainer_kwargs)
         attach_l2l_state(
             trainer,
@@ -2167,6 +2197,12 @@ class StreamingSetupMixin:
         # at one chunk. (`getattr`: the stand-in configs of #348 and #349 name
         # only the fields this method read when they were written.)
         loss_chunk = getattr(tcfg, "stream_loss_chunk", None)
+        cce_loss = loss_chunk is None and getattr(tcfg, "use_cut_ce", False)
+        if cce_loss:
+            # Cut Cross-Entropy never builds the logits; one chunk's worth is charged.
+            from soup_cli.utils.stream_loss_chunk import CCE_CHARGE_CHUNK
+
+            loss_chunk = CCE_CHARGE_CHUNK
         batch = tcfg.batch_size if isinstance(tcfg.batch_size, int) else 1
         # v0.72.4 — a paired loss concatenates chosen and rejected into ONE
         # tensor, so twice the rows reach the model per configured batch. The
@@ -2258,6 +2294,8 @@ class StreamingSetupMixin:
             "" if rows == batch else f" ({rows} rows — chosen+rejected are one concatenated tensor)"
         )
         chunked = "" if loss_chunk is None else f" in chunks of {loss_chunk} tokens"
+        if cce_loss:
+            chunked = f", Cut Cross-Entropy charged as {loss_chunk} tokens"
 
         def peak_line(value: int) -> str:
             return (
