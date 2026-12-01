@@ -128,6 +128,14 @@ optimizer updates; a triggering report stops further updates and saves the last
 adapter with the actual completed work and termination reason in
 `adapter_config.json`. Recovery and watchdogs on preference tasks remain refused.
 
+Explicit `training.lora.target_modules` names must all match the native model.
+MLX SFT, native preference trainers and GRPO refuse an unmatched name before
+adapter conversion or any optimizer update and list every missing target. Correct
+or remove those names; training no longer silently uses only the matching subset.
+Valid targets and the existing supported conversion types are unchanged. Implicit
+requests (`auto`, `[auto]`, an empty string or an empty list) keep the existing
+default Q/V matching behavior.
+
 For unquantized Llama text SFT, `training.lora.r: 0` selects
 [dense full fine-tuning](training.md#dense-llama-training-on-mlx), including bottom-layer
 freezing and standalone model checkpoints. Trainable weights and AdamW moments use
@@ -171,8 +179,9 @@ and final `soup_run.json`; see [Recorded base identity](#recorded-base-identity)
 An imported non-HF provider keeps its existing loading behavior, records no Hub
 revision and prints an explanatory line for a remote base. Local directories
 keep the ordinary unknown-identity message; cache paths keep their unverified-hint
-message. This does not bind MLX sweeps or
-independent inference, chat, serve, merge and export consumers.
+message. Single-process native MLX `soup sweep` uses the same identity rules per
+arm. Independent inference, chat, serve, merge and export consumers resolve their
+own bases.
 
 Native MLX LoRA adapters record an existing local base directory as its absolute,
 real path in `adapter_config.json`, including when training uses a relative path
@@ -229,9 +238,14 @@ embedding matrix in-place:
   $\Delta V \times D \times \text{sizeof(dtype)}$ bytes for tied embeddings (doubled for untied models).
   For example, adding 100 tokens to a 4096-dim bf16 model takes only 800 KB of parameters.
 - **Artifacts:** Checkpoints save adapter weights in standard `adapters.safetensors` (cleaned
-  of new vocabulary weights) alongside `added_tokens.safetensors` and `added_tokens_info.json`.
-  Downstream inference (`soup infer`, `soup chat`) and merge (`soup merge`) currently refuse
-  expanded vocabulary MLX checkpoints until consumer loading is unified ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
+  of new vocabulary weights) alongside `added_tokens.safetensors`, `added_tokens_info.json`
+  and tokenizer files. `soup chat --backend mlx`, `soup infer --backend mlx` (text), and
+  `soup merge --backend mlx` can read those files for dense tied and untied Llama bases
+  trained with ordinary linear LoRA. Keep the complete adapter directory. The merged model
+  contains the enlarged embeddings and tokenizer and reloads independently of the adapter.
+  Expanded adapters remain unsupported in serve, export and evaluation.
+  Quantized bases, DoRA and adaptation of the vocabulary modules themselves are outside this
+  loading path ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
 
 #### DPO on MLX
 
@@ -843,11 +857,12 @@ Cloud training exits 2 before writing a stub for `--push-as`, `--gate`, `--resum
 Use the local `soup train` command for those options. `--dry-run` is accepted for
 plan-only cloud runs. Combining it with `--cloud-submit` exits 2 before a submission.
 
-A local `data.train` is refused at plan time too, naming the field and pointing at a Hub dataset
-id (every built-in template sets one, so users hit this first). The same applies to local model
-paths (`base`, `teacher_model`, `reward_model`, `mole_task_adapters`): they are refused at plan
-time rather than silently shipped. Uploading local input files is tracked in
-[#1704](https://github.com/MakazhanAlpamys/Soup/issues/1704) and is not done yet.
+Local `data.train` files are uploaded automatically for Lambda Labs and Modal cloud training. This support addresses [issue #1704](https://github.com/MakazhanAlpamys/Soup/issues/1704).
+Files must be regular files inside the project directory, without symlinked path components, dotfiles, or dot-directories. The combined upload size must not exceed 256 MiB. Local `data.train` directories are refused.
+For Lambda, the controller uploads the files to the instance and creates an `inputs-ready` marker after the upload completes. Cloud-init waits up to 20 minutes for this marker before starting training.
+For Modal, the generated app obtains the `soup-outputs` volume using `modal.Volume.from_name(..., create_if_missing=True)`. Its local entrypoint uploads each input using `modal volume put --force` to `/<run-name>/inputs/` on that volume. Uploaded input files are not downloaded back into the local output directory when training finishes. The Modal CLI and Python SDK were not installed in the development environment, so the CLI version and a live `modal volume put` execution were not verified.
+RunPod does not support uploading local training files and refuses them at plan time. Use a Hugging Face Hub dataset ID instead. Other local files referenced by dataset rows, such as image or audio files, are not uploaded automatically and remain unsupported.
+The same local-path restrictions apply to model paths (`base`, `teacher_model`, `reward_model`, `mole_task_adapters`): they are refused at plan time rather than silently shipped.
 
 ```bash
 pip install "soup-cli[modal]"   # only needed for live submit
@@ -864,7 +879,8 @@ soup train --config soup.yaml --cloud modal --gpu a100 --cloud-submit
 `soup_modal_app.py` builds an image with `soup-cli[train]` pinned to your running version, writes
 the embedded config inside the container, and runs `soup train` on the chosen GPU.
 
-Run outputs are written to the `soup-outputs` Modal volume (created on first use), in a directory
+Run outputs are written to the `soup-outputs` Modal volume, declared with
+`create_if_missing=True`, in a directory
 named after the run (`soup-<12 hex>`), so checkpoints outlive the container. When the run ends,
 including after a failed run, the app downloads every file in that directory into your local
 output directory. To retry the download, use the Modal CLI's `volume get` subcommand with the
@@ -1158,7 +1174,7 @@ it does not create a public repository on its own. Pass `--push-public` to creat
 one, or create the repository yourself first and run again. `--hf-resume` only reads the
 repository; a repository it finds missing is created by the same rule when training starts.
 
-**Hugging Face Space hardware:** pass `--hardware <slug>` to `soup deploy hf-space` when creating a Space (for example, `--hardware zero-a10g`). The value must be a lowercase hardware slug; available tiers and account access are determined by Hugging Face. Some accounts cannot create a new Gradio or Docker Space on the default `cpu-basic` hardware and receive HTTP 402; choose a tier your account can use with `--hardware`. For an existing Space, `create_repo(..., exist_ok=True)` returns without changing its hardware, so this option applies only when the Space is created. For `zero-*` hardware, the built-in `gradio-chat` template uses `@spaces.GPU` and includes `spaces` in its generated requirements. The built-in `streamlit-chat` template is refused with ZeroGPU. A custom `--template-dir` is uploaded unchanged; `--hardware` selects only the Space tier.
+**Hugging Face Space hardware:** pass `--hardware <slug>` to `soup deploy hf-space` when creating a Space (for example, `--hardware zero-a10g`). The value must be a lowercase hardware slug; available tiers and account access are determined by Hugging Face. Some accounts cannot create a new Gradio or Docker Space on the default `cpu-basic` hardware and receive HTTP 402; choose a tier your account can use with `--hardware`. For an existing Space, `create_repo(..., exist_ok=True)` returns without changing its hardware, so this option applies only when the Space is created. For `zero-*` hardware, the built-in `gradio-chat` template uses `@spaces.GPU` and includes `spaces` in its generated requirements. The built-in `streamlit-chat` template is refused with ZeroGPU. A custom `--template-dir` is uploaded as-is; `--hardware` selects only the Space tier. For `zero-*` hardware, Soup warns before confirmation that the custom template must use Gradio, include `spaces` in `requirements.txt`, and decorate GPU-dependent functions with `@spaces.GPU`.
 
 Hugging Face no longer creates new Spaces with the Streamlit SDK. Soup keeps `streamlit-chat` available for existing deployments and prints a deprecation warning for it and for custom template directories detected as Streamlit in v0.78.0. Use `--template gradio-chat` (or a custom Gradio template) for new Spaces. If the Hub response names the `sdk` field and an SDK value, Soup identifies the Streamlit refusal, suggests `gradio-chat`, and includes the Hub response; unrelated Hub errors keep their usual message.
 
@@ -1366,6 +1382,21 @@ Every arm builds the trainer `soup train` builds for the config's `task` and
 `backend`, so an arm on a `task: distill` config distills, and an arm on
 `backend: mlx` uses the MLX wrapper.
 
+The summary ranks the arms by their last validation loss when every ranked arm
+recorded one (`data.val_split` above 0, the default 0.1). It ranks by final training
+loss, as before, in two cases. One is when any ranked arm has no validation loss, or its
+last one is not a finite number. The other is when the sweep changes a `data.` setting
+such as `data.val_split` or `data.max_length`, because then each arm measures
+validation loss on different rows.
+The `data.replay` settings are the exception: replay rows go into the training split
+only, so every arm keeps the same validation rows and the ranking stays on validation
+loss.
+Failed arms and arms with no finite training loss are listed last and never ranked, as
+before. A line under the table names the metric it ranked by, and the `Best run` line
+names the table's first row. The training loss keeps falling while a run memorizes its
+data, so on training loss the arm with the most epochs tends to rank first.
+`--early-stop` still compares final training losses.
+
 
 ## Model Comparison
 
@@ -1473,6 +1504,9 @@ report receipts literally, preserving emoji aliases and backslashes. Terminal co
 and bidi marks are removed from the display only; measurement inputs and JSON reports
 keep their original values.
 Backend parsing and its diagnostic messages retain their existing behavior.
+
+If an HTTP client fails to provide status metadata, Soup can still recognize explicit
+HTTP 401 or 403 wording in the error message and show an authentication or permissions hint.
 
 Soup shows friendly error messages by default (2-3 lines with a fix suggestion). For full tracebacks:
 
@@ -1695,6 +1729,14 @@ commits if the Hub moves during a sweep; each arm's `runs` row shows which one i
 used. Each completed arm writes `soup_run.json` beside its final artifact, so a
 copied adapter retains the commit for `soup merge` and `soup export`. A sweep arm's
 training-data hash stays unknown in both its row and file.
+
+Single-process native MLX sweep arms also bind one commit per arm when the
+imported MLX-LM loader uses Hugging Face Hub. The commit covers the first RoPE
+config read and native model, weights and tokenizer loads. The configured base ID
+stays the same in the run row and `soup_run.json`. Local, cached and unknown
+identities follow the native training behavior above. If a download of a resolved
+commit fails, the arm fails with the download error. Retry when that snapshot is
+available.
 
 For a multi-process Hugging Face Transformers `soup train` launch, global rank zero
 resolves the base once and broadcasts its nullable result before trainer setup.
@@ -1963,7 +2005,12 @@ soup why run_2026_abc    # specific run id (or prefix)
 
 Detects: NaN/Inf loss, plateau (≥30 steps with <0.5% change), divergence
 (loss > 3× initial), persistent high gradient norm, learning rate outside the
-typical `[1e-6, 5e-3]` band. Pure rule-based — no model calls.
+typical `[1e-6, 5e-3]` band, and a validation loss that ended at least 5% above
+its lowest value when the lowest came at an earlier evaluation (`val_loss_rose`).
+That finding names the epoch with the lowest validation loss, the minutes the run
+spent after it, and the `training.epochs` value to try next. It does not change the
+run: the saved adapter is still the one from the end of training. Pure rule-based —
+no model calls.
 
 ### `soup tui`
 

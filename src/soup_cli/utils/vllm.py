@@ -274,6 +274,7 @@ def create_vllm_engine(
     sleep_mode: bool = False,
     trust_remote_code: bool = False,
     vllm_cache_dtype: Optional[str] = None,
+    base_revision: Optional[str] = None,
 ):
     """Create a vLLM AsyncLLMEngine for serving.
 
@@ -296,6 +297,7 @@ def create_vllm_engine(
         vllm_cache_dtype: KV-cache dtype accepted by the installed vLLM
             version (for example, ``bfloat16``, ``float16``, or ``fp8``).
             None uses vLLM's default.
+        base_revision: Recorded Hub commit for the LoRA base and its tokenizer.
 
     Returns:
         (engine, engine_model_name) tuple.
@@ -310,6 +312,10 @@ def create_vllm_engine(
 
     # For LoRA adapters, load the base model and apply LoRA at request time
     if is_adapter and base_model:
+        revision_kwargs = (
+            {"revision": base_revision, "tokenizer_revision": base_revision}
+            if base_revision else {}
+        )
         engine_args = AsyncEngineArgs(
             model=base_model,
             enable_lora=True,
@@ -320,6 +326,7 @@ def create_vllm_engine(
             trust_remote_code=trust_remote_code,
             enable_prefix_caching=enable_prefix_caching,
             **kv_cache_kwargs,
+            **revision_kwargs,
         )
         if max_model_len is not None:
             engine_args.max_model_len = max_model_len

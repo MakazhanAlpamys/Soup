@@ -63,7 +63,12 @@ def export(
         None,
         "--output",
         "-o",
-        help="Output file path. Default: <model-name>.<quant>.gguf",
+        help=(
+            "Output path: a file or a directory, depending on --format. "
+            "GGUF writes a file (default: <model-name>.<quant>.gguf). "
+            "ONNX and TensorRT write a directory (default: <model-name>_onnx "
+            "or <model-name>_trt, next to the model)."
+        ),
     ),
     base: Optional[str] = typer.Option(
         None,
@@ -86,7 +91,8 @@ def export(
         help=(
             "ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, "
             "3=unusable validation. Other export option conflicts also use 2; "
-            "inspect the diagnostic."
+            "inspect the diagnostic. Validation loads the source model on CPU in float32 "
+            "(about 4 bytes per parameter for weights alone)."
         ),
     ),
     prompts: Optional[str] = typer.Option(
@@ -986,6 +992,9 @@ def _export_onnx(
         if validation_prompts is not None:
             from soup_cli.eval.onnx_check import validate_onnx_export
 
+            failed_output = (
+                f"ONNX output remains at {strip_control(output_path)}. Validation did not pass."
+            )
             try:
                 result = validate_onnx_export(
                     source_path, output_path, validation_prompts,
@@ -994,7 +1003,8 @@ def _export_onnx(
             except Exception as exc:
                 console.print(Text(
                     f"ONNX validation could not run: {strip_control(exc)}\n"
-                    'Check the graph, inputs and dependencies: pip install "soup-cli[onnx]".',
+                    'Check the graph, inputs and dependencies: pip install "soup-cli[onnx]".\n'
+                    f"{failed_output}",
                     style="red",
                 ))
                 raise typer.Exit(3) from exc
@@ -1008,6 +1018,7 @@ def _export_onnx(
                 title="ONNX Logits Validation",
             ))
             if not result.passed:
+                console.print(Text(failed_output, style="red"))
                 raise typer.Exit(2)
     finally:
         _remove_merge_dir(merge_dir)
