@@ -790,3 +790,124 @@ def test_the_source_factory_refuses_partial_ram_off_the_disk_tier(tmp_path):
             str(tmp_path), 5, specs, False, None, "ram", shard_paths=paths,
             partial_ram_budget=PartialRamBudget(1_000_000, 0, 68), cacheable_layers=5,
         )
+
+
+def _partial(tmp_path, *, cached=1, **options):
+    paths, specs = shards(tmp_path)
+    settings = {
+        "budget": PartialRamBudget(1_000_000, 0, cached * 68), "pin": False,
+        "shard_paths": paths, **options,
+    }
+    return PartialRamSource(str(tmp_path), settings.pop("n_layers", 5), specs, **settings)
+
+
+@pytest.mark.parametrize(
+    ("options", "error", "message"),
+    [
+        ({"budget": None}, TypeError, "An explicit PartialRamBudget is required"),
+        ({"n_layers": 0}, ValueError, "n_layers must be positive"),
+        ({"n_layers": True}, ValueError, "n_layers must be positive"),
+        ({"cacheable_layers": -1}, ValueError, "cacheable_layers must name a decoder prefix"),
+        ({"cacheable_layers": 6}, ValueError, "cacheable_layers must name a decoder prefix"),
+        ({"cacheable_layers": True}, ValueError, "cacheable_layers must name a decoder prefix"),
+    ],
+)
+def test_a_bad_source_argument_is_refused(tmp_path, options, error, message):
+    with pytest.raises(error) as excinfo:
+        _partial(tmp_path, **options)
+    assert str(excinfo.value) == message
+
+
+@pytest.mark.parametrize("case", ["limit", "reserved", "type"])
+def test_a_shared_budget_that_differs_from_the_envelope_is_refused(tmp_path, case):
+    from types import SimpleNamespace
+
+    from soup_cli.utils.host_memory_budget import HostMemoryBudget
+
+    shared = {
+        "limit": HostMemoryBudget(999_999, 0),
+        "reserved": HostMemoryBudget(1_000_000, 1),
+        "type": SimpleNamespace(limit_bytes=1_000_000, reserved_bytes=0),
+    }[case]
+    with pytest.raises(ValueError) as excinfo:
+        _partial(tmp_path, host_budget=shared)
+    assert str(excinfo.value) == (
+        "shared host budget must match the explicit limit and fixed reservation"
+    )
+
+
+@pytest.mark.parametrize(("cached", "ram", "disk"), [(0, False, True), (5, True, False)])
+def test_a_source_opens_only_the_parts_it_uses(tmp_path, cached, ram, disk):
+    source = _partial(tmp_path, cached=cached)
+    try:
+        assert (source._ram is not None, source._disk is not None) == (ram, disk)
+    finally:
+        source.close()
+
+
+def test_release_passes_the_event_to_the_disk_source(tmp_path, monkeypatch):
+    source = _partial(tmp_path)
+    released = []
+    monkeypatch.setattr(source._disk, "release", lambda *args: released.append(args))
+    try:
+        event = object()
+        source.release(3, event)
+        assert released == [(2, event)]
+        assert source._events == []
+    finally:
+        source._events.clear()
+        source.close()
+
+
+def test_close_returns_the_lease_and_waits_for_pending_disk_copies(tmp_path):
+    from soup_cli.utils.host_memory_budget import HostMemoryBudget
+
+    shared = HostMemoryBudget(1_000_000, 0)
+    source = _partial(tmp_path, host_budget=shared)
+    assert shared.used_bytes == source.host_allocated_bytes > 0
+
+    class Event:
+        waited = 0
+
+        def synchronize(self):
+            self.waited += 1
+
+    event = Event()
+    source._disk._drain = [event]
+    source.close()
+    assert event.waited >= 1
+    assert shared.used_bytes == 0
+
+
+def test_a_live_reader_keeps_the_lease_until_a_later_close(tmp_path, monkeypatch):
+    from soup_cli.utils.host_memory_budget import HostMemoryBudget
+
+    shared = HostMemoryBudget(1_000_000, 0)
+    source = _partial(tmp_path, host_budget=shared)
+    charged = shared.used_bytes
+
+    class Reader:
+        name, alive, joined = "reader-sentinel", True, 0
+
+        def __init__(self, ident):
+            self.ident = ident
+
+        def is_alive(self):
+            return self.alive
+
+        def join(self, timeout):
+            assert timeout >= 0
+            self.joined += 1
+
+    started, unstarted = Reader(1), Reader(None)
+    unstarted.alive = False
+    monkeypatch.setattr(source, "_disk_threads", lambda _disk: [started, unstarted])
+    with pytest.raises(RuntimeError, match="still owned by .'reader-sentinel'.; the stream"):
+        source.close()
+    assert (started.joined, unstarted.joined) == (1, 0)
+    assert shared.used_bytes == charged and source._ram is not None
+    with pytest.raises(RuntimeError, match="closed or closing"):
+        source.get(0, "weight")
+    started.alive = False
+    source.close()
+    assert shared.used_bytes == 0
