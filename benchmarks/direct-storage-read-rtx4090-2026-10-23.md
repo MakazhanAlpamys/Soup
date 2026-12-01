@@ -82,4 +82,4 @@ Measured by @nurseit14
 
 Evidence: benchmarks/evidence/direct-storage-read-rtx4090-2026-10-23/
 
-1 of the 3 source files listed in its `SOURCES.md` is published there. The measurement code is not published with this record.
+1 of the 3 source files listed in its `SOURCES.md` is published there. The requested byte counts and several capability metrics are in no published file, so those rows cannot be rechecked from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

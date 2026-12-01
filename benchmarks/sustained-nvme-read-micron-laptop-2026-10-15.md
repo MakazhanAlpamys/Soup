@@ -16,14 +16,14 @@ software was Python 3.11.15, psutil 7.2.2 and smartctl 7.5. The CPU model is
 unspecified. The workload used raw synthetic bytes. A model, tensor dtype,
 GPU, VRAM, CUDA and torch were inapplicable.
 
-The `runner/sustained.py` harness in the reproduction archive reads a
+The `runner/sustained.py` harness (not published) reads a
 32 GiB fixture (34,359,738,368 bytes) of OS-generated random bytes using
 `open_direct` with Windows unbuffered I/O. It reads sequentially in aligned
 4 MiB chunks and wraps at end of file. The harness checked the fixture's
 certificate, size and modification time at run time. For the recorded
 `seq4m` run, `REPO` denotes the checkout used to validate the protocol
-commit `COMMIT`. The offline command uses the extracted reproduction tools and
-raw-results archive.
+commit `COMMIT`. The offline command uses the reproduction tools and raw-results
+archive, which are not published either.
 
 ```text
 python runner/sustained.py run --pattern seq4m --repo REPO --commit COMMIT
@@ -83,4 +83,4 @@ Measured by @Artix6034
 
 Evidence: benchmarks/evidence/sustained-nvme-read-micron-laptop-2026-10-15/
 
-2 of the 5 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+2 of the 5 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
