@@ -239,3 +239,64 @@ def test_pinned_cache_through_real_cuda_rotating_pool(tmp_path, monkeypatch, dep
     finally:
         ours.close()
         shipped.close()
+
+
+def test_a_failed_wait_at_close_still_stops_the_range_workers(tmp_path, monkeypatch):
+    _folder, specs, ours = source(tmp_path, monkeypatch)
+    idx = ours.ram_cache_stats()["indices"][0]
+    waits = []
+
+    class Event:
+        def synchronize(self):
+            waits.append(1)
+            raise RuntimeError("wait failed sentinel")
+
+        def query(self):
+            return False
+
+    ours.get(idx, next(iter(specs[idx])))
+    ours.release(idx, Event())
+    workers = [thread for pool in ours._pools.values() for thread in pool._threads]
+    assert workers and all(thread.is_alive() for thread in workers)
+    with pytest.raises(RuntimeError, match="sentinel"):
+        ours.close()
+    for thread in workers:
+        thread.join(timeout=10.0)
+    assert not any(thread.is_alive() for thread in workers)
+    assert ours._cache_arenas  # the copy may still read them
+    ours.close()
+    assert waits == [1]
+
+
+def test_an_unknown_ram_figure_is_the_reason_the_cache_is_empty(tmp_path, monkeypatch):
+    from functools import partial
+
+    from soup_cli.utils import layer_stream, stream_ram_cache
+
+    monkeypatch.setattr(layer_stream, "free_ram_bytes", lambda: None)
+    missing = tmp_path / "missing"
+    monkeypatch.setattr(
+        stream_ram_cache, "available_memory",
+        partial(stream_ram_cache.available_memory, cgroup_file=missing, mountinfo_file=missing),
+    )
+    folder = _shards(tmp_path, n_layers=8)
+    specs = RamSource.layer_specs_from_shards(folder, 8)
+    ours = AsyncDiskSource(folder, 8, specs, pin=False, read_ahead=2, ram_cache_bytes=16384)
+    try:
+        stats = ours.ram_cache_stats()
+        assert stats["indices"] == []
+        assert stats["reason"] == (
+            "the available RAM is unknown: available host RAM is unknown"
+        )
+    finally:
+        ours.close()
+
+
+def test_a_small_budget_keeps_its_own_reason(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=1)
+    try:
+        assert ours.ram_cache_stats()["reason"] == (
+            "no repeated layer fits the safe allocation budget"
+        )
+    finally:
+        ours.close()

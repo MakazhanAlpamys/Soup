@@ -26,8 +26,8 @@ Verdict taxonomy (matching the Soup gate taxonomy):
                   output the exported model reverted to the base; exit 2.
   LOW_AGREEMENT — agreement fell below ``min_agreement`` without a clean
                   delta-lost case; exit 2.
-  NO_EVIDENCE   — none of the prompts exposed an adapter change, so fidelity
-                  cannot be verified; exit 2.
+  NO_EVIDENCE   — no live prompts exposed an adapter change, or only stubs
+                  ran, so fidelity cannot be verified; exit 2.
 
 Only HuggingFace safetensors directories are supported for live
 generation.  Standalone GGUF files, MLX-fused directories, and other
@@ -198,21 +198,23 @@ class ModelEvaluator(Protocol):
 
 
 class FunctionModelEvaluator:
-    """Adapts a simple callable or stub generator into a ModelEvaluator."""
+    """Adapts a text or token-aware callable into a ModelEvaluator."""
 
     def __init__(
         self,
-        gen_fn: Callable[[str], str],
+        gen_fn: Callable[[str], str | GenerationOutput],
         nll_fn: Optional[Callable[[list[str]], float]] = None,
     ) -> None:
         self._gen_fn = gen_fn
         self._nll_fn = nll_fn
 
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:  # noqa: ARG002
-        out_text = self._gen_fn(prompt)
+        output = self._gen_fn(prompt)
+        if isinstance(output, GenerationOutput):
+            return output
         # Approximate tokens via utf-8 bytes for synthetic / stub functions without a tokenizer
-        token_ids = list(out_text.encode("utf-8"))
-        return GenerationOutput(text=out_text, token_ids=token_ids)
+        token_ids = list(output.encode("utf-8"))
+        return GenerationOutput(text=output, token_ids=token_ids)
 
     def compute_nll(self, texts: list[str]) -> float:
         if self._nll_fn is not None:
@@ -230,9 +232,9 @@ def _coerce_evaluator(
         return evaluator_or_callable  # type: ignore[return-value]
 
     # It's a callable
-    def _adapted(prompt: str) -> str:
+    def _adapted(prompt: str) -> str | GenerationOutput:
         res = evaluator_or_callable(prompt)  # type: ignore[operator]
-        return res.text if isinstance(res, GenerationOutput) else str(res)
+        return res if isinstance(res, GenerationOutput) else str(res)
 
     return FunctionModelEvaluator(_adapted)
 
@@ -373,12 +375,13 @@ def load_prompts_file(path: str) -> list[str]:
     import json
 
     result: list[str] = []
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         for lineno, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
             if not line:
                 continue
 
+            prompt = line
             if line.startswith("{"):
                 try:
                     obj = json.loads(line)
@@ -398,7 +401,6 @@ def load_prompts_file(path: str) -> list[str]:
                             f"{path}:{lineno}: 'prompt' field must be a string, "
                             f"got {type(prompt).__name__}"
                         )
-                    result.append(prompt)
                 elif "instruction" in obj:
                     # Alpaca format: instruction + optional input
                     instruction = obj["instruction"]
@@ -412,7 +414,6 @@ def load_prompts_file(path: str) -> list[str]:
                         prompt = f"{instruction}\n\n{inp}".strip()
                     else:
                         prompt = instruction
-                    result.append(prompt)
                 elif "messages" in obj:
                     # ChatML format: list of messages dicts [{"role": ..., "content": ...}]
                     msgs = obj["messages"]
@@ -421,15 +422,16 @@ def load_prompts_file(path: str) -> list[str]:
                             f"{path}:{lineno}: 'messages' field must be a list, "
                             f"got {type(msgs).__name__}"
                         )
-                    content_parts = []
-                    for m in msgs:
-                        if isinstance(m, dict) and "content" in m and isinstance(m["content"], str):
-                            content_parts.append(m["content"])
+                    content_parts = [
+                        m["content"] for m in msgs
+                        if isinstance(m, dict) and m.get("role") in ("user", "system")
+                        and isinstance(m.get("content"), str)
+                    ]
                     if not content_parts:
                         raise ValueError(
-                            f"{path}:{lineno}: 'messages' list contained no text content"
+                            f"{path}:{lineno}: 'messages' needs text from a user or system turn"
                         )
-                    result.append("\n\n".join(content_parts))
+                    prompt = "\n\n".join(content_parts)
                 else:
                     raise ValueError(
                         f"{path}:{lineno}: JSON object missing recognizable prompt key "
@@ -438,14 +440,14 @@ def load_prompts_file(path: str) -> list[str]:
             elif line.startswith('"') and line.endswith('"') and len(line) >= 2:
                 try:
                     obj = json.loads(line)
-                    if isinstance(obj, str):
-                        result.append(obj)
-                    else:
-                        result.append(line)
                 except json.JSONDecodeError:
-                    result.append(line)
-            else:
-                result.append(line)
+                    pass
+                else:
+                    if isinstance(obj, str):
+                        prompt = obj
+            if not prompt.strip():
+                raise ValueError(f"{path}:{lineno}: prompt must not be blank")
+            result.append(prompt)
     if not result:
         raise ValueError(f"'{path}' contains no prompts.")
     return result
@@ -579,12 +581,12 @@ def _aggregate_rows_and_nll(
             if dist_exp_base < dist_exp_ref:
                 nll_delta_lost = True
 
-    delta_lost = delta_lost_generation or nll_delta_lost
+    delta_lost = not stub and (delta_lost_generation or nll_delta_lost)
 
     if delta_lost:
         verdict = "DELTA_LOST"
         passed = False
-    elif not active_rows:
+    elif stub or not active_rows:
         verdict = "NO_EVIDENCE"
         passed = False
     elif overall_agreement < min_agreement:
@@ -611,6 +613,11 @@ def _aggregate_rows_and_nll(
 
 # Type alias for a model factory callable.
 ModelFactory = Callable[[], ModelEvaluator]
+
+
+def _validate_min_agreement(value: float) -> None:
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("min_agreement must be between 0 and 1.")
 
 
 def run_export_check_from_factories(
@@ -640,7 +647,7 @@ def run_export_check_from_factories(
     prompts:
         Prompts to run. Defaults to :data:`_DEFAULT_PROMPTS` when ``None``.
     min_agreement:
-        Minimum required average ``agree_export_ref`` score across active prompts.
+        Minimum required average ``agree_export_ref`` score across active prompts. Range [0, 1].
     compute_nll:
         Whether to calculate causal next-token NLL over the ``--prompts`` texts
         (prefer prompts the adapter was not trained on).
@@ -653,6 +660,7 @@ def run_export_check_from_factories(
     """
     import gc
 
+    _validate_min_agreement(min_agreement)
     effective_prompts = prompts if prompts is not None else list(_DEFAULT_PROMPTS)
     if not effective_prompts:
         raise ValueError("No prompts provided.")
@@ -721,7 +729,7 @@ def run_export_check(
         Prompts to run. Defaults to :data:`_DEFAULT_PROMPTS` when ``None``.
     min_agreement:
         Minimum required average ``agree_export_ref`` score across prompts
-        where the adapter changes the base model's output. The default 0.80
+        where the adapter changes the base model's output. Range [0, 1]. The default 0.80
         allows minor wording drift while the closer-to-base check still
         rejects an export that has reverted to base behavior.
     compute_nll:
@@ -734,6 +742,7 @@ def run_export_check(
     -------
     ExportCheckResult
     """
+    _validate_min_agreement(min_agreement)
     effective_prompts = prompts if prompts is not None else list(_DEFAULT_PROMPTS)
     if not effective_prompts:
         raise ValueError("No prompts provided.")

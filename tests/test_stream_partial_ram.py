@@ -675,3 +675,21 @@ def test_trainer_setup_consumes_budget_and_reports_cache(tmp_path, monkeypatch):
         runtime = getattr(wrapper, "_stream_runtime", None)
         if runtime is not None:
             runtime.close()
+
+
+@pytest.mark.parametrize("cgroup_limit", ["max", "unreadable"])
+def test_trainer_refuses_a_ram_cache_without_a_ram_reading(tmp_path, monkeypatch, cgroup_limit):
+    from unittest.mock import Mock
+
+    from soup_cli.utils import layer_stream_runtime
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    wrapper.config.training.stream_partial_ram = None
+    wrapper.config.training.stream_ram_cache_mb = 64
+    available = None if cgroup_limit == "max" else 32 * 2**30
+    _mock_host_memory(tmp_path, monkeypatch, available=available, cgroup_limit=cgroup_limit)
+    build = Mock(side_effect=AssertionError("the cache must be admitted before runtime build"))
+    monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", build)
+    with pytest.raises(ValueError, match="training.stream_ram_cache_mb requires a known host RAM"):
+        wrapper.setup(dataset)
+    build.assert_not_called()
