@@ -92,7 +92,8 @@ def benchmark(
     ),
     batch_size: int = typer.Option(
         8, "--batch-size",
-        help="Batch size for evaluation",
+        min=1,
+        help="Batch size for evaluation (at least 1)",
     ),
     run_id: Optional[str] = typer.Option(
         None, "--run-id",
@@ -112,6 +113,16 @@ def benchmark(
     ),
 ):
     """Evaluate on standard benchmarks (wraps lm-evaluation-harness)."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     # Resolve the run before anything is loaded: a bad --run-id must not cost
     # a model load (#2742).
     resolved_run_id = _resolve_run_id(run_id)
@@ -133,6 +144,12 @@ def benchmark(
         adapter_info = json.loads(adapter_config.read_text())
         base_model = adapter_info.get("base_model_name_or_path", "")
         if base_model:
+            if isinstance(base_model, str):
+                try:
+                    refuse_reward_artifact(base_model)
+                except ValueError as exc:
+                    console.print(str(exc), markup=False)
+                    raise typer.Exit(1) from exc
             _reject_lm_eval_injection(
                 base_model, "base_model_name_or_path (from adapter_config.json)"
             )
@@ -426,6 +443,16 @@ def custom(
     ),
 ):
     """Run custom evaluation tasks from a JSONL file."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.eval.custom import load_eval_tasks
 
     # Resolve the run before anything is loaded: a bad --run-id must not cost
@@ -570,10 +597,21 @@ def judge(
     ),
 ):
     """Evaluate model outputs using LLM-as-a-judge."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (target,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.eval.judge import (
         JudgeDownError,
         JudgeEvaluator,
         JudgeUnavailableError,
+        judge_model_label,
         load_rubric,
         rubric_file_label,
         validate_judge_api_base,
@@ -583,7 +621,7 @@ def judge(
     try:
         validate_judge_api_base(api_base)
     except ValueError as exc:
-        console.print(f"[red]{exc}[/]")
+        console.print(f"[red]{for_terminal(exc)}[/]")
         raise typer.Exit(1)
 
     # Load target data
@@ -630,8 +668,9 @@ def judge(
             console.print(f"[red]{for_terminal(message)}[/]")
             raise typer.Exit(1)
 
+    judge_label = judge_model_label(judge_model)
     console.print(
-        f"[dim]Judging {len(items)} responses with {judge_model} "
+        f"[dim]Judging {len(items)} responses with {for_terminal(judge_label, single_line=True)} "
         f"(provider: {provider})...[/]"
     )
 
@@ -722,7 +761,7 @@ def judge(
         tracker = ExperimentTracker()
         tracker.save_eval_result(
             model_path=target,
-            benchmark=f"judge:{judge_model}",
+            benchmark=f"judge:{judge_label}",
             score=results.overall_score,
             details={
                 "criteria_averages": results.criteria_averages,
@@ -769,6 +808,14 @@ def auto(
         raise typer.Exit(1)
 
     soup_config = load_config(str(config_path))
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        refuse_reward_artifact(soup_config.output)
+        refuse_reward_artifact(soup_config.base)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     output_dir = Path(soup_config.output)
 
     if not output_dir.exists():
@@ -1039,6 +1086,16 @@ def human(
     ),
 ):
     """Run human A/B evaluation between two models."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model_a, model_b):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.eval.human import (
         HumanEvalResults,
         HumanJudgment,
@@ -1369,6 +1426,16 @@ def gate_cmd(
     ),
 ) -> None:
     """Run an eval-gate suite standalone (post-hoc verdict)."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     if not 0.0 <= regression_threshold <= 1.0:
         console.print(
             "[red]--regression-threshold must be between 0.0 and 1.0[/]"
@@ -1381,6 +1448,7 @@ def gate_cmd(
 
     from soup_cli.eval.gate import (
         load_suite,
+        lost_baseline_coverage,
         resolve_baseline,
         run_gate,
         write_baseline_file,
@@ -1463,6 +1531,27 @@ def gate_cmd(
             for row in result.task_results
             if row.score is not None
         }
+        # #2951 — a run that could not score a task must not replace, or be
+        # written beside, a baseline that already covered it: the next run would
+        # have nothing to compare that task with. An empty map is left to the
+        # writer, which refuses it.
+        lost = lost_baseline_coverage(
+            scores,
+            required={task.name for task in eval_suite.tasks},
+            reference=baseline_scores,
+            output=write_baseline,
+        )
+        if lost:
+            if Path(write_baseline).exists():
+                outcome = f"keeping {quote_path(write_baseline)} as it was"
+            else:
+                outcome = f"not writing {quote_path(write_baseline)}"
+            console.print(
+                "[red]Cannot write --write-baseline:[/] "
+                f"{for_terminal(', '.join(lost))} not scored this run; "
+                f"{outcome}"
+            )
+            raise typer.Exit(EXIT_GATE_FAILED)
         try:
             written = write_baseline_file(write_baseline, scores)
         except (OSError, ValueError, TypeError) as exc:
@@ -1525,12 +1614,23 @@ def quant_check_cmd(
     Exits with code 0 on OK / MINOR, code 2 on MAJOR, code 1 on model loading
     or runtime errors, and code 3 on usage or input validation errors.
     """
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (before, after):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.eval.quant_check import (
+        _quality_result,
+        _score_eval_tasks,
         ensure_format,
         is_under_cwd,
         render,
         resolve_model_ref,
-        run_quant_check,
         stub_generator,
     )
 
@@ -1604,7 +1704,7 @@ def quant_check_cmd(
     # Pre-parse --tasks before any model is loaded (#2053): an unparseable
     # tasks file is a usage error (exit 3) with the loader's message, not a
     # late ValueError after both models have already been loaded. The parsed
-    # list is handed to run_quant_check so the file is read once, not once
+    # list is handed to the scorer so the file is read once, not once
     # per model. OSError (FileNotFoundError, IsADirectoryError,
     # PermissionError, ...) and ValueError (bad JSON / schema, decoding)
     # both mark a file the user wrote as unusable.
@@ -1647,45 +1747,38 @@ def quant_check_cmd(
             raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
     else:
         is_stub = False
-
-        try:
-            before_gen = make_model_generator(resolved_before)
-        except (OSError, ValueError, ImportError) as exc:
-            if not allow_stub:
+        scores = []
+        for side, model_ref in (("before", resolved_before), ("after", resolved_after)):
+            try:
+                generator = make_model_generator(model_ref)
+            except (OSError, ValueError, ImportError) as exc:
+                if not allow_stub:
+                    console.print(
+                        f"[red]Failed to load --{side} model ({model_ref}): {exc} "
+                        "(pass --allow-stub to score with deterministic stubs instead)[/]"
+                    )
+                    raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
+                if fmt != "json":
+                    console.print(
+                        f"[yellow]Failed to load --{side} model ({exc}); "
+                        "using deterministic stub.[/]"
+                    )
+                generator = stub_generator(side)
+                is_stub = True
+            try:
+                scores.append(_score_eval_tasks(pre_tasks, generator))
+            except (OSError, ValueError, ImportError, RuntimeError) as exc:
                 console.print(
-                    f"[red]Failed to load --before model ({resolved_before}): {exc} "
-                    "(pass --allow-stub to score with deterministic stubs instead)[/]"
+                    f"[red]Quantization comparison failed: {for_terminal(str(exc))}[/]"
                 )
                 raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
-            if fmt != "json":
-                console.print(
-                    f"[yellow]Failed to load --before model ({exc}); using deterministic stub.[/]"
-                )
-            before_gen = stub_generator("before")
-            is_stub = True
-
-        try:
-            after_gen = make_model_generator(resolved_after)
-        except (OSError, ValueError, ImportError) as exc:
-            if not allow_stub:
-                console.print(
-                    f"[red]Failed to load --after model ({resolved_after}): {exc} "
-                    "(pass --allow-stub to score with deterministic stubs instead)[/]"
-                )
-                raise typer.Exit(EXIT_RUNTIME_ERROR) from exc
-            if fmt != "json":
-                console.print(
-                    f"[yellow]Failed to load --after model ({exc}); using deterministic stub.[/]"
-                )
-            after_gen = stub_generator("after")
-            is_stub = True
-
-        result = run_quant_check(
-            before_gen=before_gen,
-            after_gen=after_gen,
-            tasks=pre_tasks,
-            stub=is_stub,
-        )
+            finally:
+                close = getattr(generator, "close", None)
+                if callable(close):
+                    close()
+                del close, generator
+        before_score, after_score = scores
+        result = _quality_result(before_score, after_score, stub=is_stub)
     rendered = render(result, fmt=fmt)
     if fmt == "table":
         console.print(rendered)
@@ -1760,3 +1853,8 @@ _register_v07110(app, console)
 from soup_cli.commands._eval_retention import register as _register_retention  # noqa: E402
 
 _register_retention(app, console)
+
+# Register v0.78.x subcommand (eval export-check — #2048)
+from soup_cli.commands._eval_export_check import register as _register_export_check  # noqa: E402
+
+_register_export_check(app, console)

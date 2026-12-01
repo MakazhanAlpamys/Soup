@@ -1,27 +1,25 @@
-"""The expanded-vocabulary refusal text points at the open tracker (#3089).
-
-#1986 and #1988 are closed; the two refusal messages in
-``utils/mlx_generation.py`` and ``commands/merge.py``, and the docs bullet, now
-cite #3089, the open issue that tracks lifting the refusal. The metadata is read
-before any model or MLX import, so the whole sentence is asserted here without
-MLX.
-"""
+"""Malformed or unsupported expanded adapters fail before a model load (#3089)."""
 
 from __future__ import annotations
 
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from soup_cli.cli import app
 from tests.conftest import strip_ansi
 
-_GENERATION = (
+_SERVE = (
     "Native MLX generation does not currently support artifacts with expanded "
     "vocabularies (#3089)"
 )
 _MERGE = "soup merge does not support adapters with expanded vocabularies (#3089)."
+_PEFT = "Expected native MLX metadata with a model identity, not a PEFT adapter"
+_INCOMPLETE = (
+    "Expanded MLX adapter requires added_tokens.safetensors and added_tokens_info.json"
+)
 
 
 def _text(output: str | None) -> str:
@@ -53,17 +51,17 @@ def _metadata_only_adapter(tmp_path: Path) -> Path:
     return adapter
 
 
-def test_chat_names_the_open_issue(tmp_path, monkeypatch):
+def test_mlx_chat_refuses_an_expanded_peft_adapter(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter = _expanded_adapter(tmp_path)
 
     result = CliRunner().invoke(app, ["chat", "--backend", "mlx", "--model", str(adapter)])
 
     assert result.exit_code == 1, (result.output, repr(result.exception))
-    assert _GENERATION in _text(result.output)
+    assert _PEFT in _text(result.output)
 
 
-def test_infer_names_the_open_issue(tmp_path, monkeypatch):
+def test_mlx_infer_refuses_an_expanded_peft_adapter(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter = _expanded_adapter(tmp_path)
     prompts = tmp_path / "prompts.jsonl"
@@ -85,7 +83,7 @@ def test_infer_names_the_open_issue(tmp_path, monkeypatch):
     )
 
     assert result.exit_code == 1, (result.output, repr(result.exception))
-    assert _GENERATION in _text(result.output)
+    assert _PEFT in _text(result.output)
 
 
 def test_merge_names_the_open_issue(tmp_path, monkeypatch):
@@ -100,7 +98,7 @@ def test_merge_names_the_open_issue(tmp_path, monkeypatch):
     assert _MERGE in _text(result.output)
 
 
-def test_merge_backend_mlx_names_the_open_issue(tmp_path, monkeypatch):
+def test_native_merge_refuses_an_expanded_peft_adapter(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter = _expanded_adapter(tmp_path)
 
@@ -118,20 +116,20 @@ def test_merge_backend_mlx_names_the_open_issue(tmp_path, monkeypatch):
     )
 
     assert result.exit_code == 1, (result.output, repr(result.exception))
-    assert _GENERATION in _text(result.output)
+    assert f"MLX merge failed: {_PEFT}" in _text(result.output)
 
 
-def test_chat_names_the_open_issue_for_the_metadata_key(tmp_path, monkeypatch):
+def test_chat_refuses_expansion_without_saved_rows(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter = _metadata_only_adapter(tmp_path)
 
     result = CliRunner().invoke(app, ["chat", "--backend", "mlx", "--model", str(adapter)])
 
     assert result.exit_code == 1, (result.output, repr(result.exception))
-    assert _GENERATION in _text(result.output)
+    assert _INCOMPLETE in _text(result.output)
 
 
-def test_infer_names_the_open_issue_for_the_metadata_key(tmp_path, monkeypatch):
+def test_infer_refuses_expansion_without_saved_rows(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter = _metadata_only_adapter(tmp_path)
     prompts = tmp_path / "prompts.jsonl"
@@ -153,4 +151,45 @@ def test_infer_names_the_open_issue_for_the_metadata_key(tmp_path, monkeypatch):
     )
 
     assert result.exit_code == 1, (result.output, repr(result.exception))
-    assert _GENERATION in _text(result.output)
+    assert _INCOMPLETE in _text(result.output)
+
+
+def test_serve_keeps_the_expanded_adapter_refusal(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    adapter = _metadata_only_adapter(tmp_path)
+    result = CliRunner().invoke(app, ["serve", "--backend", "mlx", "--model", str(adapter)])
+    assert result.exit_code != 0, (result.output, repr(result.exception))
+    assert _SERVE in _text(result.output)
+
+
+@pytest.mark.parametrize(("edit", "message"), [
+    ({"added_vocab_size": True}, "must be positive integers"),
+    ({"is_tied": "false"}, "is_tied must be a boolean"),
+    ({"added_tokens": ["<piece>", "<piece>"]}, "must not contain duplicate tokens"),
+    ({"added_special_tokens": ["<piece>"]}, "token lists must match added_tokens in order"),
+    ({"base_vocab_size": 17}, "metadata disagrees on base_vocab_size"),
+])
+def test_native_merge_refuses_inconsistent_expansion_before_loading(
+    tmp_path, monkeypatch, edit, message,
+):
+    monkeypatch.chdir(tmp_path)
+    adapter = tmp_path / "adapter"
+    adapter.mkdir()
+    fields = {"base_vocab_size": 16, "added_vocab_size": 1, "is_tied": True,
+              "added_tokens": ["<piece>"]}
+    meta = {
+        "model": "owner/base", "fine_tune_type": "lora", "num_layers": 1,
+        "lora_parameters": {"rank": 4, "scale": 2.0, "dropout": 0.0, "keys": ["q_proj"]},
+        "vocab_expansion": True, **fields,
+    }
+    (adapter / "adapter_config.json").write_text(json.dumps(meta), encoding="utf-8")
+    info = {**fields, "added_special_tokens": [], "added_regular_tokens": ["<piece>"], **edit}
+    (adapter / "added_tokens_info.json").write_text(json.dumps(info), encoding="utf-8")
+    (adapter / "adapters.safetensors").touch()
+    (adapter / "added_tokens.safetensors").touch()
+    result = CliRunner().invoke(
+        app, ["merge", "--backend", "mlx", "--adapter", str(adapter), "--output", "output"],
+    )
+    assert result.exit_code == 1, (result.output, repr(result.exception))
+    assert message in _text(result.output)
+    assert not Path("output").exists()
