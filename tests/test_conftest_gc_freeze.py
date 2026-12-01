@@ -29,7 +29,8 @@ def test_the_process_that_runs_the_tests_has_frozen_its_collected_objects(reques
     # this test (under pytest-xdist that is the worker, not the controller). gc.get_objects()
     # leaves frozen objects out, so it cannot see the session.
     assert gc.get_freeze_count() > 10_000
-    assert request.session not in gc.get_objects()
+    # By identity: `in` would call the __eq__ of every object in the process.
+    assert not any(thing is request.session for thing in gc.get_objects())
 
 
 def test_garbage_made_after_the_freeze_is_still_collected():
