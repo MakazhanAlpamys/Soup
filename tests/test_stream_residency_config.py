@@ -307,3 +307,35 @@ def test_the_ready_line_names_persistent_layers_only_when_there_are_any(
     assert "Layer streaming ready:" in text
     assert ("2 persistent decoder layers (2 MB)" in text) is resident
     assert ("persistent decoder layers" in text) is resident
+
+
+@pytest.mark.parametrize("experts", [0, 1, 2])
+def test_resident_layers_are_refused_on_a_routed_base(monkeypatch, experts):
+    from types import SimpleNamespace
+
+    from soup_cli.trainer.stream_setup import StreamingSetupMixin
+    from soup_cli.utils import stream_residency
+
+    planned = []
+    wrapper = StreamingSetupMixin()
+    monkeypatch.setattr(
+        stream_residency, "configure_stream_residency",
+        lambda *_args, **_kwargs: planned.append(1),
+    )
+    monkeypatch.setattr(wrapper, "_stream_total_experts", lambda _config: experts, raising=False)
+    monkeypatch.setattr(wrapper, "_stream_step_shape", lambda *_args: (1, 2, 3), raising=False)
+
+    def run():
+        wrapper._configure_stream_residency(
+            None, None, None, SimpleNamespace(stream_resident_layers=1), model_config=None
+        )
+
+    if experts > 1:
+        with pytest.raises(
+            ValueError, match="training.stream_resident_layers supports dense decoders only"
+        ):
+            run()
+        assert planned == []
+    else:
+        run()
+        assert planned == [1]

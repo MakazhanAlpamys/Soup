@@ -342,3 +342,14 @@ def test_cached_layers_do_not_use_up_the_read_ahead_window(tmp_path, monkeypatch
         assert not ours._still_wanted(2 * span)
     finally:
         ours.close()
+
+
+@pytest.mark.parametrize("budget", [-1, True, 1.5, "8"])
+def test_a_bad_host_budget_is_refused_before_staging(tmp_path, monkeypatch, budget):
+    folder = _shards(tmp_path, n_layers=2)
+    specs = RamSource.layer_specs_from_shards(folder, 2)
+    monkeypatch.setattr(
+        AsyncDiskSource, "_allocate_staging", lambda *_args: pytest.fail("staging was allocated")
+    )
+    with pytest.raises(ValueError, match="host RAM budget must be non-negative integer bytes"):
+        AsyncDiskSource(folder, 2, specs, pin=False, read_ahead=1, max_host_bytes=budget)
