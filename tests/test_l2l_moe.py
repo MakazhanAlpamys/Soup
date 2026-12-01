@@ -487,7 +487,9 @@ def test_the_setup_reads_the_levers_and_builds_the_pool_only_under_l2l_on_per_ex
     source = Path(__file__).resolve().parent.parent / "src" / "soup_cli" / "trainer"
     text = (source / "stream_setup.py").read_text(encoding="utf-8")
     assert "l2l_experts = bool(getattr(tcfg, \"l2l\", False)) and bool(expert_layout)" in text
-    call = re.search(r"\*\*\(\s*\{\s*\"expert_pool\": True,.*?else \{\}\s*\)", text, re.S)
+    call = re.search(
+        r"\*\*\(\s*\{\s*\"expert_pool\": True,.*?\}\s*if l2l_experts\s*else \{\}\s*\)", text, re.S
+    )
     assert call is not None
     assert "if l2l_experts" in call.group(0)
     assert "two_read_experts" in call.group(0) and "grouped_expert_routes" in call.group(0)
@@ -664,7 +666,7 @@ def _micro_batches(count: int) -> List[Any]:
     ]
 
 
-def _build(tmp_path: Any, **levers: Any) -> Any:
+def _build(tmp_path: Any, *, device: str = "cpu", **levers: Any) -> Any:
     pytest.importorskip("peft")
     import torch
 
@@ -675,7 +677,7 @@ def _build(tmp_path: Any, **levers: Any) -> Any:
     index = _shard(tmp_path, weights, expert_layout="per_expert")
     model, runtime = build_streamed_model(
         model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
-        lora_config=_lora(), device="cpu", dtype="float32", buffers=2, pin=False, seed=3,
+        lora_config=_lora(), device=device, dtype="float32", buffers=2, pin=False, seed=3,
         **levers,
     )
     with torch.no_grad():  # integer-arithmetic adapter values: every lora_B is non-zero
