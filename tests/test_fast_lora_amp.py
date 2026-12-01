@@ -18,7 +18,7 @@ def amp_torch():
     torch.set_rng_state(rng)
 
 
-def make_model(torch, path):
+def make_model(torch, path, skip=()):
     from peft import LoraConfig, inject_adapter_in_model
 
     class Block(torch.nn.Module):
@@ -43,7 +43,9 @@ def make_model(torch, path):
 
     model = Block()
     model.config = SimpleNamespace(hidden_act="silu")
-    targets = [name for name, _ in model.named_children() if name.endswith("proj")]
+    targets = [
+        name for name, _ in model.named_children() if name.endswith("proj") and name not in skip
+    ]
     inject_adapter_in_model(
         LoraConfig(r=3, lora_alpha=7, target_modules=targets, init_lora_weights=False), model
     )
@@ -266,3 +268,119 @@ def test_float64_gemms_are_not_narrowed_by_enabled_autocast(amp_torch, path):
         )
     for name in gradients[0]:
         torch.testing.assert_close(gradients[0][name], gradients[1][name], rtol=1e-12, atol=1e-12)
+
+
+def run_both(torch, reference, fast, used=None):
+    """Output, input gradient and adapter gradients of both models under bf16 autocast."""
+    value = torch.randn(2, 7, 32)
+    results, upstream = [], None
+    for model in (reference, fast):
+        x = value.clone().requires_grad_()
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            output = model(x)
+        output = output if isinstance(output, tuple) else (output,)
+        if upstream is None:
+            upstream = [torch.randn_like(item) for item in output]
+        picked = range(len(output)) if used is None else used
+        torch.autograd.backward([output[i] for i in picked], [upstream[i] for i in picked])
+        grads = {n: p.grad for n, p in model.named_parameters() if "lora_" in n}
+        results.append((output, x.grad, grads))
+    return results
+
+
+def assert_same(torch, results):
+    (left_out, left_x, left), (right_out, right_x, right) = results
+    for one, two in zip(left_out, right_out):
+        torch.testing.assert_close(one, two, rtol=0, atol=0)
+    torch.testing.assert_close(left_x, right_x, rtol=0, atol=0)
+    assert left.keys() == right.keys()
+    for name, grad in left.items():
+        if grad is None:
+            assert right[name] is None, name
+        else:
+            torch.testing.assert_close(grad, right[name], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(("path", "skip"), [
+    ("qkv", ("q_proj",)), ("qkv", ("k_proj",)), ("qkv", ("v_proj",)),
+    ("mlp", ("gate_proj",)), ("mlp", ("up_proj",)), ("mlp", ("down_proj",)),
+])
+def test_autocast_matches_peft_when_a_projection_has_no_adapter(amp_torch, path, skip):
+    torch = amp_torch
+    reference = make_model(torch, path, skip)
+    fast = copy.deepcopy(reference)
+    patch(fast, path)
+    results = run_both(torch, reference, fast)
+    assert all(type(item.grad_fn).__name__.startswith("_FastLora") for item in results[1][0])
+    assert_same(torch, results)
+
+
+@pytest.mark.parametrize("used", [(0,), (1,), (2,), (0, 2)])
+def test_autocast_qkv_matches_peft_when_an_output_is_unused(amp_torch, used):
+    torch = amp_torch
+    reference = make_model(torch, "qkv")
+    fast = copy.deepcopy(reference)
+    patch(fast, "qkv")
+    assert_same(torch, run_both(torch, reference, fast, used))
+
+
+@pytest.mark.parametrize("autocast", [True, False])
+@pytest.mark.parametrize(("path", "count"), [("qkv", 3), ("mlp", 2)])
+def test_adapter_inputs_are_fused_only_without_autocast(
+    amp_torch, monkeypatch, path, count, autocast
+):
+    torch = amp_torch
+    model = make_model(torch, path)
+    patch(model, path)
+    shapes = []
+    linear = torch.nn.functional.linear
+
+    def watched(value, weight, bias=None):
+        shapes.append(tuple(weight.shape))
+        return linear(value, weight, bias)
+
+    monkeypatch.setattr(torch.nn.functional, "linear", watched)
+    dtype = torch.float32 if autocast else torch.bfloat16
+    with torch.autocast("cpu", dtype=torch.bfloat16, enabled=autocast):
+        model(torch.randn(2, 7, 32, dtype=dtype))
+    adapter_inputs = [shape for shape in shapes if shape[1] == 32 and shape[0] in (3, 6, 9)]
+    assert adapter_inputs == ([(3, 32)] * count if autocast else [(3 * count, 32)])
+
+
+@pytest.mark.parametrize("path", ["single", "qkv", "mlp"])
+def test_pefts_addition_order_is_used_only_under_autocast(amp_torch, monkeypatch, path):
+    from soup_cli.utils import fast_lora, fast_lora_mlp, fast_lora_qkv
+
+    torch = amp_torch
+    model = make_model(torch, path)
+    patch(model, path)
+    calls = []
+    original = fast_lora._peft_ordered_lora_add
+
+    def watched(*args):
+        calls.append(1)
+        return original(*args)
+
+    for module in (fast_lora, fast_lora_mlp, fast_lora_qkv):
+        monkeypatch.setattr(module, "_peft_ordered_lora_add", watched)
+    model(torch.randn(2, 7, 32, dtype=torch.bfloat16))
+    assert not calls
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        model(torch.randn(2, 7, 32))
+    assert len(calls) == {"single": 1, "qkv": 3, "mlp": 3}[path]
+
+
+def test_unpatching_the_mlp_restores_a_forward_set_on_the_instance(amp_torch):
+    from soup_cli.utils.fast_lora_mlp import unpatch_fast_lora_mlp
+
+    model = make_model(amp_torch, "mlp")
+    original = model.forward
+    model.forward = original
+    patch(model, "mlp")
+    assert unpatch_fast_lora_mlp(model) == 1
+    assert vars(model)["forward"] is original
+
+    plain = make_model(amp_torch, "mlp")
+    patch(plain, "mlp")
+    assert unpatch_fast_lora_mlp(plain) == 1
+    assert "forward" not in vars(plain)
