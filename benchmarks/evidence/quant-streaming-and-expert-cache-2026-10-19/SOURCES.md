@@ -14,7 +14,7 @@ Files marked `no` are not published; the size and SHA-256 name the file the reco
 | gpu-evidence.zip | 3219165 | 94972747e1bfda75b8818982d495db16a83176fc60d07bed14ad15ba07dbd63a | no | Raw archive over 1 MiB. Supplies exact timing and parity receipts and the prepared recipe. |
 | earlier-gpu-cache-summary.json | 35057 | efb5d52589177598d47be3d06a27b4b9a5d8de953cd2ac5cc8e2fceaa4351c5b | no | Supplies the earlier paired LRU result. Contains billing figures. |
 
-The tree at source commit `33a68aac8c6fec6274866aee836850a4ebb473d4` identifies these three October audit blobs. The local clone lacks their contents, so their byte counts, SHA-256 digests and full-precision figures are unverified here. The companion reports above give the rounded figures.
+Three October audit files are known by Git blob id only. Their contents were not available, so their byte counts, SHA-256 digests and full-precision figures are unverified here. The companion reports above give the rounded figures.
 
 - `followups/quant-quality-20261019/audit.json` (Git blob `6b63e2b1228e27ce1f1aca3ebadd239dd76f9013`)
 - `followups/vm-f1-20261019/audit.json` (Git blob `f897f8b53389bae9da408933ed0f1b099491809c`)
