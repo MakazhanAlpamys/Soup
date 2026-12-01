@@ -2101,7 +2101,8 @@ class StreamingSetupMixin:
         # `_distributed_stream` is set by the data-parallel layer stream (#3267); absent
         # until that lands, so this is a no-op here.
         refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
-        tcfg = self.config.training
+        cfg = self.config
+        tcfg = cfg.training
         codec = str(tcfg.l2l_activation_codec)
         if codec not in AVAILABLE_CODECS:
             raise ValueError(
@@ -2114,10 +2115,10 @@ class StreamingSetupMixin:
             n_gpu=int(training_args.n_gpu),
             fp16=bool(training_args.fp16),
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
-            task=getattr(self.config, "task", None),
+            task=getattr(cfg, "task", None),
             stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
         )
-        warning = unready_task_warning(getattr(self.config, "task", None))
+        warning = unready_task_warning(getattr(cfg, "task", None))
         if warning is not None:
             console.print(f"[yellow]Warning:[/] {warning}")
         recipe = getattr(self, "_l2l_recipe", None)
