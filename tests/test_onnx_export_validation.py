@@ -39,6 +39,8 @@ def test_help_explains_validation_codes_and_the_tolerance_policy():
     assert "option conflicts also use 2" in text
     assert "1e-4" in text and "FP32 smoke check" in text
     assert "not a quality threshold" in text
+    assert "loads the source model on CPU in float32" in text
+    assert "4 bytes per parameter for weights alone" in text
 
 
 def _fake_exporter(monkeypatch, action=None):
