@@ -495,7 +495,7 @@ class TestTheServerServesAVersionLoopYamlDoesNotName:
 
 
 def test_reconcile_reads_the_latest_iteration_line_back(cwd):
-    """The loop DOES read iteration lines back at startup (docs/loop-formats.md).
+    """The loop DOES read iteration lines back at startup (docs/loop-formats.md:319).
 
     A missing ``schema_version`` on a conversation line is version 0 and a
     missing one on a feedback line is the current version; both are already
