@@ -79,3 +79,13 @@ def test_cpu_device_sets_use_cpu(tmp_path, monkeypatch):
 def test_cuda_device_does_not_set_use_cpu(tmp_path, monkeypatch):
     kwargs = _captured_kwargs(tmp_path, monkeypatch, "cuda")
     assert "use_cpu" not in kwargs
+
+
+def test_a_cpu_run_keeps_the_trainer_and_its_model_on_the_cpu(tmp_path, monkeypatch):
+    from tests.test_issue341_seed_and_fullft import _wrapper
+
+    wrapper, dataset = _wrapper(tmp_path, monkeypatch)
+    wrapper.setup(dataset)
+    assert wrapper.trainer.args.use_cpu is True
+    assert wrapper.trainer.args.device.type == "cpu"
+    assert {parameter.device.type for parameter in wrapper.trainer.model.parameters()} == {"cpu"}

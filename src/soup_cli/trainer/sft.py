@@ -952,7 +952,9 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             # the default val_split was withheld and never evaluated.
             **training_eval_kwargs(cfg, eval_ds, batch_size=batch_size),
         }
-        if getattr(tcfg, "stream_experts", None) is not None and str(self.device) == "cpu":
+        # #2661: without it the HF Trainer takes a visible GPU (CUDA or MPS) whatever
+        # device this run resolved to.
+        if str(self.device) == "cpu":
             training_kwargs["use_cpu"] = True
 
         # Curriculum: the length sort above reaches the model only if the
@@ -1063,11 +1065,6 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         # architecture keeps today's warning instead of becoming an HF exception.
         if getattr(self, "_liger_applied", False):
             training_kwargs["use_liger_kernel"] = True
-
-        # An explicit CPU device must stay on the CPU: without `use_cpu`, HF
-        # moves the model to CUDA when a card is visible.
-        if self.device == "cpu":
-            training_kwargs["use_cpu"] = True
 
         training_args = TrainingArguments(**training_kwargs)
 
