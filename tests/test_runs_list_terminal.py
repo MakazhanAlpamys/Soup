@@ -115,6 +115,23 @@ def test_curriculum_curve_strips_controls_from_a_missing_history_file(db):
     assert "\x9b" not in text and "\u202e" not in text
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param('{"step": 1, "weights": [0.5, 0.5]}\n'.encode("utf-16"), id="utf16"),
+        pytest.param(b'{"step": 1, "weights": [0.5, 0.5]}\n\xff\n', id="invalid-byte"),
+    ],
+)
+def test_curriculum_curve_names_a_history_file_that_cannot_be_decoded(db, payload):
+    name = "history [red].jsonl"
+    Path(name).write_bytes(payload)
+
+    result = _curve(db, name)
+
+    assert result.exit_code == 1
+    assert f"Cannot read curriculum history {name!r} as UTF-8." in _plain(result)
+
+
 _SYMLINK_NAMES = [
     "x[red]l.jsonl",
     pytest.param("l:warning:.jsonl", marks=skip_colon_on_windows, id="emoji-code"),
