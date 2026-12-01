@@ -613,6 +613,11 @@ def _aggregate_rows_and_nll(
 ModelFactory = Callable[[], ModelEvaluator]
 
 
+def _validate_min_agreement(value: float) -> None:
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("min_agreement must be between 0 and 1.")
+
+
 def run_export_check_from_factories(
     *,
     base_factory: ModelFactory,
@@ -640,7 +645,7 @@ def run_export_check_from_factories(
     prompts:
         Prompts to run. Defaults to :data:`_DEFAULT_PROMPTS` when ``None``.
     min_agreement:
-        Minimum required average ``agree_export_ref`` score across active prompts.
+        Minimum required average ``agree_export_ref`` score across active prompts. Range [0, 1].
     compute_nll:
         Whether to calculate causal next-token NLL over the ``--prompts`` texts
         (prefer prompts the adapter was not trained on).
@@ -653,6 +658,7 @@ def run_export_check_from_factories(
     """
     import gc
 
+    _validate_min_agreement(min_agreement)
     effective_prompts = prompts if prompts is not None else list(_DEFAULT_PROMPTS)
     if not effective_prompts:
         raise ValueError("No prompts provided.")
@@ -721,7 +727,7 @@ def run_export_check(
         Prompts to run. Defaults to :data:`_DEFAULT_PROMPTS` when ``None``.
     min_agreement:
         Minimum required average ``agree_export_ref`` score across prompts
-        where the adapter changes the base model's output. The default 0.80
+        where the adapter changes the base model's output. Range [0, 1]. The default 0.80
         allows minor wording drift while the closer-to-base check still
         rejects an export that has reverted to base behavior.
     compute_nll:
@@ -734,6 +740,7 @@ def run_export_check(
     -------
     ExportCheckResult
     """
+    _validate_min_agreement(min_agreement)
     effective_prompts = prompts if prompts is not None else list(_DEFAULT_PROMPTS)
     if not effective_prompts:
         raise ValueError("No prompts provided.")
