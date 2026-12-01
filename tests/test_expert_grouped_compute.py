@@ -861,3 +861,117 @@ def test_the_step_keeps_the_item_tensor_for_grouped_experts_only(tmp_path, monke
         runtime.close()
     assert (seen[0] is supplied) is grouped
     assert int(seen[0]) == 13
+
+
+def test_the_packed_arena_holds_no_dense_weight():
+    from types import SimpleNamespace
+
+    from soup_cli.utils.expert_stream import plan_grouped_expert_buffer
+    from tests.test_expert_stream import _nf4_spec
+
+    shapes = {"gate_up": (64, 32), "down": (32, 32)}
+    reader = SimpleNamespace(
+        shapes=shapes, quant_specs={part: _nf4_spec(shape) for part, shape in shapes.items()},
+        max_span=4096,
+    )
+    common = dict(dtype="bfloat16", group_width=1)
+    packed = plan_grouped_expert_buffer(reader, packed_only=True, **common)
+    # 1024 + 512 packed bytes, 128 + 64 of statistics and the 64-byte table, each at 256 bytes
+    assert (packed.weight_bytes, packed.dense_bytes) == (2560, 0)
+    dense = plan_grouped_expert_buffer(reader, **common)
+    assert dense.weight_bytes >= packed.packed_and_stats_bytes + (64 * 32 + 32 * 32) * 2
+
+
+def test_a_packed_weight_is_refused_after_its_lease():
+    from types import SimpleNamespace
+
+    import torch
+
+    from soup_cli.utils.expert_stream import ExpertBufferPool
+    from tests.test_expert_stream import _nf4_spec
+
+    shapes = {"gate_up": (64, 32), "down": (32, 32)}
+    buffers = {"code": torch.zeros(16)}
+    for part, (rows, columns) in shapes.items():
+        buffers[f"{part}:0"] = torch.zeros(rows * columns // 2, dtype=torch.uint8)
+        buffers[f"{part}:1"] = torch.zeros(rows * columns // 64)
+    token = object()
+    pool = SimpleNamespace(
+        _specs={part: _nf4_spec(shape) for part, shape in shapes.items()}, _shapes=shapes,
+        _closed=False, _lease_token=token,
+    )
+    pair = ExpertBufferPool._packed_pair(pool, buffers, token)
+    check = pair[0].packed._soup_stream_owner_check
+    check()
+    for change in ({"_closed": True}, {"_lease_token": None}, {"_lease_token": object()}):
+        vars(pool).update({"_closed": False, "_lease_token": token, **change})
+        with pytest.raises(RuntimeError, match="lease expired or pool was recycled"):
+            check()
+
+
+def _grouped_module(tmp_path, *, gemm=None, two_reads=False, **options):
+    import torch
+
+    from soup_cli.config.schema import ExpertStreamConfig
+    from soup_cli.utils.expert_stream import streamed_experts_class
+    from soup_cli.utils.expert_training import ExpertGroupCompute
+
+    reader = _reader(tmp_path)
+    pool = _pool(reader, group_width=2)
+    pool.group_compute = ExpertGroupCompute(
+        reader, ExpertStreamConfig(group_width=2, **options), device="cpu", dtype="float32",
+    )
+    pool.group_compute.gemm = gemm
+    module = streamed_experts_class()(reader, pool, torch.nn.SiLU(), 0, two_reads=two_reads)
+    return module, pool, reader
+
+
+@pytest.mark.parametrize("two_reads", [False, True])
+def test_a_grouped_forward_builds_the_node_of_its_read_mode(tmp_path, two_reads):
+    import torch
+
+    module, pool, reader = _grouped_module(tmp_path, two_reads=two_reads)
+    try:
+        output = module(
+            torch.ones(4, 4, requires_grad=True), torch.tensor([[0], [1], [1], [2]]),
+            torch.ones(4, 1, requires_grad=True),
+        )
+        names, queue = set(), [output.grad_fn]
+        while queue:
+            node = queue.pop()
+            if node is not None and node not in names:
+                names.add(node)
+                queue.extend(parent for parent, _ in node.next_functions)
+        kinds = {type(node).__name__ for node in names}
+        assert ("PooledWeightedExpertBackward" in kinds) is two_reads
+        assert ("PooledExpertBackward" in kinds) is not two_reads
+    finally:
+        pool.close()
+        reader.close()
+
+
+def test_the_cuda_gemm_takes_bf16_activations_only(tmp_path):
+    import torch
+
+    module, pool, reader = _grouped_module(tmp_path, gemm=object())
+    try:
+        with pytest.raises(ValueError, match="requires CUDA BF16 activations"):
+            module(torch.ones(2, 4), torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1))
+        assert pool.fetches == 0
+    finally:
+        pool.group_compute.gemm = None
+        pool.close()
+        reader.close()
+
+
+def test_the_activation_budget_is_checked_before_any_read(tmp_path):
+    import torch
+
+    module, pool, reader = _grouped_module(tmp_path, activation_budget_bytes=1)
+    try:
+        with pytest.raises(ValueError, match="activation_budget_bytes exceeded before expert"):
+            module(torch.ones(2, 4), torch.zeros(2, 1, dtype=torch.long), torch.ones(2, 1))
+        assert pool.fetches == 0
+    finally:
+        pool.close()
+        reader.close()
