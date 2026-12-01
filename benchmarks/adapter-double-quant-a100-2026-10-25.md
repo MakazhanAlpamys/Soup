@@ -98,4 +98,4 @@ python $H report --out $RUN
 
 Evidence: benchmarks/evidence/adapter-double-quant-a100-2026-10-25/
 
-5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

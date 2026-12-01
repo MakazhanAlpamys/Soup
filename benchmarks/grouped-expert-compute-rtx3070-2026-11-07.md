@@ -110,4 +110,4 @@ against sequential execution, with bitwise equality and medians of
 
 Evidence: benchmarks/evidence/grouped-expert-compute-rtx3070-2026-11-07/
 
-3 of the 4 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+3 of the 4 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

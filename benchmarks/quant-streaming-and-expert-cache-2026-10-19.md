@@ -114,9 +114,8 @@ The preparation and the separate profiling harness established no real
 - The accepted Ubuntu VM cohort replaced the rejected container runs for
   the synthetic fixture only. The earlier clock-spread failures retain
   their no-verdict status. A separate A100 follow-up stopped at the input
-  gradient gate, so it produced no timing. The original archive preserves
-  the superseded reports and raw evidence.
-  Archive map
+  gradient gate, so it produced no timing. The superseded
+  reports and raw evidence are not published.
 - The resident quality run followed a setup-only pip failure. The
   streamed Mistral run followed a symlink-shard preparation failure
   resolved by materializing the original cached bytes. The quality screen
@@ -132,4 +131,4 @@ The preparation and the separate profiling harness established no real
 
 Evidence: benchmarks/evidence/quant-streaming-and-expert-cache-2026-10-19/
 
-None of the 9 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.
+None of the 9 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
