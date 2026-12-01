@@ -69,6 +69,9 @@ def available_memory(
         host_available = free_ram_bytes()
     available = max(0, int(host_available or 0))
     report = {"host_available_bytes": available, "available_bytes": available, "constraints": []}
+    if host_available is None:
+        report["error"] = "available host RAM is unknown"
+        return report
     cgroup_file, mountinfo_file = Path(cgroup_file), Path(mountinfo_file)
     if not cgroup_file.exists():
         if sys.platform == "linux":

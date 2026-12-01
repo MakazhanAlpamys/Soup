@@ -171,3 +171,16 @@ def test_operator_line_distinguishes_cache_from_staging():
         }
     )
     assert "host staging" in text and "RAM cache" in text and "2 layers" in text
+
+
+def test_setup_without_a_ram_reading_names_the_cache_key():
+    from types import SimpleNamespace
+
+    from soup_cli.trainer.stream_setup import _refuse_unknown_host_ram
+
+    _refuse_unknown_host_ram(SimpleNamespace())
+    _refuse_unknown_host_ram(SimpleNamespace(stream_ram_cache_mb=0, stream_partial_ram=None))
+    with pytest.raises(ValueError, match="training.stream_ram_cache_mb requires a known host RAM"):
+        _refuse_unknown_host_ram(SimpleNamespace(stream_ram_cache_mb=64))
+    with pytest.raises(ValueError, match="training.stream_partial_ram requires a known host RAM"):
+        _refuse_unknown_host_ram(SimpleNamespace(stream_partial_ram=object()))

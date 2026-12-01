@@ -19,6 +19,7 @@ from typing import (
 
 from pydantic import (
     BaseModel,
+    ConfigDict,
     Field,
     ValidationInfo,
     field_validator,
@@ -108,7 +109,7 @@ _MAX_LORA_PATTERN_KEY_SHOWN = 80
 
 # Tasks that training.l2l accepts. A task joins the tuple when its L2L window loss
 # (trainer/l2l_trainer.py WindowLoss) ships; the refusal below reads the tuple.
-L2L_SUPPORTED_TASKS = ("sft",)
+L2L_SUPPORTED_TASKS = ("sft", "dpo")
 
 # v0.71.23 #266 — Spectrum targeted-training unfrozen-parameter caps
 _MAX_UNFROZEN_PARAMETERS = 50_000
@@ -767,8 +768,8 @@ class DataConfig(BaseModel):
     streaming: bool = Field(
         default=False,
         description=(
-            "Pass-through to HF datasets `streaming=True`. Use for datasets "
-            "that don't fit on disk. Pairs with `buffer_size`. (v0.42.0 Part B)"
+            "Stream a Hub dataset, a remote URI, or interleaved local files or remote URIs. "
+            "Soup materialises the rows before training. Pairs with `buffer_size`."
         ),
     )
     buffer_size: Optional[int] = Field(
@@ -780,10 +781,7 @@ class DataConfig(BaseModel):
     )
     shards: Optional[int] = Field(
         default=None,
-        description=(
-            "Number of shards for HF dataset splits (axolotl `shards`). "
-            "Bounds [1, 1024]. (v0.42.0 Part B)"
-        ),
+        description="Legacy dataset shard count. Non-null values are refused.",
     )
     interleave: Optional[Union[str, Dict]] = Field(
         default=None,
@@ -985,12 +983,15 @@ class DataConfig(BaseModel):
 
         return validate_buffer_size(value)
 
-    @field_validator("shards")
+    @field_validator("shards", mode="before")
     @classmethod
-    def _validate_shards_v042(cls, value: Optional[int]) -> Optional[int]:
-        from soup_cli.utils.data_pipeline import validate_shards
-
-        return validate_shards(value)
+    def _refuse_unused_shards(cls, value: Any) -> None:
+        if value is not None:
+            raise ValueError(
+                "data.shards is refused. A shard count alone does not select "
+                "which shard to keep. Remove data.shards."
+            )
+        return None
 
     @field_validator("image_min_pixels", "image_max_pixels")
     @classmethod
@@ -1153,9 +1154,24 @@ class DataConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_v042_streaming_buffer(self) -> "DataConfig":
-        # buffer_size only meaningful when streaming=True — surface the
-        # mismatch loudly (mirrors v0.32.0 spike-recovery / loss-watchdog
-        # cross-validator policy).
+        streaming_options = [
+            key
+            for key, enabled in (
+                ("data.streaming", self.streaming),
+                ("data.buffer_size", self.buffer_size is not None),
+            )
+            if enabled
+        ]
+        if (
+            streaming_options
+            and isinstance(self.train, str)
+            and _classify_data_train_entry(self.train) == "local"
+        ):
+            raise ValueError(
+                f"{' and '.join(streaming_options)} cannot be used with a single local file "
+                "in data.train. Streaming supports a Hugging Face Hub dataset name, a remote "
+                "URI, or a list of local files or remote URIs with data.interleave."
+            )
         if self.buffer_size is not None and not self.streaming:
             raise ValueError(
                 "buffer_size requires streaming=True (HF datasets only "
@@ -1382,6 +1398,59 @@ class StreamPartialRamConfig(BaseModel):
         from soup_cli.utils.partial_ram_source import PartialRamBudget
 
         PartialRamBudget(self.limit_bytes, self.reserved_bytes, self.cache_bytes)
+        return self
+
+
+class ExpertStreamConfig(BaseModel):
+    """Bounds and backend for grouped computation of frozen routed experts."""
+
+    model_config = ConfigDict(extra="forbid")
+    backend: Literal["sequential", "grouped", "triton", "fused_nf4"] = Field(
+        default="grouped", description="Compute backend for the leased expert group.",
+    )
+    group_width: int = Field(
+        default=4, ge=1, le=4, strict=True, description="Maximum experts per lease.",
+    )
+    weight_budget_bytes: int = Field(
+        default=64 * 2**20, ge=1, strict=True, description="Expert weight arena ceiling in bytes.",
+    )
+    activation_budget_bytes: int = Field(
+        default=256 * 2**20, ge=1, strict=True, description="Live expert activations in bytes.",
+    )
+    call_budget_bytes: int = Field(
+        default=64 * 2**20, ge=1, strict=True, description="Projection call ceiling in bytes.",
+    )
+    native_rows_max: Literal[16, 128] = Field(
+        default=128, description="Native GEMM cutoff for small OLMoE row buckets.",
+    )
+    native_rows_from: Optional[int] = Field(
+        default=481, ge=129, lt=2**31, strict=True,
+        description="First large OLMoE row bucket using native GEMM. Null disables that fallback.",
+    )
+
+    @field_validator(
+        "group_width", "weight_budget_bytes", "activation_budget_bytes", "call_budget_bytes",
+        "native_rows_max", "native_rows_from", mode="before",
+    )
+    @classmethod
+    def _validate_integer(cls, value: Any, info: ValidationInfo) -> Any:
+        if type(value) is bool:
+            raise ValueError(
+                f"training.stream_experts.{info.field_name} must be an int, not a bool"
+            )
+        if type(value) is not int and not (value is None and info.field_name == "native_rows_from"):
+            raise ValueError(f"training.stream_experts.{info.field_name} must be an integer")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_row_policy(self) -> "ExpertStreamConfig":
+        if self.backend == "fused_nf4" and (
+            self.native_rows_max != 128 or self.native_rows_from is not None
+        ):
+            raise ValueError(
+                "training.stream_experts.backend='fused_nf4' uses native_rows_max=128 "
+                "and requires training.stream_experts.native_rows_from=null"
+            )
         return self
 
 
@@ -3260,6 +3329,16 @@ class TrainingConfig(BaseModel):
             )
         return v
 
+    @field_validator("frozen_prefix_cache", mode="before")
+    @classmethod
+    def _validate_frozen_prefix_cache_is_bool(cls, v):
+        """A boolean switch: an int or a string is a typo, not a setting."""
+        if not isinstance(v, bool):
+            raise ValueError(
+                f"training.frozen_prefix_cache must be bool, got {type(v).__name__}"
+            )
+        return v
+
     @field_validator("distill_checkpoint", mode="before")
     @classmethod
     def _validate_distill_checkpoint(cls, v):
@@ -3557,7 +3636,7 @@ class TrainingConfig(BaseModel):
     packed_lora: Optional[PackedLoraConfig] = Field(
         default=None,
         description=(
-            "Triton kernels for the Qwen2 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
+            "Triton kernels for the Qwen2 and Qwen3 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
             "SwiGLU, a logit-free head and loss, an int8 MLP input gradient with a "
             "start-up check, saved activations in GPU or pinned host memory instead of "
             "gradient checkpointing). Off by default; yaml only. task='sft' on the "
@@ -3709,7 +3788,10 @@ class TrainingConfig(BaseModel):
         description=(
             "Enable Cut Cross-Entropy (CCE) for large-vocab models. "
             "Saves 8-24GB VRAM on Llama 3.1 128k vocab. Requires cut_cross_entropy. "
-            "Mutually exclusive with Unsloth/MLX backends."
+            "Mutually exclusive with Unsloth/MLX backends. Under stream_layers "
+            "(task='sft' only, not with l2l, raft or stream_loss_chunk) the kernel "
+            "computes the loss from the hidden states and the streamed output head; "
+            "no logits are returned, so the rewind log is off for the run."
         ),
     )
     # v0.28.0 — reserved compatibility field; the implementation never applied
@@ -4000,6 +4082,18 @@ class TrainingConfig(BaseModel):
             "transformers and no layer streaming, or native MLX text SFT with lora.r=0."
         ),
     )
+    frozen_prefix_cache: bool = Field(
+        default=False,
+        description=(
+            "Cache the output of the frozen bottom layers on disk and reuse it in "
+            "later epochs instead of running those layers again. Needs "
+            "training.freeze_layers or training.freeze_ratio with LoRA on the layers "
+            "above them, and task sft + backend transformers on a resident text "
+            "model (no layer streaming); Mistral and OLMoE decoders only. The "
+            "entries are written under the output directory and take disk space "
+            "in proportion to the training set."
+        ),
+    )
     # v0.71.23 #266 — Spectrum targeted training: full FT of selected params
     unfrozen_parameters: Optional[List[str]] = Field(
         default=None,
@@ -4132,12 +4226,15 @@ class TrainingConfig(BaseModel):
     l2l: bool = Field(
         default=False,
         description=(
-            "BETA. Layer-to-layer (L2L) execution for sft with stream_layers: each "
+            "BETA. Layer-to-layer (L2L) execution for sft and dpo with stream_layers: each "
             "streamed decoder layer is loaded once per optimizer step and runs all "
             "k micro-batches, then the optimizer takes one step on the adapters. k is "
-            "gradient_accumulation_steps. Needs stream_layers=true and a Llama or "
-            "Mistral model on a single GPU; MoE models are refused. k=1 behaves like "
-            "plain streaming. A bool only: 1 or 'yes' is refused."
+            "gradient_accumulation_steps. Needs stream_layers=true and a Llama, "
+            "Mistral, Qwen3.5 or (with stream_expert_layout='per_expert') "
+            "DeepSeek-V3-family model on a single GPU. Dense models take bf16, fp16 or "
+            "fp32. A MoE model is refused with the fused expert layout, fp16, "
+            "stream_loss_chunk or any task but sft. k=1 behaves like plain streaming. "
+            "A bool only: 1 or 'yes' is refused."
         ),
     )
     l2l_spill_dir: Optional[str] = Field(
@@ -4166,10 +4263,79 @@ class TrainingConfig(BaseModel):
         default=False,
         description=(
             "BETA — let the memory planner pick the largest k that fits host RAM, up to "
-            "gradient_accumulation_steps. Plans the window of a MoE model, which L2L "
-            "does not run yet, so the launch refuses it for now. Off: k = "
+            "gradient_accumulation_steps. Plans the window of a MoE model, whose host "
+            "budget the launch does not resolve yet, so it refuses this for now. Off: k = "
             "gradient_accumulation_steps. Only valid with training.l2l=true. A bool "
             "only: 1 or 'yes' is refused."
+        ),
+    )
+    l2l_two_read_experts: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under training.l2l with a per_expert MoE cache, replay each "
+            "layer's routing decisions in the checkpoint recompute so a routed expert is "
+            "read in the forward and in its own backward, not a third time in the "
+            "recompute. Needs training.l2l=true and stream_expert_layout='per_expert'. "
+            "Off by default. A bool only: 1 or 'yes' is refused."
+        ),
+    )
+    l2l_grouped_expert_routes: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under training.l2l with a per_expert MoE cache, find each "
+            "streamed MoE layer's hit experts and their token rows with one nonzero "
+            "instead of one per expert. Needs training.l2l=true and "
+            "stream_expert_layout='per_expert'. Off by default. A bool only: 1 or 'yes' "
+            "is refused."
+        ),
+    )
+    l2l_route_preserving_mbr: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — group streamed DeepSeek-V3 routed experts across L2L micro-batches. "
+            "Attention and routing still run per micro-batch. Requires training.l2l=true, "
+            "stream_expert_layout='per_expert', l2l_two_read_experts=true and "
+            "l2l_grouped_expert_routes=true. Off by default."
+        ),
+    )
+    l2l_mbr_group_size: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Number of micro-batches per routed-expert group. Requires "
+            "l2l_route_preserving_mbr=true and cannot exceed gradient_accumulation_steps. "
+            "Null uses the full L2L window."
+        ),
+    )
+    l2l_mbr_split_backward: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under l2l_route_preserving_mbr, differentiate grouped experts "
+            "first, then backpropagate through the rest of the layer per micro-batch in L2L "
+            "order. Excludes l2l_mbr_ordered_backward and deferred decoder forward hooks."
+        ),
+    )
+    l2l_mbr_ordered_backward: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under l2l_route_preserving_mbr, build the recompute graph in "
+            "reverse micro-batch order so a single backward per MoE layer visits the "
+            "micro-batches in L2L order. Excludes l2l_mbr_split_backward."
+        ),
+    )
+    stream_experts: Optional[ExpertStreamConfig] = Field(
+        default=None,
+        description=(
+            "Opt-in bounded grouped compute for frozen routed experts. "
+            "Requires training.l2l=true and stream_expert_layout='per_expert'."
+        ),
+    )
+    stream_expert_gemm: Literal["native", "batch_invariant"] = Field(
+        default="native",
+        description=(
+            "EXPERIMENTAL — use a fixed-order CUDA Triton GEMM for routed experts with "
+            "'batch_invariant'. Requires training.l2l=true, stream_expert_layout='per_expert' "
+            "and l2l_route_preserving_mbr=true. The default keeps the native expert matmul."
         ),
     )
     stream_source: Literal["auto", "ram", "disk"] = Field(
@@ -4396,10 +4562,12 @@ class TrainingConfig(BaseModel):
             "estimated optimizer state). CUDA with the RAM tier or the async SSD "
             "source, dense decoders only. A GPU-resident layer skips its SSD reads "
             "and is excluded from the stream_ram_cache_mb hotset. 'auto' falls back "
-            "to ordinary streaming where it cannot measure, a positive count refuses "
-            "instead. The RAM-tier host store is retained. Setup probes preserve RNG "
-            "and do not update adapters. No speed guarantee. task='sft' with an AdamW "
-            "optimizer only, and refused beside activation_offloading and a "
+            "to ordinary streaming when the probe does not run or runs out of memory, "
+            "or when no whole layer fits; any other probe error is raised. A positive "
+            "count refuses instead. The RAM-tier host store is retained. Setup probes "
+            "preserve RNG and do not update adapters. No speed guarantee. task='sft' "
+            "with an AdamW optimizer only, and refused beside l2l, "
+            "stream_expert_layout='per_expert', activation_offloading and a "
             "non-default stream_recompute (stream_recompute='auto' is allowed with "
             "stream_cache_profile, which probes the retained suffix after the "
             "resident layers are installed)."
@@ -4429,7 +4597,8 @@ class TrainingConfig(BaseModel):
             "host consumer (it is never measured for you) and cache_bytes caps the "
             "allocation for the cached layers. Dense Llama, unquantized, task='sft', "
             "stream_source='disk' only; an allocation envelope, not a process-RSS limit. "
-            "Refused beside stream_ram_cache_mb and stream_resident_layers."
+            "Refused beside stream_ram_cache_mb, stream_resident_layers, l2l and "
+            "stream_expert_layout='per_expert'."
         ),
     )
 
@@ -4532,7 +4701,8 @@ class TrainingConfig(BaseModel):
             "outputs.logits on a labelled forward, and equality to the last "
             "bit with an unchunked step: the per-token terms are the same, the "
             "order of the final sum is not. task='sft' only; refused beside "
-            "use_cut_ce."
+            "use_cut_ce. With training.l2l the L2L window's head runs the same "
+            "chunked loss."
         ),
     )
 
@@ -4872,7 +5042,11 @@ class TrainingConfig(BaseModel):
             f"{type(v).__name__} {v!r}"
         )
 
-    @field_validator("l2l", "l2l_auto_k", mode="before")
+    @field_validator(
+        "l2l", "l2l_auto_k", "l2l_two_read_experts", "l2l_grouped_expert_routes",
+        "l2l_route_preserving_mbr", "l2l_mbr_split_backward", "l2l_mbr_ordered_backward",
+        mode="before",
+    )
     @classmethod
     @_type_error_as_value_error
     def _validate_l2l_switch_is_bool(cls, v, info: ValidationInfo):
@@ -4883,6 +5057,19 @@ class TrainingConfig(BaseModel):
         raise TypeError(
             f"training.{info.field_name} must be true or false, got "
             f"{type(v).__name__} {v!r}"
+        )
+
+    @field_validator("l2l_mbr_group_size", mode="before")
+    @classmethod
+    def _validate_l2l_mbr_group_size(cls, value: Any) -> Any:
+        if value is None or type(value) is int:
+            return value
+        if isinstance(value, bool):
+            # The wording every numeric training field uses for a bool.
+            raise ValueError("training.l2l_mbr_group_size must be an int, not a bool")
+        raise ValueError(
+            "training.l2l_mbr_group_size must be an integer or null, got "
+            f"{type(value).__name__} {value!r}"
         )
 
     @field_validator("l2l_spill_dir")
@@ -4927,6 +5114,12 @@ class TrainingConfig(BaseModel):
                 "training.prefix_tree cannot be combined with training.stream_loss_chunk "
                 "yet: the chunked loss has not been checked on prefix-tree rows. "
                 "Remove one of the two."
+            )
+        if self.stream_layers and self.use_cut_ce:
+            raise ValueError(
+                "training.prefix_tree cannot be combined with training.use_cut_ce under "
+                "training.stream_layers yet: the streamed Cut Cross-Entropy loss has not "
+                "been checked on prefix-tree rows. Remove one of the two."
             )
         if self.neftune_alpha is not None:
             raise ValueError(
@@ -6042,10 +6235,12 @@ def _unsloth_flag_clause(training: "TrainingConfig") -> str:
 
 
 #: The tasks with a trainer on ``backend: mlx``: SFT through mlx-lm's tuner;
-#: DPO, ORPO, SimPO, KTO and GRPO through Soup's own loops (``trainer/mlx_dpo.py``,
-#: ``trainer/mlx_orpo.py``, ``trainer/mlx_grpo.py``). Validators that defer
-#: to :meth:`SoupConfig._validate_mlx_task_support` read this, not ``"sft"``.
-MLX_TASKS: frozenset[str] = frozenset({"sft", "dpo", "orpo", "simpo", "kto", "grpo"})
+#: DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model through Soup's own loops.
+#: Validators that defer to :meth:`SoupConfig._validate_mlx_task_support` read this,
+#: not ``"sft"``.
+MLX_TASKS: frozenset[str] = frozenset({
+    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model",
+})
 
 
 def resolve_mlx_task(task: str, preference_loss: str | None = None) -> str:
@@ -6784,6 +6979,10 @@ class SoupConfig(BaseModel):
     def _validate_peft_variant_backend_and_quantization(self) -> "SoupConfig":
         """Keep advertised PEFT variants on paths that actually implement them."""
         lcfg = self.training.lora
+        if self.backend == "mlx" and self.task == "embedding":
+            from soup_cli.config.mlx_embedding import APPLIED_LORA, _audit
+
+            _audit(lcfg, "training.lora", APPLIED_LORA)
         variant = "vera" if lcfg.use_vera else ("dora" if lcfg.use_dora else lcfg.init_strategy)
         if variant == "random":
             return self
@@ -7678,7 +7877,7 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_packed_lora_supported(self) -> "SoupConfig":
-        """``training.packed_lora``: the kernels run one Qwen2 QLoRA SFT step; every other
+        """``training.packed_lora``: the kernels run one Qwen2 / Qwen3 QLoRA SFT step; every other
         setting is refused with its reason (``kernels/packed_lora/config.py``) rather than
         left unpatched."""
         problem = packed_lora_problem(self, self.training.packed_lora)
@@ -8263,6 +8462,8 @@ class SoupConfig(BaseModel):
         """
         tcfg = self.training
         if not tcfg.stream_layers:
+            if tcfg.stream_experts is not None:
+                raise ValueError("training.stream_experts requires training.stream_layers=true")
             # Footgun: a non-default stream_* while streaming is off almost
             # certainly means the user forgot stream_layers=true. Only the
             # fields the config sets are named, not all twelve.
@@ -8283,6 +8484,7 @@ class SoupConfig(BaseModel):
                     ("stream_cache_profile_mode", tcfg.stream_cache_profile_mode != "reuse"),
                     ("stream_partial_ram", tcfg.stream_partial_ram is not None),
                     ("stream_expert_layout", tcfg.stream_expert_layout != "fused"),
+                    ("stream_expert_gemm", tcfg.stream_expert_gemm != "native"),
                     ("stream_disk_kind", tcfg.stream_disk_kind is not None),
                     ("stream_pin", tcfg.stream_pin is not None),
                     ("stream_loss_chunk", tcfg.stream_loss_chunk is not None),
@@ -8337,6 +8539,24 @@ class SoupConfig(BaseModel):
                 "it. Set stream_source='auto' or 'disk', or drop "
                 "stream_read_ahead."
             )
+        for placement, is_set in (
+            ("stream_resident_layers", tcfg.stream_resident_layers != 0),
+            ("stream_ram_cache_mb", tcfg.stream_ram_cache_mb != 0),
+            ("stream_partial_ram", tcfg.stream_partial_ram is not None),
+        ):
+            if is_set and tcfg.l2l:
+                raise ValueError(
+                    f"training.{placement} cannot be combined with training.l2l: the "
+                    f"placement is planned for the ordinary step, and L2L runs a "
+                    f"layer-major step with its own host store. Set one of them."
+                )
+            if is_set and tcfg.stream_expert_layout != "fused":
+                raise ValueError(
+                    f"training.{placement} cannot be combined with "
+                    f"training.stream_expert_layout={tcfg.stream_expert_layout!r}: the "
+                    f"placement does not account for the separate expert reads. Set one "
+                    f"of them."
+                )
         if tcfg.stream_partial_ram is not None:
             if (
                 tcfg.stream_source != "disk"
@@ -8527,14 +8747,12 @@ class SoupConfig(BaseModel):
                 "training.stream_loss_chunk."
             )
         if tcfg.stream_loss_chunk is not None and tcfg.use_cut_ce:
-            # #1693 — two mechanisms over the same loss. Checked before the
-            # refusal of use_cut_ce under streaming (#2023), so that the
-            # message names both fields.
+            # #1693 — two mechanisms over the same loss; the message names both
+            # fields.
             raise ValueError(
                 "training.stream_loss_chunk and training.use_cut_ce cannot be "
                 "combined: each replaces how the loss over the logits is "
-                "computed. Keep stream_loss_chunk and set use_cut_ce=false; "
-                "streaming refuses use_cut_ce on its own."
+                "computed. Keep stream_loss_chunk and set use_cut_ce=false."
             )
         if self.backend != "transformers":
             raise ValueError(
@@ -8630,12 +8848,29 @@ class SoupConfig(BaseModel):
                 f"is on the meta device under streaming."
             )
         if tcfg.use_cut_ce:
-            raise ValueError(
-                "training.stream_layers cannot be combined with training.use_cut_ce: "
-                "the streamed setup never installs the resident Cut Cross-Entropy patch. "
-                "Set use_cut_ce=false to stream with the conservative logits budget, "
-                "or disable stream_layers to use resident CCE."
-            )
+            # Cut Cross-Entropy under streaming runs through the same hook as
+            # stream_loss_chunk (utils/stream_loss_chunk.py), not the resident patch.
+            if stream_task != "sft":
+                raise ValueError(
+                    f"training.use_cut_ce with training.stream_layers supports task='sft' "
+                    f"only; got task={stream_task!r}. A preference loss reduces the logits "
+                    f"to per-token log-probs instead of a cross-entropy, which the kernel "
+                    f"does not compute. Set use_cut_ce=false or use task='sft'."
+                )
+            if self.data.format == "raft":
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers cannot be combined with "
+                    "data.format='raft': the RAFT loss weights every token and is computed "
+                    "from the full logits, which the kernel does not return. Set "
+                    "use_cut_ce=false."
+                )
+            if tcfg.l2l:
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers cannot be combined with "
+                    "training.l2l: the L2L window computes its own head and loss, and the "
+                    "kernel is not wired into it. Set use_cut_ce=false (training."
+                    "stream_loss_chunk bounds the logits under l2l)."
+                )
         conflicts = []
         if tcfg.unfrozen_parameters:
             conflicts.append("unfrozen_parameters")
@@ -8703,6 +8938,33 @@ class SoupConfig(BaseModel):
             raise ValueError(message)
         return self
 
+    @staticmethod
+    def _refuse_dpo_l2l_unsupported(tcfg: Any) -> None:
+        """training.l2l with task='dpo' reproduces TRL's sigmoid DPO against a frozen ``ref``
+        adapter at a fixed beta. Refuse what changes that between steps or draws random numbers
+        in the reference forward, which the layer-major walk cannot replay. A regenerated
+        reference (dpo_ref_regen_epochs) would overwrite the ``ref`` adapter mid-run, so it is
+        refused here too.
+        lora.dropout is not refused: TRL's DPOTrainer zeroes every nn.Dropout when it is built
+        (``disable_dropout=True``), so no LoRA dropout mask is drawn in either forward."""
+        if tcfg.dpo_beta_schedule is not None or tcfg.dpo_beta_end is not None:
+            raise ValueError(
+                "training.l2l with task='dpo' keeps beta fixed: remove "
+                "training.dpo_beta_schedule and training.dpo_beta_end."
+            )
+        if tcfg.dpo_ref_regen_epochs is not None:
+            raise ValueError(
+                "training.l2l with task='dpo' keeps the reference fixed: remove "
+                "training.dpo_ref_regen_epochs, which would overwrite the 'ref' adapter "
+                "between steps."
+            )
+        if tcfg.neftune_alpha is not None:
+            raise ValueError(
+                "training.l2l with task='dpo' does not support training.neftune_alpha: the "
+                "reference forward draws NEFTune noise between the policy forwards, an "
+                "order the layer-major walk does not reproduce."
+            )
+
     @model_validator(mode="after")
     def _validate_l2l_compat(self) -> "SoupConfig":
         """``training.l2l`` and its options: each refusal names the field and the gate.
@@ -8713,10 +8975,45 @@ class SoupConfig(BaseModel):
         launch by ``utils/l2l_recipe.AVAILABLE_CODECS``, not here.
         """
         tcfg = self.training
+        if tcfg.stream_experts is not None:
+            if not tcfg.l2l:
+                raise ValueError("training.stream_experts requires training.l2l=true")
+            if tcfg.stream_expert_layout != "per_expert":
+                raise ValueError(
+                    "training.stream_experts requires training.stream_expert_layout='per_expert'"
+                )
+            if self.task != "sft":
+                raise ValueError("training.stream_experts requires task='sft'")
+            if tcfg.stream_experts.backend == "fused_nf4" and tcfg.quantization != "4bit":
+                raise ValueError(
+                    "training.stream_experts.backend='fused_nf4' requires "
+                    "training.quantization=4bit"
+                )
+            if tcfg.stream_expert_gemm != "native":
+                raise ValueError(
+                    "training.stream_experts requires training.stream_expert_gemm='native'"
+                )
+        if tcfg.stream_expert_gemm == "batch_invariant" and not (
+            tcfg.l2l and tcfg.stream_expert_layout == "per_expert" and tcfg.l2l_route_preserving_mbr
+        ):
+            raise ValueError(
+                "training.stream_expert_gemm='batch_invariant' requires training.l2l=true, "
+                "training.stream_expert_layout='per_expert' and "
+                "training.l2l_route_preserving_mbr=true"
+            )
+        mbr_options = {
+            "l2l_route_preserving_mbr": tcfg.l2l_route_preserving_mbr,
+            "l2l_mbr_group_size": tcfg.l2l_mbr_group_size is not None,
+            "l2l_mbr_split_backward": tcfg.l2l_mbr_split_backward,
+            "l2l_mbr_ordered_backward": tcfg.l2l_mbr_ordered_backward,
+        }
         options = {
             "l2l_spill_dir": tcfg.l2l_spill_dir is not None,
             "l2l_activation_codec": tcfg.l2l_activation_codec != "none",
             "l2l_auto_k": tcfg.l2l_auto_k,
+            "l2l_two_read_experts": tcfg.l2l_two_read_experts,
+            "l2l_grouped_expert_routes": tcfg.l2l_grouped_expert_routes,
+            **mbr_options,
         }
         if not tcfg.l2l:
             for name, is_set in options.items():
@@ -8731,11 +9028,44 @@ class SoupConfig(BaseModel):
                 "training.l2l requires training.stream_layers=true: L2L reuses the "
                 "streamed layer loads, and a resident model has none to reuse."
             )
+        for name in (*mbr_options, "l2l_two_read_experts", "l2l_grouped_expert_routes"):
+            if options[name] and tcfg.stream_expert_layout != "per_expert":
+                raise ValueError(
+                    f"training.{name} acts on the routed experts of a per_expert cache and "
+                    "a fused layout has none to read: set "
+                    f"training.stream_expert_layout='per_expert' or drop {name}."
+                )
+        if tcfg.l2l_route_preserving_mbr:
+            if not (tcfg.l2l_two_read_experts and tcfg.l2l_grouped_expert_routes):
+                raise ValueError(
+                    "training.l2l_route_preserving_mbr requires both "
+                    "l2l_two_read_experts=true and l2l_grouped_expert_routes=true"
+                )
+            if (
+                tcfg.l2l_mbr_group_size is not None
+                and tcfg.l2l_mbr_group_size > tcfg.gradient_accumulation_steps
+            ):
+                raise ValueError(
+                    "training.l2l_mbr_group_size cannot exceed training.gradient_accumulation_steps"
+                )
+            if tcfg.l2l_mbr_ordered_backward and tcfg.l2l_mbr_split_backward:
+                raise ValueError(
+                    "training.l2l_mbr_ordered_backward and training.l2l_mbr_split_backward "
+                    "exclude each other"
+                )
+        else:
+            for name, enabled in mbr_options.items():
+                if enabled:
+                    raise ValueError(
+                        f"training.{name} requires training.l2l_route_preserving_mbr=true"
+                    )
         if self.task not in L2L_SUPPORTED_TASKS:
             raise ValueError(
                 f"training.l2l supports task in {list(L2L_SUPPORTED_TASKS)}; "
                 f"got task={self.task!r}."
             )
+        if self.task == "dpo":
+            self._refuse_dpo_l2l_unsupported(tcfg)
         if self.backend != "transformers" or self.modality != "text":
             raise ValueError(
                 "training.l2l requires backend='transformers' and modality='text'; "
@@ -8746,15 +9076,13 @@ class SoupConfig(BaseModel):
             for name, is_set in (
                 ("data.format='raft'", self.data.format == "raft"),
                 ("training.prefix_tree", bool(tcfg.prefix_tree)),
-                ("training.stream_loss_chunk", tcfg.stream_loss_chunk is not None),
             )
             if is_set
         ]
         if own_trainer:
             raise ValueError(
                 f"training.l2l cannot be combined with {' / '.join(own_trainer)}: each "
-                "builds its own trainer or replaces how the loss is computed (the L2L loss "
-                "bypasses the chunked-loss hook), so L2L would skip it. "
+                "builds its own trainer, so L2L would skip it. "
                 "Remove one of the two."
             )
         return self
@@ -9963,17 +10291,24 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mlx_task_support(self) -> "SoupConfig":
-        """MLX backend supports sft, dpo, orpo, simpo, kto and grpo.
+        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo, embedding and reward_model.
 
-        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO and GRPO through
-        Soup's own loops in ``trainer/mlx_dpo.py`` / ``trainer/mlx_orpo.py`` /
-        ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` / ``trainer/mlx_grpo.py``.
+        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO, embedding
+        and reward_model use Soup's own loops in ``trainer/mlx_dpo.py`` /
+        ``trainer/mlx_orpo.py`` / ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` /
+        ``trainer/mlx_grpo.py`` / ``trainer/mlx_embedding.py`` /
+        ``trainer/mlx_reward_model.py``.
         Scalar preference aliases share their native task's scope restrictions.
         Every other task is refused here rather than at ``train()`` time.
         """
         if self.backend != "mlx":
             return self
         task = resolve_mlx_task(self.task, self.training.preference_loss)
+        if task == "embedding":
+            from soup_cli.config.mlx_embedding import validate_embedding_scope
+
+            validate_embedding_scope(self)
+            return self
         task_label = f"task={self.task!r}"
         if self.task == "preference":
             task_label += f" with preference_loss={self.training.preference_loss!r}"
@@ -10015,7 +10350,7 @@ class SoupConfig(BaseModel):
         if task in MLX_TASKS:
             return self
         raise ValueError(
-            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO and GRPO; "
+            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model; "
             f"task='{self.task}' has "
             "no trainer on backend='mlx'."
             f" Use backend=transformers for task={self.task}."
@@ -10053,10 +10388,11 @@ class SoupConfig(BaseModel):
         ``backend: mlx``. Stop-gap: delete this validator (and
         ``tests/test_mlx_lora_pattern_refusal.py``) when the MLX trainer honours them.
 
-        SFT, DPO, ORPO, SimPO, KTO and GRPO all build the adapter in
+        SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model all build the adapter in
         ``MLXSFTTrainerWrapper._apply_lora`` from one scalar ``lora.r`` and
         ``lora.alpha``, so a config that set a pattern trained a uniform-rank adapter
-        without a word. Not part of
+        without a word. The native embedding trainer also uses scalar LoRA
+        and refuses patterns in its own scope validator. Not part of
         :meth:`_validate_peft_variant_backend_and_quantization`, which returns early
         for plain LoRA; defined after :meth:`_validate_mlx_task_support` (and the
         ``lora.r=0`` check) on purpose, so a task MLX cannot run, or a config with no
@@ -10443,11 +10779,11 @@ class SoupConfig(BaseModel):
                     "because MLX does not implement checkpoint rollback or recovery hints"
                 )
             if getattr(tcfg, "loss_watchdog", False) and (
-                self.task != "sft" or self.modality != "text"
+                self.task not in ("sft", "embedding") or self.modality != "text"
             ):
                 raise ValueError(
                     f"training.loss_watchdog is not supported for backend={self.backend!r} "
-                    "because the native watchdog supports only MLX text SFT"
+                    "because the native watchdog supports only MLX text SFT and embedding"
                 )
             if getattr(tcfg, "grad_accum_auto_tune", False):
                 raise ValueError(
@@ -10471,12 +10807,13 @@ class SoupConfig(BaseModel):
 
         if self.training.eval_steps is None:
             return self
-        if self.backend == "mlx" and self.task != "sft":
+        if self.backend == "mlx" and self.task not in ("sft", "embedding"):
             # #1990 honours it for MLX SFT. The native preference loops evaluate
             # once per epoch and do not read it yet.
             raise ValueError(
                 f"training.eval_steps is not supported for task={self.task!r} on "
-                "backend='mlx': only task='sft' honours it there (#1990); the MLX "
+                "backend='mlx': only task='sft' (#1990) and task='embedding' honour it there; "
+                "the MLX "
                 "preference loop evaluates once per epoch"
             )
         reason = EVAL_STEPS_UNSUPPORTED_TASKS.get(self.task)
@@ -10790,6 +11127,84 @@ class SoupConfig(BaseModel):
                 f"do not use Unsloth; got modality={self.modality!r}. "
                 "Use backend: transformers for multimodal SFT."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_frozen_prefix_cache(self) -> "SoupConfig":
+        """``training.frozen_prefix_cache`` runs only where its frozen prefix is real.
+
+        The cache holds the output of the bottom layers, so it needs a freeze
+        plan to say where they end, a LoRA adapter (not full fine-tuning) to keep
+        them frozen, and a forward pass that nothing else rewrites. The backend,
+        modality and layer-streaming gates are not repeated here:
+        :meth:`_validate_freeze_is_applied` refuses a freeze plan on those paths
+        first, and that refusal is the one a user sees.
+        """
+        tcfg = self.training
+        if not tcfg.frozen_prefix_cache:
+            return self
+        if self.task != "sft":
+            raise ValueError(
+                "training.frozen_prefix_cache requires task='sft'; "
+                f"got task={self.task!r}."
+            )
+        if tcfg.freeze_layers is None and tcfg.freeze_ratio is None:
+            raise ValueError(
+                "training.frozen_prefix_cache requires training.freeze_layers or "
+                "training.freeze_ratio: the cache holds the output of the frozen "
+                "bottom layers, so it needs to know where they end."
+            )
+        if tcfg.lora.r < 1:
+            raise ValueError(
+                "training.frozen_prefix_cache requires training.lora.r >= 1: full "
+                "fine-tuning (r=0) trains the embeddings and every layer, so no "
+                "prefix stays frozen."
+            )
+        if tcfg.packing or tcfg.multipack:
+            raise ValueError(
+                "training.frozen_prefix_cache does not support training.packing or "
+                "training.multipack: a packed batch differs every epoch."
+            )
+        if tcfg.gradient_checkpointing is not False:
+            raise ValueError(
+                "training.frozen_prefix_cache requires training.gradient_checkpointing=false."
+            )
+        if tcfg.neftune_alpha is not None:
+            raise ValueError(
+                "training.frozen_prefix_cache cannot be combined with "
+                "training.neftune_alpha: NEFTune adds fresh noise to the embeddings "
+                "on every step, so the cache would keep the first epoch's noise for "
+                "all later epochs. Remove one of them."
+            )
+        if tcfg.batch_size != 1 and not (
+            tcfg.curriculum and tcfg.curriculum_metric == "length"
+        ):
+            raise ValueError(
+                "training.frozen_prefix_cache with training.batch_size above 1 (or "
+                "'auto') needs a fixed data order: the cache is keyed per batch, and "
+                "a shuffled order makes every batch new, so it would only write. Set "
+                "training.batch_size: 1, or turn on training.curriculum with "
+                "training.curriculum_metric: length, which reads the rows in a fixed "
+                "order."
+            )
+        if tcfg.lora.use_vera:
+            raise ValueError(
+                "training.frozen_prefix_cache does not support training.lora.use_vera."
+            )
+        if tcfg.lora.target_parameters is not None:
+            raise ValueError(
+                "training.frozen_prefix_cache does not support "
+                "training.lora.target_parameters."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_mlx_reward_scope(self) -> "SoupConfig":
+        """#2003: keep earlier task/LoRA/eval diagnostics, then check native scope."""
+        if self.backend == "mlx" and self.task == "reward_model":
+            from soup_cli.config.mlx_reward import validate_reward_scope
+
+            validate_reward_scope(self)
         return self
 
     @model_validator(mode="after")

@@ -162,50 +162,14 @@ def load_audio_mono(path: str, *, target_sr: int = SNAC_SAMPLE_RATE):
     Only a regular file is read: a directory, a FIFO or a device raises
     ``ValueError`` before ``soundfile`` sees it. The check is made before
     ``soundfile`` opens the path, so a path replaced in between is not caught.
+    Symlinks, oversized files, and overlong clips are also rejected before the
+    full audio read. The final POSIX read uses ``O_NOFOLLOW`` as an additional
+    symlink check, but the path-based metadata probe above it is not atomic.
     """
-    if not isinstance(path, str) or not path:
-        raise ValueError("audio path must be a non-empty string")
-    if "\x00" in path:
-        raise ValueError("audio path must not contain null bytes")
-    if is_device_namespace_path(path):
-        raise ValueError("audio path must not be a device path")
-    if not os.path.exists(path):
-        raise FileNotFoundError(
-            f"audio file not found: {os.path.basename(path)!r}"
-        )
-    # Symlink rejection — defence-in-depth; the loader already containment-
-    # checks rows under data.audio_dir (v0.17.0 policy).
-    mode = os.lstat(path).st_mode
-    if stat.S_ISLNK(mode):
-        raise ValueError("audio path must not be a symlink")
-    # A FIFO would block soundfile, and a device would never end.
-    if not stat.S_ISREG(mode):
-        raise ValueError("audio path must be a regular file")
-    # Byte-size cap before any read — defends against a runaway file.
-    if os.path.getsize(path) > _MAX_AUDIO_BYTES:
-        raise ValueError(
-            f"audio file exceeds the {_MAX_AUDIO_BYTES} byte live-codec cap; "
-            "split the clip or pre-encode offline"
-        )
-    try:
-        import soundfile
-    except ImportError as exc:  # pragma: no cover - dep present in CI
-        raise ImportError(
-            "Live-codec TTS needs the 'soundfile' package to read audio. "
-            "Install it with `pip install soundfile` (or `pip install "
-            "'soup-cli[audio]'`)."
-        ) from exc
+    path = validate_audio_path(path)
     import numpy as np
+    import soundfile
 
-    # Probe metadata FIRST — reject an over-long clip before materialising the
-    # whole file into RAM (the post-read check below stays as defence-in-depth).
-    info = soundfile.info(path)
-    if info.samplerate and info.frames / float(info.samplerate) > _MAX_AUDIO_SECONDS:
-        raise ValueError(
-            f"audio is {info.frames / float(info.samplerate):.1f} seconds — "
-            f"exceeds the {_MAX_AUDIO_SECONDS:.0f} seconds live-codec cap; "
-            "split the clip or pre-encode offline"
-        )
     # Open via O_NOFOLLOW and hand the fd to soundfile — closes the TOCTOU
     # window between the lstat symlink check above and the read (project
     # v0.65/v0.67 O_NOFOLLOW reader policy). soundfile.read accepts an open
@@ -231,6 +195,56 @@ def load_audio_mono(path: str, *, target_sr: int = SNAC_SAMPLE_RATE):
         x_new = np.linspace(0.0, 1.0, num=n_out, endpoint=False)
         mono = np.interp(x_new, x_old, mono)
     return mono.astype(np.float32)
+
+
+def validate_audio_path(path: str | os.PathLike[str]) -> str:
+    """Apply the shared live-codec path, byte-size, and duration refusals."""
+    try:
+        path = os.fspath(path)
+    except TypeError as exc:
+        raise ValueError("audio path must be a non-empty string") from exc
+    if not isinstance(path, str) or not path:
+        raise ValueError("audio path must be a non-empty string")
+    if "\x00" in path:
+        raise ValueError("audio path must not contain null bytes")
+    if is_device_namespace_path(path):
+        raise ValueError("audio path must not be a device path")
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"audio file not found: {os.path.basename(path)!r}"
+        ) from exc
+    # Symlink rejection — defence-in-depth; the loader already containment-
+    # checks rows under data.audio_dir (v0.17.0 policy).
+    if stat.S_ISLNK(mode):
+        raise ValueError("audio path must not be a symlink")
+    # A FIFO would block soundfile, and a device would never end.
+    if not stat.S_ISREG(mode):
+        raise ValueError("audio path must be a regular file")
+    # Byte-size cap before any read — defends against a runaway file.
+    if os.path.getsize(path) > _MAX_AUDIO_BYTES:
+        raise ValueError(
+            f"audio file exceeds the {_MAX_AUDIO_BYTES} byte live-codec cap; "
+            "split the clip or pre-encode offline"
+        )
+    try:
+        import soundfile
+    except ImportError as exc:  # pragma: no cover - dep present in CI
+        raise ImportError(
+            "Live-codec TTS needs the 'soundfile' package to read audio. "
+            "Install it with `pip install soundfile` (or `pip install "
+            "'soup-cli[audio]'`)."
+        ) from exc
+    info = soundfile.info(path)
+    duration = info.frames / float(info.samplerate) if info.samplerate else 0.0
+    if duration > _MAX_AUDIO_SECONDS:
+        raise ValueError(
+            f"audio is {duration:.1f} seconds — exceeds the "
+            f"{_MAX_AUDIO_SECONDS:.0f} seconds live-codec cap; split the "
+            "clip or pre-encode offline"
+        )
+    return path
 
 
 # ---------------------------------------------------------------------------

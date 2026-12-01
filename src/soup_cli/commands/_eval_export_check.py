@@ -169,15 +169,18 @@ def register(app: typer.Typer, console: Console) -> None:
         resolved_base: Optional[str] = base
         if resolved_base is None:
             adapter_config = adapter_path / "adapter_config.json"
-            if adapter_config.exists():
-                import json
+            import json
 
-                try:
-                    with open(adapter_config, encoding="utf-8") as fh:
-                        cfg = json.load(fh)
-                    resolved_base = cfg.get("base_model_name_or_path")
-                except (json.JSONDecodeError, OSError):
-                    pass
+            try:
+                with open(adapter_config, encoding="utf-8") as fh:
+                    cfg = json.load(fh)
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
+                cfg = None
+
+            if isinstance(cfg, dict):
+                detected_base = cfg.get("base_model_name_or_path")
+                if isinstance(detected_base, str) and detected_base.strip():
+                    resolved_base = detected_base
 
         if not resolved_base:
             console.print(
@@ -347,7 +350,11 @@ def register(app: typer.Typer, console: Console) -> None:
 
         # --- Summary panel (table format only) ---
         if fmt == "table":
-            if result.passed:
+            if result.stub:
+                summary = (
+                    "[red]EXPORT CHECK FAILED[/] — Stub generators cannot verify export fidelity."
+                )
+            elif result.passed:
                 summary = "[green]EXPORT CHECK PASSED[/] — adapter delta preserved."
             elif result.active_prompt_count == 0:
                 summary = (

@@ -22,6 +22,7 @@ from soup_cli.cans.schema import DeployTarget, Manifest
 from soup_cli.cans.unpack import extract_can, inspect_can, read_config
 from soup_cli.utils.paths import is_network_or_device_path, is_under_cwd, quote_path
 from soup_cli.utils.redaction import find_redacted_paths
+from soup_cli.utils.run_destinations import describe_run_destinations
 from soup_cli.utils.training_output import training_output_dir
 from soup_cli.utils.yaml_limits import MAX_CONFIG_BYTES, load_yaml_file_limited
 
@@ -70,6 +71,8 @@ class CanTargets:
     data_train: tuple[tuple[str, bool], ...]
     data_train_more: int = 0
     experiment: Optional[str] = None
+    effective_output: Optional[str] = None
+    judge_hosts: tuple[str, ...] = ()
 
 
 def _output_of(config: Mapping[str, Any]) -> object:
@@ -177,6 +180,7 @@ def check_can_output(config: Mapping[str, Any]) -> None:
 def describe_can_targets(config: Mapping[str, Any]) -> CanTargets:
     """What the confirmation panel shows: ``output`` and every ``data.train`` entry."""
     output = _output_of(config)
+    _, effective_output, judge_hosts = describe_run_destinations(config)
     experiment = _experiment_of(config)
     data = config.get("data")
     raw_train = data.get("train") if isinstance(data, Mapping) else None
@@ -207,6 +211,8 @@ def describe_can_targets(config: Mapping[str, Any]) -> CanTargets:
             if experiment not in (None, "")
             else None
         ),
+        effective_output=_clip(effective_output) if effective_output != output else None,
+        judge_hosts=tuple(_clip(host) for host in judge_hosts),
     )
 
 
