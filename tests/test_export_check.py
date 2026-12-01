@@ -355,6 +355,28 @@ class TestRunExportCheck:
         assert result.exact_match_rate == 1.0
         assert result.active_prompt_count == 1
 
+    def test_token_only_delta_from_callable_counts_as_evidence(self):
+        result = run_export_check(
+            base_gen=lambda _: GenerationOutput("same text", [101, 102]),
+            ref_gen=lambda _: GenerationOutput("same text", [101, 103]),
+            exported_gen=lambda _: GenerationOutput("same text", [101, 103]),
+            prompts=["question"],
+        )
+        assert result.active_prompt_count == 1
+        assert result.rows[0].adapter_active
+        assert result.passed
+        assert result.verdict == "PASS"
+
+    def test_callable_token_divergence_uses_token_ids_instead_of_text_bytes(self):
+        result = run_export_check(
+            base_gen=lambda _: GenerationOutput("hello", [5, 6]),
+            ref_gen=lambda _: GenerationOutput("Tokyo", [7, 123, 9]),
+            exported_gen=lambda _: GenerationOutput("Tokio", [7, 456, 9]),
+            prompts=["question"],
+        )
+        assert result.rows[0].first_divergent_token == 1
+        assert result.rows[0].first_divergent_char == 3
+
     def test_divergent_token_index(self):
         assert _first_divergent_token([1, 2, 3], [1, 2, 3]) is None
         assert _first_divergent_token([1, 2, 4], [1, 2, 5]) == 2
