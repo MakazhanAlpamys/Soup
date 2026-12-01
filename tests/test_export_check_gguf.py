@@ -9,6 +9,7 @@ built llama-cli.
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import stat
@@ -23,10 +24,14 @@ from typer.testing import CliRunner
 from soup_cli.cli import app
 from soup_cli.eval.export_check import (
     FunctionModelEvaluator,
+    GenerationOutput,
     _extract_completion,
     classify_artifact,
     find_llama_cli,
     make_gguf_evaluator,
+    render_markdown,
+    render_table,
+    run_export_check,
     run_export_check_from_factories,
 )
 from soup_cli.utils.exit_codes import (
@@ -49,7 +54,8 @@ _FAKE_LLAMA_CLI = '''#!/usr/bin/env python3
 
 Reads <script>.mode (JSON, optional): {"fail": true} exits 3 with text on
 stderr; {"sleep": N} sleeps N seconds; {"force": "base"} always prints the
-base text. Otherwise prints the adapted text for prompts containing the
+base text; {"completion_bytes": "<base64>"} prints those raw bytes as the
+completion instead of the usual text. Otherwise prints the adapted text for prompts containing the
 delta marker ("DELTA") and the base text for the rest. Appends argv (one
 line per run) to <script>.argv.log.
 """
@@ -91,11 +97,23 @@ elif "DELTA" in prompt:
 else:
     completion = "base output"
 
+# Raw bytes override the completion (base64): the completion can carry
+# non-ASCII text or undefined bytes, which print() could not emit
+# reliably on every system.
+if "completion_bytes" in mode:
+    import base64
+    completion_bytes = base64.b64decode(mode["completion_bytes"])
+else:
+    completion_bytes = completion.encode("utf-8")
+
 # Same shape as the real binary: prompt echo, completion, stats line.
-print(f"> {prompt}")
-print(completion)
-print()
-print("[ Prompt: 1000.0 t/s | Generation: 1000.0 t/s ]")
+# Written as UTF-8 bytes, not print(): the prompt and the completion can
+# be non-ASCII, and print() would encode them with the locale codec.
+out = sys.stdout.buffer
+out.write(f"> {prompt}\\n".encode("utf-8"))
+out.write(completion_bytes + b"\\n")
+out.write(b"\\n[ Prompt: 1000.0 t/s | Generation: 1000.0 t/s ]\\n")
+out.flush()
 '''
 
 
@@ -116,6 +134,37 @@ def _set_fake_mode(script, mode):
 def _fake_argv_log(script):
     log = script.parent / (script.name + ".argv.log")
     return log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+def _fake_binary_runnable() -> bool:
+    """True when the fake llama-cli script can be started on this system.
+
+    The fake is a ``#!`` script; Windows cannot start one directly, so the
+    tests that need it skip there instead of failing the Windows cell.
+    Probed once at collection time.
+    """
+    import shutil
+    import tempfile
+
+    probe_dir = Path(tempfile.mkdtemp(prefix="soup-fake-llama-probe-"))
+    try:
+        script = _fake_llama_cli(probe_dir)
+        proc = subprocess.run(
+            [str(script)], capture_output=True, timeout=30, check=False
+        )
+        return proc.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+
+_FAKE_BINARY_RUNNABLE = _fake_binary_runnable()
+
+needs_fake_llama_cli = pytest.mark.skipif(
+    not _FAKE_BINARY_RUNNABLE,
+    reason="fake llama-cli (a #! script) cannot start on this platform",
+)
 
 
 def _no_llama_cli_env(monkeypatch, tmp_path):
@@ -259,12 +308,14 @@ def test_extract_completion_from_realistic_stdout():
         "ArenArenArenAren == == == ==\n"
         "\n[ Prompt: 338.3 t/s | Generation: 1027.6 t/s ]\n\n> \n\nExiting...\n"
     )
-    assert _extract_completion(stdout, "hello world") == "ArenArenArenAren == == == =="
+    # Raw text, trailing newline included: the comparison strips trailing
+    # newlines under one rule for both sides, so the parser must not.
+    assert _extract_completion(stdout, "hello world") == "ArenArenArenAren == == == ==\n"
 
 
 def test_extract_completion_keeps_leading_space():
     stdout = "> hi\n hello there\n\n[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
-    assert _extract_completion(stdout, "hi") == " hello there"
+    assert _extract_completion(stdout, "hi") == " hello there\n"
 
 
 def test_extract_completion_without_echo_fails_loudly():
@@ -272,6 +323,35 @@ def test_extract_completion_without_echo_fails_loudly():
         _extract_completion("banner only, no echo\n", "hello world")
 
 
+def test_extract_completion_multiline_prompt():
+    stdout = (
+        "> line one\nline two\ncompletion here\n\n"
+        "[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
+    )
+    assert _extract_completion(stdout, "line one\nline two") == "completion here\n"
+
+
+def test_extract_completion_crlf_prompt_matches():
+    """The echo marker is built from the prompt the way stdout is built.
+
+    stdout went through universal newlines and strip_control, so a prompt
+    with \\r\\n echoes with \\n; the marker must be built from the same
+    normalized prompt or the echo is never found.
+    """
+    stdout = (
+        "> first\nsecond\ncompletion here\n\n"
+        "[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
+    )
+    assert _extract_completion(stdout, "first\r\nsecond") == "completion here\n"
+
+
+def test_extract_completion_control_char_prompt_matches():
+    """A control character in the prompt is stripped from the marker too."""
+    stdout = "> ab\ncompletion here\n\n[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
+    assert _extract_completion(stdout, "a\x01b") == "completion here\n"
+
+
+@needs_fake_llama_cli
 def test_gguf_evaluator_returns_completion_and_byte_tokens(tmp_path):
     script = _fake_llama_cli(tmp_path)
     gguf = tmp_path / "model.gguf"
@@ -282,6 +362,7 @@ def test_gguf_evaluator_returns_completion_and_byte_tokens(tmp_path):
     assert out.token_ids == list(out.text.encode("utf-8"))
 
 
+@needs_fake_llama_cli
 def test_gguf_evaluator_passes_greedy_flags(tmp_path):
     script = _fake_llama_cli(tmp_path)
     gguf = tmp_path / "model.gguf"
@@ -303,6 +384,7 @@ def test_gguf_evaluator_passes_greedy_flags(tmp_path):
     assert "--simple-io" in argv
 
 
+@needs_fake_llama_cli
 def test_gguf_evaluator_hostile_prompt_reaches_model(tmp_path):
     """A prompt starting with "-" or "@file" is the prompt, not an option.
 
@@ -346,6 +428,7 @@ def test_gguf_evaluator_empty_prompt_runs_nothing(tmp_path):
     assert _fake_argv_log(script) == ""
 
 
+@needs_fake_llama_cli
 def test_gguf_evaluator_nonzero_exit_raises_with_tail(tmp_path):
     script = _fake_llama_cli(tmp_path)
     _set_fake_mode(script, {"fail": True})
@@ -358,6 +441,7 @@ def test_gguf_evaluator_nonzero_exit_raises_with_tail(tmp_path):
         evaluator.generate("plain prompt")
 
 
+@needs_fake_llama_cli
 def test_gguf_evaluator_timeout_raises(tmp_path):
     script = _fake_llama_cli(tmp_path)
     _set_fake_mode(script, {"sleep": 5})
@@ -378,6 +462,78 @@ def test_gguf_evaluator_has_no_nll(tmp_path):
         evaluator.compute_nll(["hello"])
     with pytest.raises(ValueError, match="max_new_tokens must be in"):
         make_gguf_evaluator(str(gguf), llama_cli=str(script), max_new_tokens=0)
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_multiline_prompt(tmp_path):
+    """A multiline prompt reaches the binary exactly as the HF stages see it.
+
+    The prompt file is written with newline="", so \\n stays \\n on
+    Windows instead of becoming \\r\\n.
+    """
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate("line one\nline two DELTA", max_new_tokens=8)
+    assert out.text.strip() == "adapted output"
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_crlf_prompt(tmp_path):
+    """A prompt with \\r\\n still matches its echo in the binary output."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate("first\r\nsecond DELTA", max_new_tokens=8)
+    assert out.text.strip() == "adapted output"
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_control_char_prompt(tmp_path):
+    """A control character in the prompt does not break the echo match."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate("a\x01b DELTA", max_new_tokens=8)
+    assert out.text.strip() == "adapted output"
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_non_ascii_prompt_and_completion(tmp_path):
+    """Non-ASCII text survives both ways as UTF-8 bytes from the fake binary.
+
+    The completion arrives as raw bytes, so the decode path is exercised
+    on every system — not just where the locale happens to be UTF-8.
+    """
+    script = _fake_llama_cli(tmp_path)
+    _set_fake_mode(
+        script,
+        {"completion_bytes": base64.b64encode("café — ünïcode ✓".encode("utf-8")).decode("ascii")},
+    )
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate("café DELTA", max_new_tokens=8)
+    assert out.text.strip() == "café — ünïcode ✓"
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_undefined_byte_replaced_not_raised(tmp_path):
+    """An undefined byte in the completion becomes U+FFFD, not an error."""
+    script = _fake_llama_cli(tmp_path)
+    _set_fake_mode(
+        script,
+        {"completion_bytes": base64.b64encode(b"\xff\xfe bad").decode("ascii")},
+    )
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate("plain prompt", max_new_tokens=8)
+    assert "\ufffd" in out.text
+    assert "bad" in out.text
 
 
 # ---------------------------------------------------------------------------
@@ -407,6 +563,7 @@ def _base_evaluator():
     return FunctionModelEvaluator(lambda _p: "base output", nll_fn=lambda _texts: 2.0)
 
 
+@needs_fake_llama_cli
 def test_factory_run_with_gguf_exporter_intact_passes(tmp_path):
     result = run_export_check_from_factories(
         base_factory=_base_evaluator,
@@ -429,6 +586,7 @@ def test_factory_run_with_gguf_exporter_intact_passes(tmp_path):
     assert data["llama_cli"] == os.path.realpath(tmp_path / "llama-cli")
 
 
+@needs_fake_llama_cli
 def test_factory_run_with_gguf_exporter_no_evidence_when_adapter_changes_nothing(tmp_path):
     """A GGUF run where the adapter changes nothing is NO_EVIDENCE (#3577)."""
     ref_no_change = FunctionModelEvaluator(
@@ -448,6 +606,7 @@ def test_factory_run_with_gguf_exporter_no_evidence_when_adapter_changes_nothing
     assert data["verdict_basis"] == "greedy agreement only"
 
 
+@needs_fake_llama_cli
 def test_factory_run_with_gguf_exporter_destroyed_delta_fails(tmp_path):
     """A GGUF that answers like the base model is DELTA_LOST, not a small drift."""
     result = run_export_check_from_factories(
@@ -459,6 +618,179 @@ def test_factory_run_with_gguf_exporter_destroyed_delta_fails(tmp_path):
     assert result.passed is False
     assert result.verdict == "DELTA_LOST"
     assert result.delta_lost is True
+
+
+@needs_fake_llama_cli
+def test_factory_gguf_completion_trailing_newlines_match(tmp_path):
+    """A GGUF completion ending in newlines is the same text as the reference.
+
+    The GGUF side used to strip trailing newlines while the HF side did
+    not; now both sides are compared under one rule.
+    """
+    script = _fake_llama_cli(tmp_path)
+    _set_fake_mode(
+        script,
+        {"completion_bytes": base64.b64encode(b"adapted output\n\n").decode("ascii")},
+    )
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=_ref_evaluator,
+        exported_factory=lambda: make_gguf_evaluator(str(gguf), llama_cli=str(script)),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is True
+    assert result.verdict == "PASS"
+    assert result.rows[0].exact_match_export_ref is True
+
+
+@needs_fake_llama_cli
+def test_factory_ref_completion_trailing_newlines_match(tmp_path):
+    """Trailing newlines on the HF side match too: one rule, both sides."""
+    ref_trailing = FunctionModelEvaluator(
+        lambda p: "adapted output\n\n" if "DELTA" in p else "base output\n",
+        nll_fn=lambda _texts: 1.0,
+    )
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=lambda: ref_trailing,
+        exported_factory=_gguf_factory(tmp_path),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is True
+    assert result.rows[0].exact_match_export_ref is True
+
+
+@needs_fake_llama_cli
+def test_factory_trailing_newlines_do_not_hide_a_difference(tmp_path):
+    """Stripping newlines must not hide a real difference — and the row
+    reports a character position for it, not a token index."""
+    script = _fake_llama_cli(tmp_path)
+    _set_fake_mode(
+        script,
+        {"completion_bytes": base64.b64encode(b"adapted output\n\n").decode("ascii")},
+    )
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    ref_different = FunctionModelEvaluator(
+        lambda p: "adapted output!" if "DELTA" in p else "base output",
+        nll_fn=lambda _texts: 1.0,
+    )
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=lambda: ref_different,
+        exported_factory=lambda: make_gguf_evaluator(str(gguf), llama_cli=str(script)),
+        prompts=_PROMPTS,
+    )
+    row = result.rows[0]
+    assert row.exact_match_export_ref is False
+    # "adapted output" is 14 characters; the "!" diverges at index 14.
+    assert row.first_divergent_char == 14
+    assert row.first_divergent_token is None
+    data = json.loads(result.to_json())
+    assert data["rows"][0]["first_divergent_token"] is None
+    assert data["rows"][0]["first_divergent_char"] == 14
+    assert "| 14 |" in render_markdown(result)
+
+
+@needs_fake_llama_cli
+def test_factory_gguf_equal_texts_report_no_divergence(tmp_path):
+    """Equal texts report no divergence: no token column, no char column.
+
+    Before the fix the GGUF byte list was compared against HF token IDs
+    and the token column reported 0 for identical texts.
+    """
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=_ref_evaluator,
+        exported_factory=_gguf_factory(tmp_path),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is True
+    row = result.rows[0]
+    assert row.exact_match_export_ref is True
+    assert row.first_divergent_token is None
+    assert row.first_divergent_char is None
+    data = json.loads(result.to_json())
+    assert data["rows"][0]["first_divergent_token"] is None
+    assert data["rows"][0]["first_divergent_char"] is None
+    markdown = render_markdown(result)
+    assert "1st div char" in markdown
+    assert "| - | PASS |" in markdown
+    table = render_table(result)
+    assert table.columns[5].header == "1st div char"
+
+
+class _FakeHFEvaluator:
+    """HF-shaped evaluator with a word-count tokenizer and a small limit."""
+
+    supports_nll = True
+
+    def __init__(self, limit: int = 10) -> None:
+        self._limit = limit
+
+    def tokenizer(self, text: str, truncation: bool = False):
+        return {"input_ids": [0] * len(text.split())}
+
+    def max_prompt_tokens(self, max_new_tokens: int = 128) -> int:
+        return self._limit
+
+    def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
+        return GenerationOutput(text="base output", token_ids=[1])
+
+    def compute_nll(self, texts: list[str]) -> float:
+        return 2.0
+
+
+def test_gguf_overlong_prompt_refused(tmp_path):
+    """A prompt the HF side would truncate is refused for a GGUF run.
+
+    The binary never runs here: the refusal fires before any generation.
+    """
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    gguf_eval = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    long_prompt = " ".join(f"word{i}" for i in range(11)) + " DELTA"
+    with pytest.raises(ValueError, match="exceeds the 10-token prompt limit"):
+        run_export_check(
+            base_gen=_FakeHFEvaluator(limit=10),
+            ref_gen=_ref_evaluator(),
+            exported_gen=gguf_eval,
+            prompts=[long_prompt],
+        )
+
+
+def test_gguf_overlong_prompt_refused_from_factories(tmp_path):
+    """The refusal also fires on the factories path (the CLI's path)."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    long_prompt = " ".join(f"word{i}" for i in range(11)) + " DELTA"
+    with pytest.raises(ValueError, match="exceeds the 10-token prompt limit"):
+        run_export_check_from_factories(
+            base_factory=lambda: _FakeHFEvaluator(limit=10),
+            ref_factory=_ref_evaluator,
+            exported_factory=lambda: make_gguf_evaluator(str(gguf), llama_cli=str(script)),
+            prompts=[long_prompt],
+        )
+
+
+@needs_fake_llama_cli
+def test_gguf_prompt_within_limit_runs(tmp_path):
+    """A prompt inside the limit runs normally (the refusal is not a ban)."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    gguf_eval = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    result = run_export_check(
+        base_gen=_FakeHFEvaluator(limit=10),
+        ref_gen=_ref_evaluator(),
+        exported_gen=gguf_eval,
+        prompts=["DELTA short"],
+    )
+    assert result.passed is True
 
 
 # ---------------------------------------------------------------------------
@@ -644,6 +976,7 @@ def _put_fake_on_path(monkeypatch, tmp_path):
     return script
 
 
+@needs_fake_llama_cli
 def test_cli_gguf_intact_passes(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter_dir, gguf_file, prompts = _setup_gguf_dirs(tmp_path)
@@ -672,6 +1005,7 @@ def test_cli_gguf_intact_passes(tmp_path, monkeypatch):
     assert data["llama_cli"] == os.path.realpath(script)
 
 
+@needs_fake_llama_cli
 def test_cli_gguf_destroyed_delta_fails_gate(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter_dir, gguf_file, prompts = _setup_gguf_dirs(tmp_path)

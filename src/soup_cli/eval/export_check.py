@@ -280,6 +280,10 @@ class ExportCheckPromptRow:
     #: Similarity of exported vs base (1.0 = identical).
     agree_export_base: float
     #: 0-based index of first divergent token between exported and ref (None if identical).
+    #: None for GGUF runs: llama-cli prints text, not token IDs, so the
+    #: exported token list is UTF-8 bytes and the column would report a
+    #: divergence at 0 even when the texts are equal. The character
+    #: position below is reported instead.
     first_divergent_token: Optional[int]
     #: Position of first divergent character between exported and ref (legacy char offset).
     first_divergent_char: Optional[int]
@@ -482,6 +486,18 @@ def load_prompts_file(path: str) -> list[str]:
     return result
 
 
+def _normalize_completion(text: str) -> str:
+    """Strip trailing newlines for comparison — one rule, both sides.
+
+    The GGUF parser used to strip them while the HF stages did not, so a
+    completion ending in newlines counted as a difference of the export
+    even when the text was the same. The rule lives here only and is
+    applied to all three stages in the comparison functions; the raw
+    generation text stays untouched everywhere else.
+    """
+    return text.rstrip("\n")
+
+
 def _compare_one(
     *,
     prompt: str,
@@ -494,15 +510,26 @@ def _compare_one(
     ref_res = ref_eval.generate(prompt)
     exp_res = exported_eval.generate(prompt)
 
-    base_out = base_res.text
-    ref_out = ref_res.text
-    exp_out = exp_res.text
+    # One trailing-newline rule for both sides (see _normalize_completion):
+    # the rows hold the compared text, so the rule is applied here, before
+    # any agreement, exact-match, or divergence is computed.
+    base_out = _normalize_completion(base_res.text)
+    ref_out = _normalize_completion(ref_res.text)
+    exp_out = _normalize_completion(exp_res.text)
 
     adapter_active = (base_out != ref_out) or (base_res.token_ids != ref_res.token_ids)
     agree_exp_ref = _char_overlap_ratio(exp_out, ref_out)
     agree_exp_base = _char_overlap_ratio(exp_out, base_out)
     first_div_char = _first_divergent_pos(exp_out, ref_out)
-    first_div_tok = _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+    # A GGUF run has no token IDs: llama-cli prints text, so the exported
+    # token list is UTF-8 bytes and comparing it against HF token IDs
+    # reports a divergence at 0 even when the texts are equal. The row
+    # keeps the character position instead; the token column stays empty.
+    first_div_tok = (
+        None
+        if isinstance(exported_eval, LlamaCppGGUFBackendEvaluator)
+        else _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+    )
 
     if not adapter_active:
         verdict = "INACTIVE"
@@ -546,15 +573,24 @@ def _aggregate_rows_and_nll(
     """
     rows: list[ExportCheckPromptRow] = []
     for prompt, base_res, ref_res, exp_res in zip(prompts, base_outputs, ref_outputs, exp_outputs):
-        base_out = base_res.text
-        ref_out = ref_res.text
-        exp_out = exp_res.text
+        # One trailing-newline rule for both sides (see _normalize_completion).
+        base_out = _normalize_completion(base_res.text)
+        ref_out = _normalize_completion(ref_res.text)
+        exp_out = _normalize_completion(exp_res.text)
 
         adapter_active = (base_out != ref_out) or (base_res.token_ids != ref_res.token_ids)
         agree_exp_ref = _char_overlap_ratio(exp_out, ref_out)
         agree_exp_base = _char_overlap_ratio(exp_out, base_out)
         first_div_char = _first_divergent_pos(exp_out, ref_out)
-        first_div_tok = _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+        # A GGUF run has no token IDs (llama_cli is set only for GGUF
+        # runs): the exported token list is UTF-8 bytes, and comparing it
+        # against HF token IDs reports a divergence at 0 even when the
+        # texts are equal. The row keeps the character position instead.
+        first_div_tok = (
+            None
+            if llama_cli is not None
+            else _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+        )
 
         if not adapter_active:
             row_verdict = "INACTIVE"
@@ -702,6 +738,9 @@ def run_export_check_from_factories(
     base_nll_val: Optional[float] = None
     if compute_nll and not stub and getattr(base_eval, "supports_nll", True):
         base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
+    # Keep the base tokenizer and its prompt limit for the GGUF check in
+    # pass 3: the model itself is released, the tokenizer is small.
+    base_tokenizer, base_prompt_limit = _hf_prompt_tokenizer_and_limit(base_eval)
     del base_eval
     gc.collect()
 
@@ -716,6 +755,12 @@ def run_export_check_from_factories(
 
     # --- Pass 3: exported model ---
     exp_eval = exported_factory()
+    _refuse_gguf_overlong_prompts(
+        prompts=effective_prompts,
+        exported_eval=exp_eval,
+        tokenizer=base_tokenizer,
+        max_prompt_tokens=base_prompt_limit,
+    )
     exp_outputs = [exp_eval.generate(p) for p in effective_prompts]
     exp_nll_val: Optional[float] = None
     if compute_nll and not stub and getattr(exp_eval, "supports_nll", True):
@@ -785,6 +830,14 @@ def run_export_check(
     ref_eval = _coerce_evaluator(ref_gen)
     exp_eval = _coerce_evaluator(exported_gen)
 
+    _base_tokenizer, _base_prompt_limit = _hf_prompt_tokenizer_and_limit(base_eval)
+    _refuse_gguf_overlong_prompts(
+        prompts=effective_prompts,
+        exported_eval=exp_eval,
+        tokenizer=_base_tokenizer,
+        max_prompt_tokens=_base_prompt_limit,
+    )
+
     base_outputs = [base_eval.generate(p) for p in effective_prompts]
     ref_outputs = [ref_eval.generate(p) for p in effective_prompts]
     exp_outputs = [exp_eval.generate(p) for p in effective_prompts]
@@ -836,14 +889,22 @@ class HFCausalLMEvaluator:
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+    def max_prompt_tokens(self, max_new_tokens: int = 128) -> int:
+        """Longest prompt, in tokens, that :meth:`generate` passes uncut.
+
+        generate() truncates the prompt to the model context minus the new
+        tokens it will generate; a longer prompt loses its head there.
+        """
+        max_pos = getattr(self.model.config, "n_positions", None) or getattr(
+            self.model.config, "max_position_embeddings", 2048
+        )
+        return max(1, max_pos - max_new_tokens)
+
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
         if not prompt:
             return GenerationOutput(text="", token_ids=[])
 
-        max_pos = getattr(self.model.config, "n_positions", None) or getattr(
-            self.model.config, "max_position_embeddings", 2048
-        )
-        max_prompt_len = max(1, max_pos - max_new_tokens)
+        max_prompt_len = self.max_prompt_tokens(max_new_tokens)
         inputs = self.tokenizer(
             prompt, return_tensors="pt", truncation=True, max_length=max_prompt_len
         )
@@ -890,6 +951,23 @@ class HFCausalLMEvaluator:
         total_loss = float(loss_flat.sum().item())
         total_tokens = float(shift_mask.sum().item())
         return total_loss / total_tokens if total_tokens > 0 else 0.0
+
+
+def _hf_prompt_tokenizer_and_limit(
+    evaluator: ModelEvaluator,
+) -> tuple[Optional[Any], Optional[int]]:
+    """Return (tokenizer, prompt-token limit) for an HF evaluator.
+
+    Returns (None, None) for evaluators without a tokenizer or a prompt
+    limit (stubs, the GGUF evaluator): there is nothing to check a prompt
+    length against. The tokenizer alone is small (no model weights), so
+    callers may hold it while the model itself is released.
+    """
+    tokenizer = getattr(evaluator, "tokenizer", None)
+    limit_fn = getattr(evaluator, "max_prompt_tokens", None)
+    if tokenizer is None or not callable(limit_fn):
+        return None, None
+    return tokenizer, limit_fn()
 
 
 def make_hf_evaluator(
@@ -1054,6 +1132,18 @@ def find_llama_cli(*, explicit: Optional[str] = None) -> str:
         ) from exc
 
 
+def _echo_prompt(prompt: str) -> str:
+    """Return *prompt* as it appears in llama-cli stdout.
+
+    The binary's stdout is decoded with universal newlines and then
+    stripped of control characters, so the ``> {prompt}`` echo line holds
+    the prompt with those two steps applied — not the raw prompt. A prompt
+    with ``\\r\\n`` or a control character would otherwise never match its
+    own echo.
+    """
+    return strip_control(prompt.replace("\r\n", "\n").replace("\r", "\n"))
+
+
 def _extract_completion(stdout: str, prompt: str) -> str:
     """Return the generated completion from llama-cli stdout.
 
@@ -1062,9 +1152,12 @@ def _extract_completion(stdout: str, prompt: str) -> str:
     ``[ Prompt: ... | Generation: ... ]`` stats line. The completion is the
     text between the echo and the stats line. Raises RuntimeError when the
     echo is absent, so a format change fails loudly instead of comparing
-    banner text.
+    banner text. The raw text is returned as-is, trailing newlines
+    included: the comparison strips them under one rule for both sides
+    (see :func:`_normalize_completion`), so the parser must not strip
+    them first.
     """
-    marker = f"> {prompt}\n"
+    marker = f"> {_echo_prompt(prompt)}\n"
     start = stdout.find(marker)
     if start < 0:
         raise RuntimeError(
@@ -1077,7 +1170,7 @@ def _extract_completion(stdout: str, prompt: str) -> str:
         end = rest.find("\n> \n")
     if end >= 0:
         rest = rest[:end]
-    return rest.rstrip("\n")
+    return rest
 
 
 class LlamaCppGGUFBackendEvaluator:
@@ -1118,8 +1211,18 @@ class LlamaCppGGUFBackendEvaluator:
 
     Token IDs are the UTF-8 bytes of the completion, the same approximation
     :class:`FunctionModelEvaluator` uses for generators without a tokenizer:
-    llama-cli prints text, not token IDs, so the first-divergent-token index
-    is a first-divergent-byte index for GGUF runs.
+    llama-cli prints text, not token IDs. They are not used as a token
+    position: the comparison reports a character position for GGUF runs
+    instead (see :func:`_compare_one`), because byte offsets are not
+    token offsets.
+
+    The prompt file is written with ``newline=""`` so a multiline prompt
+    reaches the binary exactly as the HF stages see it: without it, the
+    file write would translate ``\\n`` to ``\\r\\n`` on Windows. And the
+    binary's output is decoded as UTF-8 with replacement characters
+    (``encoding="utf-8"``, ``errors="replace"``): llama-cli prints UTF-8,
+    and the locale code page on Windows would otherwise change a
+    non-ASCII completion or raise on an undefined byte.
     """
 
     supports_nll = False
@@ -1153,8 +1256,11 @@ class LlamaCppGGUFBackendEvaluator:
         # it must never appear in argv, where a leading ``-`` or ``@file``
         # would be read as an option. The file holds the exact prompt and
         # is removed after the run, even when the run fails or times out.
+        # ``newline=""`` keeps ``\n`` as ``\n``: without it the write
+        # translates newlines to ``\r\n`` on Windows and the binary sees a
+        # different prompt than the HF stages.
         prompt_file = tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", suffix=".txt", delete=False
+            mode="w", encoding="utf-8", newline="", suffix=".txt", delete=False
         )
         try:
             prompt_file.write(prompt)
@@ -1171,10 +1277,15 @@ class LlamaCppGGUFBackendEvaluator:
                 "--chat-template", _LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH,
             ]
             try:
+                # UTF-8 with replacement: llama-cli prints UTF-8, and the
+                # locale code page on Windows would otherwise change a
+                # non-ASCII completion or raise on an undefined byte.
                 proc = subprocess.run(  # noqa: S603 — list args, no shell
                     argv,
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     timeout=self._timeout_seconds,
                     env=self._env,
                     stdin=subprocess.DEVNULL,
@@ -1207,6 +1318,38 @@ class LlamaCppGGUFBackendEvaluator:
             "llama-cli has no prompt-text NLL path; the GGUF verdict uses "
             "greedy-output agreement only (supports_nll is False)."
         )
+
+
+def _refuse_gguf_overlong_prompts(
+    *,
+    prompts: list[str],
+    exported_eval: ModelEvaluator,
+    tokenizer: Optional[Any],
+    max_prompt_tokens: Optional[int],
+) -> None:
+    """Refuse prompts the HF stages would truncate, for a GGUF run.
+
+    The HF stages cut a prompt at the model context minus the new tokens;
+    llama-cli takes the prompt whole, so an over-long prompt would count
+    as a difference of the export instead of a difference of the inputs.
+    Raises ValueError naming the prompt, its token count, and the limit.
+    No-op unless the exported stage is a GGUF evaluator and the base stage
+    supplied a tokenizer and a limit: without them there is nothing to
+    check the prompt length against.
+    """
+    if not isinstance(exported_eval, LlamaCppGGUFBackendEvaluator):
+        return
+    if tokenizer is None or max_prompt_tokens is None:
+        return
+    for prompt in prompts:
+        token_ids = tokenizer(prompt, truncation=False)["input_ids"]
+        if len(token_ids) > max_prompt_tokens:
+            raise ValueError(
+                f"prompt of {len(token_ids)} tokens exceeds the "
+                f"{max_prompt_tokens}-token prompt limit the HuggingFace "
+                f"stages truncate to; refusing the GGUF run for prompt "
+                f"starting {prompt[:40]!r}"
+            )
 
 
 def make_gguf_evaluator(
@@ -1256,6 +1399,23 @@ def _verdict_color(verdict: str) -> str:
     }.get(verdict, verdict)
 
 
+def _first_divergence_cell(result: ExportCheckResult, row: ExportCheckPromptRow) -> str:
+    """Text for the divergence column of one row.
+
+    A GGUF run reports a character position: llama-cli prints text, not
+    token IDs, so a token index would be a byte offset and would read 0
+    even when the texts are equal. Any other run reports the token index,
+    falling back to the character position when there is none.
+    """
+    if result.llama_cli is not None:
+        return str(row.first_divergent_char) if row.first_divergent_char is not None else "-"
+    if row.first_divergent_token is not None:
+        return str(row.first_divergent_token)
+    if row.first_divergent_char is not None:
+        return str(row.first_divergent_char)
+    return "-"
+
+
 def render_table(result: ExportCheckResult) -> "Table":
     """Render an :class:`ExportCheckResult` as a Rich table."""
     from rich.table import Table
@@ -1269,22 +1429,20 @@ def render_table(result: ExportCheckResult) -> "Table":
     table.add_column("Agree ref", justify="right")
     table.add_column("Exact", justify="center")
     table.add_column("Agree base", justify="right")
-    table.add_column("1st div tok", justify="right")
+    table.add_column(
+        "1st div char" if result.llama_cli is not None else "1st div tok",
+        justify="right",
+    )
     table.add_column("Verdict")
     for row in result.rows:
         prompt = row.prompt[:38] + ".." if len(row.prompt) > 40 else row.prompt
-        first_div = (
-            str(row.first_divergent_token)
-            if row.first_divergent_token is not None
-            else (str(row.first_divergent_char) if row.first_divergent_char is not None else "-")
-        )
         table.add_row(
             for_terminal(prompt),
             "yes" if row.adapter_active else "no",
             f"{row.agree_export_ref:.2f}",
             "yes" if row.exact_match_export_ref else "no",
             f"{row.agree_export_base:.2f}",
-            first_div,
+            _first_divergence_cell(result, row),
             _verdict_color(row.verdict),
         )
     return table
@@ -1294,24 +1452,21 @@ def render_markdown(result: ExportCheckResult) -> str:
     lines = []
     if result.stub:
         lines.append("> **Warning**: Stub generators — not a live model measurement.\n")
+    div_header = "1st div char" if result.llama_cli is not None else "1st div tok"
     lines.extend([
-        "| Prompt (truncated) | Active | Agree ref | Exact | Agree base | 1st div tok | Verdict |",
+        "| Prompt (truncated) | Active | Agree ref | Exact | Agree base | "
+        f"{div_header} | Verdict |",
         "|--------------------|--------|-----------|-------|------------|-------------|---------|",
     ])
     for row in result.rows:
         prompt_trunc = (row.prompt[:38] + "..") if len(row.prompt) > 40 else row.prompt
         prompt_trunc = for_terminal(prompt_trunc, single_line=True).replace("|", r"\|")
-        first_div = (
-            str(row.first_divergent_token)
-            if row.first_divergent_token is not None
-            else (str(row.first_divergent_char) if row.first_divergent_char is not None else "-")
-        )
         lines.append(
             f"| {prompt_trunc} | {'yes' if row.adapter_active else 'no'} "
             f"| {row.agree_export_ref:.2f} "
             f"| {'yes' if row.exact_match_export_ref else 'no'} "
             f"| {row.agree_export_base:.2f} "
-            f"| {first_div} "
+            f"| {_first_divergence_cell(result, row)} "
             f"| {row.verdict} |"
         )
     lines.append(f"\n**Adapter-active prompts:** {result.active_prompt_count}")
