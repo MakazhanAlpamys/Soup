@@ -3606,7 +3606,7 @@ class TrainingConfig(BaseModel):
     packed_lora: Optional[PackedLoraConfig] = Field(
         default=None,
         description=(
-            "Triton kernels for the Qwen2 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
+            "Triton kernels for the Qwen2 and Qwen3 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
             "SwiGLU, a logit-free head and loss, an int8 MLP input gradient with a "
             "start-up check, saved activations in GPU or pinned host memory instead of "
             "gradient checkpointing). Off by default; yaml only. task='sft' on the "
@@ -7698,7 +7698,7 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_packed_lora_supported(self) -> "SoupConfig":
-        """``training.packed_lora``: the kernels run one Qwen2 QLoRA SFT step; every other
+        """``training.packed_lora``: the kernels run one Qwen2 / Qwen3 QLoRA SFT step; every other
         setting is refused with its reason (``kernels/packed_lora/config.py``) rather than
         left unpatched."""
         problem = packed_lora_problem(self, self.training.packed_lora)
