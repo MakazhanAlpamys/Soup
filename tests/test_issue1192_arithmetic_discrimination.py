@@ -101,6 +101,26 @@ def test_grouped_integer_answers_accept_only_standard_thousands_groups():
         assert score_answer(f"Answer: {rendered}", "32768") is expected, rendered
 
 
+def test_grouped_answers_allow_trailing_punctuation_and_latex_wrappers():
+    examples = [
+        ("The answer is 32,768, so", "32768"),
+        (r"\boxed{32,768}", "32768"),
+        (r"\boxed{32{,}768}", "32768"),
+        ("x = 32,768}", "32768"),
+        ("32,768\u00a0", "32768"),
+        ("1, 2, 32,768, 5", "32768"),
+        ("2^15 = 32,768.", "32768"),
+        ("2^15 = 32768.", "32768"),
+        ("1234 x 56 = 69,104", "69104"),
+    ]
+    for output, answer in examples:
+        assert score_answer(output, answer), (output, answer)
+
+
+def test_grouped_answer_cannot_mix_separators():
+    assert not score_answer("1\u00a0234,567", "1234567")
+
+
 def test_every_four_digit_or_larger_arithmetic_answer_accepts_grouping():
     accepted = [",", r"{,}", "\u2009", "\u202f", "\u00a0"]
     rejected = [" ", ".", "'", "\u2019", "_"]

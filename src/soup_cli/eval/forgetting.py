@@ -214,16 +214,21 @@ def _standalone_match(output: str, answer: str) -> bool:
     if not answer.isdigit() or len(answer) < 4:
         return False
 
-    separators = r"(?:,|\{,\}|\u2009|\u202f|\u00a0)"
-    numeric_token = re.compile(r"(?<![A-Za-z0-9])([0-9][0-9,{}\u2009\u202f\u00a0]*)(?![A-Za-z0-9])")
-    for match in numeric_token.finditer(bounded_output):
-        token = match.group(1)
-        if not re.fullmatch(rf"[0-9]{{1,3}}(?:{separators}[0-9]{{3}})+", token):
-            continue
-        normalized = re.sub(separators, "", token)
-        if normalized == answer:
-            return True
-    return False
+    separators = r"(?P<separator>,|\{,\}|\u2009|\u202f|\u00a0)"
+    left_boundary = (
+        r"(?<![A-Za-z0-9])"
+        r"(?<![0-9],)(?<![0-9]\{,\})(?<![0-9]\u2009)"
+        r"(?<![0-9]\u202f)(?<![0-9]\u00a0)"
+    )
+    right_boundary = r"(?![A-Za-z0-9])(?!(?:,|\{,\}|\u2009|\u202f|\u00a0)[0-9])"
+    first_group_length = len(answer) % 3 or 3
+    groups = [answer[:first_group_length]] + [
+        answer[offset : offset + 3] for offset in range(first_group_length, len(answer), 3)
+    ]
+    grouped_pattern = left_boundary + re.escape(groups[0]) + separators + re.escape(groups[1])
+    grouped_pattern += "".join(r"(?P=separator)" + re.escape(group) for group in groups[2:])
+    grouped_pattern += right_boundary
+    return re.search(grouped_pattern, bounded_output) is not None
 
 
 def score_answer(output: str, answer: str) -> bool:
