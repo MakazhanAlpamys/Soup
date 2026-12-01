@@ -319,7 +319,9 @@ decides the cycle from `.soup/loop.yaml`, which no other writer touches, and nev
 a line back while deciding; the one reader is the reconcile pass (`loop_reconcile.py`),
 which reads the iteration lines only to repair a `loop.yaml` a killed `soup loop watch`
 left behind, and reports anything that does not add up instead of acting on it, so lines
-it did not write cannot confuse the cycle. But two `soup loop watch` processes on one
+it did not write cannot confuse the cycle. `soup loop status` runs the same reconcile
+code (`commands/loop.py` calls `loop_reconcile.detect`) to read the version lines and
+report a promotion mismatch, also without writing. But two `soup loop watch` processes on one
 project would both change the version counter, and nothing prevents that. Run one.
 
 **Iteration ids.** `soup loop` already names an iteration
