@@ -37,7 +37,7 @@ The first command used the October 23 checkout. Its sibling runs used `diag_nocu
 
 ## 4. Earlier runs and limits
 
-The follow-up superseded the first probe for tolerance and path accounting. The original bitwise failure stands. The first BF16 run had maximum absolute gradient difference 0.539, and the dump repeat reproduced it. Disabling the custom GEMM, equalizing sequence lengths and switching both arms to Efficient SDPA left differences of 0.336, 1.016 and 0.445, respectively. The FP32 diagnostic measured 4.5e-5 absolute difference. The first run counted 184 decoder-layer loads, 7 large-module loads and zero NF4 restores. The zero restore counter and the load comparison at accumulation one remain unresolved.
+The follow-up superseded the first probe for tolerance and path accounting. The original bitwise failure stands. The first BF16 run had maximum absolute gradient difference 0.539, and the dump repeat reproduced it. Disabling the custom GEMM, equalizing sequence lengths and switching both arms to Efficient SDPA left differences of 0.336, 1.016 and 0.445, respectively. The FP32 diagnostic measured 4.5e-5 absolute difference. The first run counted 184 decoder-layer loads, 7 large-module loads and zero NF4 restores (from an unpublished log). The zero restore counter and the load comparison at accumulation one remain unresolved.
 
 The BF16 floor changes the attention backend within GA and leaves the projection-path difference unisolated. These synthetic runs establish a finite arithmetic tolerance, with quality and training on real data unmeasured.
 

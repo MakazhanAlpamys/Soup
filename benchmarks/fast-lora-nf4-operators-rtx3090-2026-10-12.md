@@ -1,6 +1,6 @@
 # Gate record - Fast-LoRA operator qualification and NF4 rounding
 
-**Verdict (2026-10-12) — Positive for the corrected numerical fixtures.** Both NF4 wrapper matrices passed. The timing arms yielded no verdict.
+**Verdict (2026-10-12) — Positive for the corrected numerical fixtures.** Both NF4 wrapper matrices passed. The timing arms yielded no verdict, and the published summary marks the study "INCOMPLETE pending independent review and full CI".
 
 Measured by @kok-o.
 
@@ -51,7 +51,7 @@ python benchmarks/harness/d2_audit_evidence.py "$BASE/run2-acceptance" \
 
 The corrected matrix superseded the pilot's numerical verdict. The pilot replay covered 68 files and 567 quantities, with three failures in tiny BF16 QKV, tiny FP16 MLP and aligned BF16 MLP. Layout, contiguous-input and linear-versus-matmul controls left the failures in place. A same-host rounding-policy prototype passed 48 cases before the full wrapper matrix was repeated.
 
-All 240 raw timing arms per dtype in the corrected run failed the peer-process guard. The pilot timing remains descriptive. The operator fixtures leave pretrained-model quality, full-training performance and standalone memory savings unmeasured.
+All 240 raw timing arms per dtype in the corrected run failed the check for another process using the GPU (from an unpublished log). The pilot timing remains descriptive. The operator fixtures leave pretrained-model quality, full-training performance and standalone memory savings unmeasured.
 
 Evidence: benchmarks/evidence/fast-lora-nf4-operators-rtx3090-2026-10-12/
 
