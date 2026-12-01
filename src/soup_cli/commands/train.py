@@ -25,6 +25,7 @@ from soup_cli.data.loader import (
     data_config_for_task,
     load_dataset,
     task_preserves_source_columns,
+    validate_mlx_reward_load,
 )
 from soup_cli.monitoring.display import TrainingDisplay
 from soup_cli.trainer.classifier import CLASSIFICATION_TASKS
@@ -285,6 +286,8 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
     """Why ``flag`` (``--resume`` / ``--hf-resume``) cannot run for ``cfg``, or None."""
     if cfg.task in UNSUPPORTED_RESUME_TASKS:
         return f"{flag} is not supported for task {cfg.task!r}"
+    if cfg.task == "embedding" and cfg.backend == "mlx":
+        return f"{flag} is not supported for task 'embedding' on backend 'mlx'"
     if cfg.task == "sft" and cfg.backend == "mlx" and cfg.training.lora.r == 0:
         from soup_cli.trainer.mlx_full import RESUME_REFUSAL as FULL_RESUME_REFUSAL
 
@@ -293,6 +296,10 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
         # #1976: the native MLX GRPO loop saves the adapter only. The message
         # lives with the trainer (imported lazily: it pulls in mlx-free code only).
         from soup_cli.trainer.mlx_grpo import RESUME_REFUSAL
+
+        return RESUME_REFUSAL.replace("--resume", flag, 1)
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        from soup_cli.trainer.mlx_reward_model import RESUME_REFUSAL
 
         return RESUME_REFUSAL.replace("--resume", flag, 1)
     if cfg.task == "ppo":
@@ -553,6 +560,11 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
     from soup_cli.data.loader import last_load_outcome
 
     outcome = last_load_outcome()
+    try:
+        validate_mlx_reward_load(cfg, outcome)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     fmt = outcome.fmt or cfg.data.format
 
     # kto rows must be {prompt, completion, label}; auto-detection may pick a
@@ -1771,11 +1783,11 @@ def train(
         console.print(f"[red]Invalid distributed launch:[/] {markup_escape(message)}")
         raise typer.Exit(1) from exc
 
-    from soup_cli.utils.terminal import for_terminal
+    from soup_cli.utils.terminal import for_terminal, terminal_text
 
     config_path = Path(config)
     if not config_path.exists():
-        console.print(f"[red]Config not found: {for_terminal(config_path)}[/]")
+        console.print(terminal_text(f"Config not found: {config_path}", "red"))
         console.print("Run [bold]soup init[/] to create one.")
         if receipt is not None:
             receipt.refuse("soup.config.missing")
@@ -1837,7 +1849,7 @@ def train(
     code_revision = capture_code_revision() if not dry_run else CodeRevision()
 
     # Load & validate config
-    console.print(f"[dim]Loading config from {for_terminal(config_path)}...[/]")
+    console.print(terminal_text(f"Loading config from {config_path}...", "dim"))
     try:
         cfg = load_config(
             config_path,
@@ -1854,6 +1866,41 @@ def train(
             receipt.refuse("soup.config.invalid", exc)
         raise
 
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        for flag, requested in (
+            ("--resume", resume), ("--hf-resume", hf_resume), ("--push-as", push_as),
+            ("--gate", gate), ("--diagnose-gate", diagnose_gate),
+            ("--capture-activations", capture_activations),
+            ("--capture-prompts", capture_prompts), ("--profile", profile_run),
+            ("--trust-remote-code", trust_remote_code),
+            ("--wandb", wandb), ("--tensorboard", tensorboard), ("--tracker", tracker),
+            ("--deepspeed", deepspeed), ("--fsdp", fsdp), ("--gpus", gpus),
+            ("--cloud", cloud), ("--cloud-submit", cloud_submit),
+        ):
+            if requested:
+                message = _resume_refusal(cfg, flag) if flag in ("--resume", "--hf-resume") else (
+                    f"MLX embedding does not support {flag}. Use the native encode API."
+                )
+                console.print(f"[red]{message}[/]")
+                raise typer.Exit(1)
+
+    # #2003: resume outranks every incompatible language-model operation.
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        for flag, enabled in (("--resume", resume), ("--hf-resume", hf_resume)):
+            if enabled:
+                console.print(_resume_refusal(cfg, flag), markup=False)
+                raise typer.Exit(1)
+        for flag, enabled in (
+            ("--push-as", push_as), ("--gate", gate),
+            ("--diagnose-gate", diagnose_gate), ("--capture-activations", capture_activations),
+        ):
+            if enabled:
+                console.print(
+                    f"MLX reward_model does not support {flag}. Remove {flag}; "
+                    "use load_reward_scorer/score_completions for scoring.", markup=False,
+                )
+                raise typer.Exit(1)
+
     # --- v0.71.36 replay passthrough ---
     try:
         cfg = _apply_replay_overrides(
@@ -1867,6 +1914,24 @@ def train(
         if receipt is not None:
             receipt.refuse("soup.config.invalid", exc)
         raise typer.Exit(code=2) from exc
+
+    def show_destinations() -> None:
+        from soup_cli.utils.run_destinations import describe_run_destinations
+
+        destination_config = cfg.model_dump()
+        if cloud and name and not destination_config.get("experiment_name"):
+            destination_config["experiment_name"] = name
+        data_paths, output_path, judge_hosts = describe_run_destinations(
+            destination_config, gate=gate,
+        )
+        for data_path in data_paths:
+            console.print(f"Training data: {for_terminal(data_path, single_line=True)}")
+        console.print(f"Output: {for_terminal(output_path, single_line=True)}")
+        for host in judge_hosts:
+            console.print(f"Judge host: {for_terminal(host, single_line=True)}")
+
+    if cloud:
+        show_destinations()
 
     if receipt is not None:
         receipt.config(cfg)
@@ -2216,6 +2281,8 @@ def train(
         console.print(f"[green]Eval gate enabled[/] with suite: {gate}")
     else:
         _preflight_config_eval_gate(cfg)
+
+    show_destinations()
 
     # Honesty guard: these staged flags are accepted but not enforced mid-training in
     # this build. Their tuning knobs, forgetting_threshold included (#1814), are
@@ -3275,15 +3342,24 @@ def train(
         if cfg.training.relora_steps is not None
         else None
     )
-
     from soup_cli.utils.terminal import for_terminal as _for_terminal
 
-    completion_commands = _completion_commands(
-        result["output_dir"],
-        merge_note,
-        backend_hint=backend_hint,
-        dequantize_hint=dequantize_hint,
-    )
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        completion_commands = (
+            "Python scoring: [bold]soup_cli.utils.mlx_reward.load_reward_scorer[/] "
+            "and [bold]score_completions[/]"
+        )
+    elif cfg.backend == "mlx" and cfg.task == "embedding":
+        completion_commands = (
+            "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)"
+        )
+    else:
+        completion_commands = _completion_commands(
+            result["output_dir"],
+            merge_note,
+            backend_hint=backend_hint,
+            dequantize_hint=dequantize_hint,
+        )
 
     if manual_stop.stopped:
         title = "[bold yellow]Training Stopped — Ctrl+C[/]"
@@ -4026,6 +4102,9 @@ def _live_lr_sweep_from_config(
     # v0.40.1 Part C / G12 — fix broken `load_local` import that previously
     # made the live sweep fail every time. The actual exported symbol
     # is ``load_raw_data`` (path-only loader) — we use that.
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        raise ValueError("MLX embedding does not support --find-lr. Use the native trainer.")
+
     from pathlib import Path as _Path
 
     import torch

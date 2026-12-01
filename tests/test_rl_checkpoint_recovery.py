@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import errno
 import json
 from dataclasses import replace
 from pathlib import Path
@@ -17,6 +18,80 @@ from tests.test_rl_checkpoint_distributed import _fixture, _same
 def training_dependencies():
     for module in ("torch", "peft", "transformers"):
         pytest.importorskip(module, reason=f"RL recovery tests require {module}")
+
+
+@pytest.mark.parametrize(("middle", "retained"), [
+    ("interrupted", [10, 30]), ("full", [20, 30]), ("adapter_only", [20, 30]),
+])
+def test_retention_preserves_reloadable_steps(tmp_path, monkeypatch, middle, retained):
+    import torch
+
+    monkeypatch.chdir(tmp_path)
+    model, optimizer, _trainer, callbacks = _fixture(
+        0, rl_checkpoint_save_every_steps=10, rl_checkpoint_keep_last=2,
+    )
+    checkpoint = callbacks[0]
+    weight = next(parameter for parameter in model.parameters() if parameter.requires_grad)
+    control = SimpleNamespace(should_training_stop=False)
+
+    def interrupt_save(directory):
+        (Path(directory) / "adapter_model.safetensors").write_bytes(b"partial")
+        raise OSError(errno.ENOSPC, "injected write failure")
+
+    for step in (10, 20, 30):
+        with torch.no_grad():
+            weight.fill_(step)
+        with monkeypatch.context() as patch:
+            if step == 20 and middle == "interrupted":
+                patch.setattr(model, "save_pretrained", interrupt_save)
+            elif step == 20 and middle == "adapter_only":
+                config = replace(checkpoint.config, include_optimizer_state=False)
+                patch.setattr(checkpoint, "config", config)
+            checkpoint.on_step_end(None, SimpleNamespace(global_step=step), control,
+                                   model=model, optimizer=optimizer)
+        assert not control.should_training_stop
+
+    assert checkpoint._saved == retained
+    root = Path("run/rl-checkpoints")
+    if middle == "interrupted":
+        assert (root / "step-20/adapter_model.safetensors").read_bytes() == b"partial"
+        assert not (root / "step-20/manifest.json").exists()
+    else:
+        assert not (root / "step-10").exists()
+    for step in retained:
+        outcome = checkpoint._restore_components(step=step, model=model, optimizer=optimizer)
+        with_optimizer = step != 20 or middle != "adapter_only"
+        assert outcome == {"adapter": True, "optimizer": with_optimizer, "required": with_optimizer}
+        assert torch.all(weight == step)
+
+
+def _assert_retention_skips_marker(tmp_path, monkeypatch):
+    from soup_cli.utils.rl_checkpoint import RLCheckpointConfig, build_rl_checkpoint_callback
+
+    monkeypatch.chdir(tmp_path)
+    checkpoint = build_rl_checkpoint_callback(
+        RLCheckpointConfig(save_every_steps=10, keep_last=1), output_dir="run", task="grpo",
+    )
+    root = Path("run/rl-checkpoints")
+    checkpoint.save_checkpoint(step=10, model=None, optimizer=None)
+    assert checkpoint._saved == [10]
+    assert (root / "step-10/manifest.json").is_file()
+    assert (root / "step-20/manifest.json").exists()
+
+
+def test_retention_ignores_a_directory_manifest(tmp_path, monkeypatch):
+    (tmp_path / "run/rl-checkpoints/step-20/manifest.json").mkdir(parents=True)
+    _assert_retention_skips_marker(tmp_path, monkeypatch)
+
+
+@pytest.mark.requires_symlink
+def test_retention_ignores_a_symlink_manifest(tmp_path, monkeypatch):
+    marker = tmp_path / "run/rl-checkpoints/step-20/manifest.json"
+    marker.parent.mkdir(parents=True)
+    target = tmp_path / "manifest-copy.json"
+    target.write_text("{}")
+    marker.symlink_to(target)
+    _assert_retention_skips_marker(tmp_path, monkeypatch)
 
 
 def _case(tmp_path, monkeypatch, *, task="grpo", **training):

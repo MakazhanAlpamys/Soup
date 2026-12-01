@@ -700,7 +700,7 @@ class _RLCheckpointCallback_body:  # type: ignore[misc, valid-type]  # noqa: N80
         return outcome
 
     def _prune(self) -> None:
-        """Keep only the ``keep_last`` most-recent step checkpoints."""
+        """Keep the latest published checkpoints and leave incomplete directories in place."""
         import shutil
 
         root = self._ckpt_root()
@@ -713,7 +713,13 @@ class _RLCheckpointCallback_body:  # type: ignore[misc, valid-type]  # noqa: N80
             full = os.path.join(root, name)
             if os.path.islink(full) or not os.path.isdir(full):
                 continue
-            entries.append((_step_number(name), full))
+            # The manifest is published last, including for adapter-only checkpoints.
+            try:
+                mode = os.lstat(os.path.join(full, "manifest.json")).st_mode
+            except OSError:
+                continue
+            if stat.S_ISREG(mode):
+                entries.append((_step_number(name), full))
         entries.sort(key=lambda t: t[0], reverse=True)
         for step_num, path in entries[self.config.keep_last:]:
             try:
