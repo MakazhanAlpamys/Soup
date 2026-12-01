@@ -61,11 +61,13 @@ class PackedLoraConfig(BaseModel):
             "that fit stay on the GPU)."
         ),
     )
-    int8_backward: Literal["auto", "on", "stash", "off"] = Field(
+    int8_backward: Literal["auto", "auto_forward", "on", "stash", "off"] = Field(
         default="auto",
         description=(
             "The MLP input-gradient GEMMs of the backward in int8. 'auto' keeps them on "
-            "when a start-up gradient check passes, 'on' always, 'stash' only stores the "
+            "when a start-up gradient check passes, 'auto_forward' does that and also runs the "
+            "forward's gate and up products in int8 (approximate; meant for wide models, see the "
+            "docs), 'on' always, 'stash' only stores the "
             "gate/up activations as int8, 'off' is the exact mode (no int8 anywhere, about "
             "21-24% slower)."
         ),
@@ -111,8 +113,8 @@ class PackedLoraConfig(BaseModel):
             return "off"
         if not isinstance(v, str):
             raise ValueError(
-                "training.packed_lora.int8_backward must be one of 'auto', 'on', "
-                f"'stash', 'off'; got {type(v).__name__} {v!r}"
+                "training.packed_lora.int8_backward must be one of 'auto', "
+                f"'auto_forward', 'on', 'stash', 'off'; got {type(v).__name__} {v!r}"
             )
         return v
 

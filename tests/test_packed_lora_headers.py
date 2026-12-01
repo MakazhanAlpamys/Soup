@@ -14,7 +14,7 @@ FILES = sorted(ROOT.rglob("*.py"))
 # written for Soup, not ported
 OWN = {
     "config.py", "loader.py", "selftest.py", "hook.py", "preflight.py",
-    "nf4_fused.py", "nf4_layout.py",
+    "nf4_fused.py", "nf4_layout.py", "int8forward.py",
 }
 # the package above this one, and the test files adapted from the challenge team's
 KERNELS_INIT = ROOT.parent / "__init__.py"
