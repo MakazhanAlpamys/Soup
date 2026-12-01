@@ -144,7 +144,7 @@ def packed_lora_problem(config, block):
 
     ``config``: a ``SoupConfig`` (or anything with its ``backend``, ``modality``, ``task``,
     ``data`` and ``training`` attributes); ``block``: the run's :class:`PackedLoraConfig`.
-    The kernels run one Qwen2 QLoRA SFT step; every other setting is refused with its
+    The kernels run one Qwen2 / Qwen3 QLoRA SFT step; every other setting is refused with its
     reason rather than left unpatched. One reason per message: the first setting that cannot
     be honoured. A block that is not enabled has nothing to refuse."""
     tcfg = config.training

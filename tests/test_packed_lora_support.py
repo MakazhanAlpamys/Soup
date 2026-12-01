@@ -96,16 +96,30 @@ class TestModelConfig:
 
     def test_another_architecture(self):
         (problem,) = support.model_config_problems(_config(model_type="llama"))
-        assert problem == "supports Qwen2ForCausalLM only; this model has model_type='llama'."
+        assert problem == ("supports Qwen2ForCausalLM, Qwen3ForCausalLM only; this model has "
+                           "model_type='llama'.")
 
-    def test_qwen3_is_ported_but_closed(self):
-        (problem,) = support.model_config_problems(_config(model_type="qwen3"))
-        assert problem.startswith("Qwen3 is ported but not enabled")
-        assert "no training run on a real Qwen3 has matched" in problem
+    def test_qwen3_is_open(self):
+        assert "Qwen3ForCausalLM" in support.OPEN_ARCHITECTURES
+        assert support.model_config_problems(_config(model_type="qwen3")) == []
 
-    def test_qwen3_opens_for_the_layer_checks(self):
-        ported = tuple(support.PORTED_ARCHITECTURES.values())
-        assert support.model_config_problems(_config(model_type="qwen3"), ported) == []
+    def test_qwen3_is_checked_like_qwen2(self):
+        (problem,) = support.model_config_problems(
+            _config(model_type="qwen3", use_sliding_window=True))
+        assert "sliding-window attention" in problem
+        (problem,) = support.model_config_problems(
+            _config(model_type="qwen3", intermediate_size=6177))
+        assert "multiple of 64" in problem
+
+    def test_qwen3_moe_stays_refused(self):
+        (problem,) = support.model_config_problems(_config(model_type="qwen3_moe"))
+        assert problem == ("supports Qwen2ForCausalLM, Qwen3ForCausalLM only; this model has "
+                           "model_type='qwen3_moe'.")
+
+    def test_a_list_that_leaves_qwen3_out_names_it(self):
+        (problem,) = support.model_config_problems(_config(model_type="qwen3"),
+                                                   ("Qwen2ForCausalLM",))
+        assert problem == "Qwen3ForCausalLM is not enabled for this run."
 
     def test_sliding_window(self):
         (problem,) = support.model_config_problems(_config(use_sliding_window=True))
