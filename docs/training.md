@@ -2492,8 +2492,55 @@ boundary tokens. Audio remains duration/byte-capped and is read through an
 Spark-TTS has no installable `sparktts` package and its official environment pins
 Torch/Transformers below Soup's supported stack; current `outetts` pins
 Transformers 4.52.3 and Oute preparation also needs transcript/word alignment.
-For those two families, pre-encode in the upstream environment and train the
-resulting codec-token chat with `data.format: chatml`. Sesame CSM uses the native
+For Spark, pre-encode in the upstream environment and train the resulting
+codec-token chat with `data.format: chatml`. Oute v0.3 has an offline preparation
+path that keeps Oute's own CTC word alignment, text normalization, 75-token/s
+codec, and prompt serializer. Prepare
+on Linux (including Kaggle/Colab) with Soup's supported Torch/Transformers stack
+and a matching `torchaudio`; install only Oute's preparation dependencies:
+
+```bash
+pip install --no-deps "outetts==0.4.4"
+pip install --no-deps descript-audio-codec
+pip install "transformers>=5.16.1" inflect uroman mecab-python3 unidic-lite loguru
+```
+
+Do not install Oute's dependency set as-is, because its Transformers pin
+conflicts with Soup (`transformers==4.52.3` versus Soup's
+`transformers>=5.16.1,<6`). Install the Oute wheel with `--no-deps` in the
+Soup environment. The preparation code imports Oute 0.4.4's v2 alignment, text,
+prompt, and audio-codec modules directly through a small namespace shim, without
+loading the package entry point or its inference backends. It therefore uses
+Soup's installed Transformers version; the full alignment, codec, prompt, and
+loss smoke path was exercised with Transformers 5.22.1. This verifies that
+specific stack, not every Transformers version in Soup's supported range. Use a
+`torchaudio` build that matches the installed Torch; keep an existing matching
+build instead of resolving it independently. The script streams JSONL rows and
+expects each row to contain `audio` and `transcript` paths/strings:
+with `audio` and `transcript` paths/strings and writes ChatML rows:
+
+```bash
+python scripts/tts/prepare_oute_v03.py raw.jsonl tts_pre_encoded.jsonl
+```
+
+It fails closed on missing, reordered, overlapping, or invalid word spans and
+writes output atomically. Since the Oute prompt already contains its own
+`<|im_start|>` and `<|im_end|>` tokens, configure a pass-through template so
+Soup does not wrap it in a second chat turn:
+
+The recorded Colab run used Ubuntu 24.04.4 LTS, Linux kernel
+`6.6.159+ #1 SMP Thu Oct 22 03:07:54 UTC 2026`, CPython 3.13.16,
+Torch 2.14.1+cu130, torchaudio 2.11.0+cu130, Transformers 5.22.1, and a Tesla
+T4 (driver 580.82.07, CUDA 13.0). The run verified alignment and a single
+finite-loss smoke batch; it is not a throughput or full-training benchmark.
+
+```yaml
+data:
+  chat_template: |
+    {% for message in messages %}{% generation %}{{ message['content'] }}{% endgeneration %}{% endfor %}
+```
+
+Spark remains upstream-pre-encoded. Sesame CSM uses the native
 multimodal path below, rather than this codec-string adapter.
 
 Three ready-made codec-string recipes ship: `orpheus-tts-sft`, `llasa-tts`,
