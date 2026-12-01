@@ -1019,7 +1019,16 @@ a key, keep the intended entry or regenerate the file before running the gate.
 `--write-baseline` refuses an output resolving to the suite, custom-task file,
 or judge-prompts file before model construction (exit 3), preserving those inputs.
 Fresh output paths and intentional refreshes of an existing baseline remain allowed.
+
 Final-component symlinks and directory outputs still refuse with exit 1, now before model loading.
+
+A benchmark task with no successful generations fails the gate and supplies
+no baseline score. If either baseline reference already covers that task,
+the gate refuses to write a partial baseline. Otherwise a fresh file can
+record the other scored tasks. If no task was scored, no baseline is written
+and any existing file stays intact. A completed wrong answer or empty string
+still counts as a measured zero, and partly failed benchmarks retain the full
+denominator.
 
 Historical note: v0.73.2 changed three suite scorers (`mini_mmlu`,
 `mini_common_sense`, `mini_tool_call`) with measured jumps on an unchanged
@@ -2217,7 +2226,7 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 
 ### Prompts File Format
 
-`--prompts` is required (omitting it exits `3` with `give --prompts`). All input paths (`--adapter`, `--exported`, `--prompts`) must reside under the current working directory. Supported formats:
+`--prompts` is required (omitting it exits `3` with `give --prompts`). All input paths (`--adapter`, `--exported`, `--prompts`) must reside under the current working directory. Save prompts as UTF-8, with or without a byte-order mark. Supported formats:
 - Plain text: One prompt per non-empty line.
 - JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
 - Alpaca format: `{"instruction": "...", "input": "..."}`
