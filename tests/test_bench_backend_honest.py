@@ -10,7 +10,10 @@ An explicit non-transformers backend is now refused before the model loads; an
 auto-detected one is named and the run is measured, and labelled, as
 transformers. An unknown backend is refused with a message that lists only
 the backends bench accepts, ``auto | transformers``, not every backend
-``detect_backend`` knows about.
+``detect_backend`` knows about. The env var ``SOUP_BENCH_BACKEND`` is an
+explicit choice too, like the flag, so a non-transformers value there is
+refused naming the variable; only a backend the model itself resolves to
+(MLX weights, an ``mlx`` model type) gets the note.
 """
 
 from __future__ import annotations
@@ -55,6 +58,58 @@ def _bench(model_dir, *extra):
 
 
 @pytest.mark.parametrize("backend", ["vllm", "sglang", "mlx"])
+def test_an_env_var_backend_is_refused_before_loading(bench_env, monkeypatch, backend):
+    # SOUP_BENCH_BACKEND is an explicit choice, like the flag: a
+    # non-transformers value there is refused, naming the variable, instead
+    # of running transformers under that label (or under a note).
+    model_dir, load = bench_env
+    monkeypatch.setenv("SOUP_BENCH_BACKEND", backend)
+    result = _bench(model_dir)
+    out = _plain(result.output)
+    assert result.exit_code == 2, (result.exit_code, out)
+    assert f"SOUP_BENCH_BACKEND={backend}" in out
+    assert "measures the transformers engine" in out
+    load.assert_not_called()
+
+
+def test_an_env_var_backend_names_the_value_as_set(bench_env, monkeypatch):
+    # The refusal names the value as the user set it, not the lowered form.
+    model_dir, load = bench_env
+    monkeypatch.setenv("SOUP_BENCH_BACKEND", "MLX")
+    result = _bench(model_dir)
+    out = _plain(result.output)
+    assert result.exit_code == 2, (result.exit_code, out)
+    assert "SOUP_BENCH_BACKEND=MLX" in out
+    load.assert_not_called()
+
+
+def test_control_env_var_transformers_is_unchanged(bench_env, monkeypatch):
+    model_dir, load = bench_env
+    monkeypatch.setenv("SOUP_BENCH_BACKEND", "transformers")
+    result = _bench(model_dir)
+    out = _plain(result.output)
+    assert result.exit_code == 0, (result.exit_code, out)
+    assert "Transformers" in out
+    load.assert_called_once()
+
+
+def test_a_bogus_env_var_falls_through_to_auto_detection(bench_env, monkeypatch):
+    # A value outside SUPPORTED_BACKENDS is ignored by detect_backend, so the
+    # MLX weights still resolve the backend — and the note names
+    # auto-detection, not the env var.
+    model_dir, load = bench_env
+    (model_dir / "config.json").unlink()
+    (model_dir / "weights.npz").write_bytes(b"")  # what detect_backend reads as mlx
+    monkeypatch.setenv("SOUP_BENCH_BACKEND", "bogus-name")
+    result = _bench(model_dir)
+    out = _plain(result.output)
+    assert result.exit_code == 0, (result.exit_code, out)
+    assert "auto-detected mlx" in out
+    assert "SOUP_BENCH_BACKEND" not in out
+    load.assert_called_once()
+
+
+@pytest.mark.parametrize("backend", ["vllm", "sglang", "mlx"])
 def test_an_explicit_other_backend_is_refused_before_loading(bench_env, backend):
     model_dir, load = bench_env
     result = _bench(model_dir, "--backend", backend)
@@ -72,7 +127,8 @@ def test_an_auto_detected_mlx_dir_is_benchmarked_and_labelled_as_transformers(be
     result = _bench(model_dir)
     out = _plain(result.output)
     assert result.exit_code == 0, (result.exit_code, out)
-    assert "detected mlx" in out
+    assert "auto-detected mlx" in out
+    assert "SOUP_BENCH_BACKEND" not in out
     assert "Transformers" in out
     assert "Mlx" not in out
     load.assert_called_once()
