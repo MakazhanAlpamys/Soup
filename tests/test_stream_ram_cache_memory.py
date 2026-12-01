@@ -241,3 +241,13 @@ def test_a_member_above_or_beside_every_mount_is_not_located(tmp_path, member):
     report = available_memory(host_available=9 * GIB, **files)
     assert report["available_bytes"] == 0
     assert report["error"] == "ValueError: cannot locate the process memory cgroup"
+
+
+def test_the_host_figure_is_read_when_none_is_given(tmp_path, monkeypatch):
+    from soup_cli.utils import layer_stream
+
+    monkeypatch.setattr(layer_stream, "free_ram_bytes", lambda: 7 * GIB)
+    monkeypatch.setattr(stream_ram_cache.sys, "platform", "darwin")
+    missing = tmp_path / "missing"
+    report = available_memory(cgroup_file=missing, mountinfo_file=missing)
+    assert report["available_bytes"] == 7 * GIB and "error" not in report

@@ -76,7 +76,7 @@ def residency_budget(
     }
     if override_bytes is not None:
         caps["override"] = override_bytes
-    bound = min(caps, key=caps.get)
+    bound = min(caps, key=lambda name: caps[name])
     cap = caps[bound]
     available = max(0, cap - peak_reserved_bytes - reserve_bytes - optimizer_reserve_bytes)
     return ResidencyBudget(cap, available, bound)
@@ -318,7 +318,7 @@ def configure_stream_residency(
         plan_centered_layers(
             sizes, budget.available_bytes, peak_allocated_bytes=int(baseline.peak_bytes),
             peak_reserved_bytes=int(baseline.reserved_bytes),
-        ) if mode == "auto" else centered_layer_indices(n_layers, mode)
+        ) if isinstance(mode, str) else centered_layer_indices(n_layers, mode)
     )
     if not indices:
         return refuse("ordinary streaming kept: no complete decoder layer fits the spare budget")

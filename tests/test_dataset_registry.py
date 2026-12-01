@@ -189,6 +189,82 @@ class TestRegistryCLI:
         assert result.exit_code == 0
         assert "no datasets" in result.output.lower() or "empty" in result.output.lower()
 
+    @patch("soup_cli.commands.data._get_registry_path")
+    def test_register_refuses_missing_file_and_writes_nothing(
+        self, mock_path, tmp_path, monkeypatch
+    ):
+        """#3514: missing file is refused before touching the registry."""
+        from tests.conftest import strip_ansi
+
+        monkeypatch.chdir(tmp_path)
+        registry_path = tmp_path / "datasets.json"
+        mock_path.return_value = registry_path
+
+        result = runner.invoke(app, ["register", "mydata", "nothere.jsonl", "--format", "alpaca"])
+        assert result.exit_code == 1
+        assert "Dataset file not found: nothere.jsonl" in strip_ansi(result.output)
+        assert not registry_path.exists()
+
+        # Directory paths are also refused.
+        subdir = tmp_path / "subdir"
+        subdir.mkdir()
+        dir_result = runner.invoke(app, ["register", "mydir", "subdir", "--format", "auto"])
+        assert dir_result.exit_code == 1
+        assert "Dataset file not found: subdir" in strip_ansi(dir_result.output)
+        assert not registry_path.exists()
+
+    @patch("soup_cli.commands.data._get_registry_path")
+    def test_register_refuses_unknown_format_and_preserves_registry(
+        self, mock_path, tmp_path, monkeypatch
+    ):
+        """#3514: unknown --format is refused before mutating the registry."""
+        from soup_cli.utils.registry import load_registry, register_dataset
+        from tests.conftest import strip_ansi
+
+        monkeypatch.chdir(tmp_path)
+        registry_path = tmp_path / "datasets.json"
+        mock_path.return_value = registry_path
+        data_file = tmp_path / "train.jsonl"
+        data_file.write_text('{"instruction": "hi", "output": "hello"}\n', encoding="utf-8")
+        register_dataset("existing", str(data_file), "alpaca", registry_path=registry_path)
+
+        result = runner.invoke(app, ["register", "mydata", str(data_file), "--format", "foo"])
+        assert result.exit_code == 1
+        plain = strip_ansi(result.output)
+        assert "Unknown format 'foo'" in plain
+        assert "alpaca" in plain
+        assert load_registry(registry_path) == {
+            "existing": {"path": str(data_file), "format": "alpaca"}
+        }
+
+    @patch("soup_cli.commands.data._get_registry_path")
+    def test_register_accepts_existing_file_with_auto_format(
+        self, mock_path, tmp_path, monkeypatch
+    ):
+        """Controls: existing file with --format auto registers and lists cleanly."""
+        monkeypatch.chdir(tmp_path)
+        registry_path = tmp_path / "datasets.json"
+        mock_path.return_value = registry_path
+        data_file = tmp_path / "a.jsonl"
+        data_file.write_text('{"instruction": "hi", "output": "hello"}\n', encoding="utf-8")
+
+        result = runner.invoke(app, ["register", "my-ds", "a.jsonl", "--format", "auto"])
+        assert result.exit_code == 0, result.output
+        listed = runner.invoke(app, ["registry"])
+        assert listed.exit_code == 0
+        assert "my-ds" in listed.output
+
+    def test_register_help_does_not_promise_soup_yaml_lookup(self):
+        """#3514: help text clarifies soup.yaml takes the file path, not registry name."""
+        from tests.conftest import strip_ansi
+
+        result = runner.invoke(app, ["register", "--help"])
+        assert result.exit_code == 0
+        plain = " ".join(strip_ansi(result.output).split())
+        assert "for use in soup.yaml" not in plain.lower()
+        assert "datasets.json" in plain
+        assert "file path" in plain.lower()
+
 
 # ---------------------------------------------------------------------------
 # Name validation
