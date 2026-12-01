@@ -428,6 +428,8 @@ def test_cuda_hybrid_groups_keep_order_across_both_routes(monkeypatch, nested, t
     device = torch.device("cuda", torch.cuda.current_device())
     shape = (2048, 1024)
     weight = _packed(torch, shape, nested=nested, device=device)
+    # bitsandbytes decodes with its own NF4 table, so this weight holds the same values.
+    weight.code[1], weight.code[2] = -0.6961928009986877, -0.5250729918479919
     owner = []
     weight.packed._soup_stream_owner_check = lambda: owner.append(1)
     columns = shape[0 if transpose else 1]
