@@ -626,11 +626,33 @@ def serve(
         )
         raise typer.Exit(1)
 
+    # #1811 — a missing JSON schema file must be reported on every backend, not
+    # only on transformers. Check it before the per-backend refusals below.
+    if json_schema is not None:
+        from soup_cli.utils.paths import is_under_cwd
+
+        _schema_path = Path(json_schema)
+        if not is_under_cwd(_schema_path):
+            console.print(
+                f"[red]JSON schema path must stay under the current "
+                f"working directory: {json_schema}[/]"
+            )
+            raise typer.Exit(1)
+        if not _schema_path.exists():
+            console.print(f"[red]JSON schema file not found: {json_schema}[/]")
+            raise typer.Exit(1)
+
     # The conversation log, the thumbs database and the feedback log live in the
     # transformers app. The vLLM, SGLang and MII apps never receive them, so the
     # flags used to be accepted and then do nothing: refuse instead.
     if backend != "transformers":
         for _flag, _value in (
+            ("--structured-output", structured_output if (
+                structured_output is not None
+                and str(structured_output).strip().lower() != "off"
+            ) else None),
+            ("--json-schema", json_schema),
+            ("--reasoning-parser", reasoning_parser),
             ("--trace-log", trace_log),
             ("--record-thumbs", record_thumbs),
             ("--feedback-log", feedback_log),
