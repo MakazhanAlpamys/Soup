@@ -299,7 +299,9 @@ soup export --model ./merged --format onnx --validate-onnx \
 ```
 
 The prompt file is UTF-8, one text per line, or `.jsonl` with one
-`{"prompt": "..."}` object per line. The check uses the same token IDs for the source
+`{"prompt": "..."}` object per line. Convert a JSON array to one of these formats.
+If you previously used a plain-text file named `prompts.json`, rename it to `prompts.txt`.
+The check uses the same token IDs for the source
 model and ONNX Runtime, compares **all logits**, and prints maximum absolute error,
 element-weighted mean absolute error, the tolerance and PASS/FAIL. It runs both models
 on CPU in float32, one prompt at a time, without a chat template, padding or truncation.
