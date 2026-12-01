@@ -2451,10 +2451,13 @@ def register_data(
         help="Dataset format: alpaca, sharegpt, chatml, dpo, kto, auto",
     ),
 ):
-    """Register a local dataset by name for use in soup.yaml.
+    """Record a local dataset under a name in ~/.soup/datasets.json (listed by
+    'soup data registry'); data.train in soup.yaml takes the file path, not
+    the registered name.
 
     Accepts both ``--name X --path Y`` and positional ``X Y``.
     """
+    from soup_cli.data.formats import VALID_FORMATS
     from soup_cli.utils.registry import register_dataset
 
     # Resolve positional vs option, with conflict detection
@@ -2485,6 +2488,22 @@ def register_data(
         )
         raise typer.Exit(1)
     resolved = Path(_os.path.realpath(final_path))
+    if not resolved.is_file():
+        console.print(
+            Text.assemble("Dataset file not found: ", terminal_text(final_path), style="red")
+        )
+        raise typer.Exit(1)
+    if fmt != "auto" and fmt not in VALID_FORMATS:
+        supported = ", ".join(sorted(VALID_FORMATS))
+        console.print(
+            Text.assemble(
+                "Unknown format '",
+                terminal_text(fmt),
+                f"'. Use 'auto' or one of: {supported}.",
+                style="red",
+            )
+        )
+        raise typer.Exit(1)
 
     registry_path = _get_registry_path()
 

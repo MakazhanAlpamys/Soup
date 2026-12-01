@@ -142,7 +142,7 @@ soup data search --sort likes --limit 10     Sort and paginate search results
 soup data preview teknium/OpenHermes-2.5     Preview remote dataset metadata
 soup data download user/dataset -o data.jsonl  Download HF dataset as JSONL
 soup data download user/ds --samples 1000    Stream first 1000 samples
-soup data register --name my-ds --path d.jsonl --format alpaca  Register dataset
+soup data register --name my-ds --path d.jsonl --format alpaca  Record dataset in local registry (~/.soup/datasets.json; soup.yaml takes the file path)
 soup data unregister --name my-ds            Remove from registry
 soup data push --input d.jsonl --hf-dataset user/name  Upload local JSONL as HF dataset
 soup data push --input d.jsonl --hf-dataset u/n --hub modelscope|modelers  Upload to an alternative hub

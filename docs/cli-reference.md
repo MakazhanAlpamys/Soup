@@ -1528,7 +1528,7 @@ Usage: `soup data recipe [OPTIONS] PATH`
 
 ### `soup data register`
 
-Register a local dataset by name for use in soup.yaml.
+Record a local dataset under a name in \~/.soup/datasets.json (listed by 'soup data registry'); data.train in soup.yaml takes the file path, not the registered name.
 
 Usage: `soup data register [OPTIONS] [NAME_ARG] [PATH_ARG]`
 
