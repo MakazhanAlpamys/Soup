@@ -323,3 +323,98 @@ def test_hf_l2l_updates_match_disk_only(tmp_path, monkeypatch, device):
             runtime.close()
     assert results[0][1] == results[1][1]
     assert l2l_schedule.compare(results[0][0], results[1][0])["equal"]
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        *[
+            (
+                {"batch_size": value},
+                "training.stream_partial_ram with training.l2l requires a fixed "
+                "positive integer training.batch_size",
+            )
+            for value in ("auto", 0, True, 1.0)
+        ],
+        *[
+            (
+                {field: value},
+                "training.l2l requires positive activation dimensions and boolean pin",
+            )
+            for field, value in (
+                ("n_layers", 0), ("max_length", True), ("hidden_size", -1),
+                ("microbatches", 2.0), ("pin", 1),
+            )
+        ],
+        ({"dtype": "float16"}, "training.l2l requires float32 or bfloat16 activations"),
+    ],
+)
+def test_a_bad_plan_argument_is_refused(changes, message):
+    with pytest.raises(ValueError) as excinfo:
+        _plan(**changes)
+    assert str(excinfo.value) == message
+
+
+def _state(**options):
+    import torch
+
+    from soup_cli.trainer.l2l_trainer import L2LState
+
+    return L2LState(runtime=SimpleNamespace(expert_pool=None), dtype=torch.float32, **options)
+
+
+def test_a_shared_budget_needs_uncoded_activations():
+    plan = _plan()
+    assert _state(host_budget_plan=plan).host_budget_plan is plan
+    with pytest.raises(ValueError) as excinfo:
+        _state(host_budget_plan=plan, activation_codec="fp8_e4m3")
+    assert str(excinfo.value) == (
+        "training.stream_partial_ram with training.l2l requires "
+        "training.l2l_activation_codec='none'"
+    )
+
+
+@pytest.mark.parametrize(("extra", "refused"), [(0, False), (1, True)])
+def test_a_combined_plan_reserves_the_same_routing_bytes(extra, refused):
+    plan = _plan()
+    memory = SimpleNamespace(
+        codec="none", routing_record_bytes=plan.routing_bytes, routing_comparison_bytes=extra
+    )
+
+    def build():
+        return _state(
+            host_budget_plan=plan, memory_plan=memory, host_budget=plan.activations
+        )
+
+    if not refused:
+        assert build().memory_plan is memory
+        return
+    with pytest.raises(ValueError, match="require matching routing_bytes reserved"):
+        build()
+
+
+def test_the_runtime_and_the_factory_refuse_a_shared_budget_without_an_envelope(tmp_path):
+    from soup_cli.utils.host_memory_budget import HostMemoryBudget
+    from soup_cli.utils.layer_stream_runtime import _build_source, install_streaming
+
+    shared = HostMemoryBudget(1_000_000)
+    message = "shared_host_budget requires an explicit partial_ram_budget"
+    with pytest.raises(ValueError, match=message):
+        install_streaming(
+            None, shard_dir=str(tmp_path), index=None, device="cpu", shared_host_budget=shared
+        )
+    with pytest.raises(ValueError, match=message):
+        _build_source(
+            str(tmp_path), 1, [{}], False, None, "disk", shared_host_budget=shared
+        )
+
+
+@pytest.mark.parametrize("planner", ["_plan_in_order", "_plan_largest_first"])
+def test_an_arena_keeps_its_address_slack_free(planner):
+    """A tensor joins an arena only when the base-address slack still fits behind it."""
+    from soup_cli.utils import layer_stream_runtime
+
+    plan = getattr(layer_stream_runtime, planner)
+    assert len(plan([600, 400], 1024, 8).arena_sizes) == 1
+    assert len(plan([600, 400], 1024, 8, 24).arena_sizes) == 1
+    assert len(plan([600, 400], 1024, 8, 25).arena_sizes) == 2
