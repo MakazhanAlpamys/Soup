@@ -678,6 +678,8 @@ class ShipVerdict:
     #: and whether the canary settles a DON'T SHIP. ``None`` for every verdict not produced under
     #: the gate, which keeps their output unchanged.
     loop_gate: Optional[LoopGate] = None
+    #: Sorted shared benchmarks where both canonical scores are exactly zero.
+    zero_tie_benchmarks: Tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1291,9 @@ def decide_ship(
         decision=decision,
         task_win=canonical_win,
         benchmark_deltas=canonical,
+        zero_tie_benchmarks=tuple(sorted(
+            item.name for item in canonical if item.base == item.tuned == 0.0
+        )),
         failed_rule=failed,
         forgetting_threshold=threshold,
         soup_version=soup_version,
@@ -1690,6 +1695,15 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
     # files, so render it as literal terminal text.
     footer = terminal_text(_failed_rule_explanation(verdict), "dim")
     parts = [header, "", table, ""]
+    if verdict.zero_tie_benchmarks:
+        names = ", ".join(verdict.zero_tie_benchmarks)
+        parts.extend([
+            terminal_text(
+                f"Warning: Both models scored zero on these shared benchmarks: {names}.",
+                "yellow",
+            ),
+            "These rows provide no evidence of absolute performance.",
+        ])
     if verdict.noise_floor is not None:
         parts.extend([
             _render_noise_floor(verdict.noise_floor),
@@ -2784,6 +2798,7 @@ def verdict_to_dict(
             }
             for item in verdict.benchmark_deltas
         ],
+        "zero_tie_benchmarks": list(verdict.zero_tie_benchmarks),
         "failed_rule": verdict.failed_rule,
         "forgetting_threshold": verdict.forgetting_threshold,
         "soup_version": verdict.soup_version,

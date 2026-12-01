@@ -141,6 +141,8 @@ def _worker(rank, directory, case):
             options["rl_checkpoint_save_every_steps"] = 100
         if case in {"prune", "pruned_target"}:
             options["rl_checkpoint_keep_last"] = 2 if case == "prune" else 1
+        if case == "retention_after_partial":
+            options.update(rl_checkpoint_save_every_steps=10, rl_checkpoint_keep_last=2)
         if case in {"fsdp", "deepspeed"}:
             options["sharding"] = f"is_{case}_enabled"
         options["mock_trainer"] = case == "mock_flags"
@@ -155,6 +157,14 @@ def _worker(rank, directory, case):
         handler = CallbackHandler(callbacks, trainer.model, None, optimizer, None)
         state = SimpleNamespace(global_step=1)
         control = TrainerControl()
+        if case == "retention_after_partial":
+            for step in (10, 30):
+                state.global_step = step
+                checkpoint.on_step_end(trainer.args, state, control,
+                                       model=model, optimizer=optimizer)
+                assert not control.should_training_stop
+            assert checkpoint._saved == [10, 30], (rank, checkpoint._saved)
+            return
         controller._observe = lambda snapshot, step: ({}, {"info_rm": 0.0})
         if case in {"real_detector", "binary_reward"}:
             del controller._observe
@@ -440,7 +450,7 @@ def _run_workers(tmp_path, case):
         pytest.skip("installed torch has no CPU Gloo backend")
     # A peer creating run during realpath() can change the Windows error for the
     # missing log file from PATH_NOT_FOUND to FILE_NOT_FOUND, leaving a \\?\ prefix.
-    (tmp_path / "run").mkdir()
+    (tmp_path / "run").mkdir(exist_ok=True)
     expected = (0, 17 if case == "hard_exit" else 0)
     processes = []
     try:
@@ -517,6 +527,17 @@ _run_and_leave(case)
     )
     assert result.returncode == code, (result.stdout, result.stderr)
     assert text in result.stdout + result.stderr
+
+
+def test_collective_retention_ignores_an_older_partial_save(tmp_path):
+    root = tmp_path / "run/rl-checkpoints"
+    partial = root / "step-20/adapter_model.safetensors"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"left by a previous run")
+    _run_workers(tmp_path, "retention_after_partial")
+    assert partial.read_bytes() == b"left by a previous run"
+    published = sorted(path.parent.name for path in root.glob("*/manifest.json"))
+    assert published == ["step-10", "step-30"]
 
 
 def test_callback_setup_failure_is_reported_while_peer_is_running(tmp_path, monkeypatch):
