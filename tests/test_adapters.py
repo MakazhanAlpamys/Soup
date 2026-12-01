@@ -349,6 +349,8 @@ def test_list_keeps_real_adapter_beside_unrelated_reward_tensor(tmp_path):
     import torch
     from safetensors.torch import save_file
 
+    from tests.conftest import strip_ansi
+
     base = transformers.LlamaForCausalLM(transformers.LlamaConfig(
         vocab_size=16, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
         num_attention_heads=2, num_key_value_heads=2,
@@ -359,8 +361,9 @@ def test_list_keeps_real_adapter_beside_unrelated_reward_tensor(tmp_path):
 
     result = runner.invoke(app, ["adapters", "list", str(tmp_path)])
     assert result.exit_code == 0, result.output
-    assert "real-lora" in result.output
-    assert "Found 1 adapter(s)." in result.output
+    output = strip_ansi(result.output)
+    assert "real-lora" in output
+    assert "Found 1 adapter(s)." in output
 
 
 @pytest.mark.parametrize("pointer", ["malformed", '{"artifact_type": "other"}'])
