@@ -1616,6 +1616,8 @@ Usage: `soup data split [OPTIONS] PATH`
 | `--stratify` | text |  |  | Field name for stratified splitting (preserves category distribution) |
 | `--stratify-semantic` | flag | off |  | Use semantic clustering (TF-IDF + K-Means) to perform stratified splitting without requiring a category field |
 | `--num-clusters` | integer |  |  | Number of semantic clusters to use for semantic stratified splitting (default: 5) |
+| `--by-time` | text |  |  | Split by this timestamp field: the oldest rows train, the newest rows test. Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or milliseconds; years, compact dates and date-times (20260102, 20260102120000), microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is read as seconds |
+| `--embargo-days` | float |  |  | With --by-time, drop rows closer than this to the first row of the next split |
 
 ### `soup data stats`
 
@@ -1677,6 +1679,7 @@ Usage: `soup data validate [OPTIONS] PATH`
 | `--format`, `-f` | text | `auto` |  | Expected format: auto, alpaca, sharegpt, chatml, dpo, kto, plaintext |
 | `--min-valid-fraction` | float, 0.0 to 1.0 | `0.0` |  | Exit 2 when the fraction of valid rows is below this value |
 | `--result-json` | flag | off |  | Emit a machine-readable result (preview) |
+| `--json` | flag | off |  | Print one JSON validation report to stdout; messages go to stderr |
 
 ## `soup delinearize-llama4`
 
@@ -2430,7 +2433,7 @@ Usage: `soup export [OPTIONS]`
 | `--model`, `-m` | text |  | yes | Path to model directory (full model or LoRA adapter) |
 | `--format`, `-f` | text | `gguf` |  | Export format: gguf, onnx, tensorrt, bitnet, tq1_0, torchao, gguf-ud (torchao needs --quant-config) |
 | `--quant`, `-q` | text | `q4_k_m` |  | Quantization type: q4_0, q4_k_m, q5_k_m, q8_0, f16, f32 |
-| `--output`, `-o` | text |  |  | Output file path. Default: &lt;model-name>.&lt;quant>.gguf |
+| `--output`, `-o` | text |  |  | Output path: a file or a directory, depending on --format. GGUF writes a file (default: &lt;model-name>.&lt;quant>.gguf). ONNX and TensorRT write a directory (default: &lt;model-name>\_onnx or &lt;model-name>\_trt, next to the model). |
 | `--base`, `-b` | text |  |  | Base model ID (for LoRA adapters). Auto-detected if not set. |
 | `--llama-cpp` | text |  |  | Path to llama.cpp directory. Auto-detected or cloned to \~/.soup/llama.cpp |
 | `--onnx-task` | text | `text-generation` |  | ONNX export task: text-generation (causal LM) or feature-extraction (embedding) |
@@ -2835,7 +2838,7 @@ Usage: `soup loop prune [OPTIONS]`
 |---|---|---|---|---|
 | `--yes` | flag | off |  | Delete the listed files; otherwise only show the plan. |
 | `--keep-runs` | integer, at least 1 | `20` |  | Keep at least this many recent loop runs (default: 20). |
-| `--keep-log-lines` | integer, at least 1 | `10000` |  | Keep this many newest lines in each loop JSONL log (default: 10000). |
+| `--keep-log-lines` | integer, at least 1 | `10000` |  | Keep this many newest lines in each loop JSONL log (default: 10000); `versions.jsonl` always retains at least 20 rollback transitions. |
 
 ### `soup loop replay`
 
@@ -3383,7 +3386,7 @@ Usage: `soup registry list [OPTIONS]`
 | `--tag`, `-t` | text |  |  | Filter by tag. |
 | `--base`, `-b` | text |  |  | Filter by base model. |
 | `--task` | text |  |  | Filter by training task. |
-| `--limit`, `-l` | integer | `100` |  | Maximum number of entries to show. |
+| `--limit`, `-l` | integer | `100` |  | Maximum number of entries to show (1-1000; out-of-range values are clamped). |
 
 ### `soup registry promote`
 
@@ -3420,7 +3423,7 @@ Usage: `soup registry search [OPTIONS] QUERY`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `QUERY` | text |  | yes | Keyword to search for |
-| `--limit`, `-l` | integer | `50` |  | Maximum number of matching entries to show. |
+| `--limit`, `-l` | integer | `50` |  | Maximum number of matching entries to show (1-500; out-of-range values are clamped). |
 
 ### `soup registry show`
 

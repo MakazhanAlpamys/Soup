@@ -7,8 +7,8 @@
 # global reason; LoRA dropout, the 4-bit layer streaming and the debug capture list are not
 # ported; the state a step needs (stash, host tables, plan, int8 switch, rounding) is read from
 # the run object (``runtime.PackedRun``) instead of module singletons.
-"""The training forward of Soup's 4-bit LoRA Qwen2 over packed tokens: padding removed inside the
-batch, every row on its own positions 0..len-1, attention never crossing rows.
+"""The training forward of Soup's 4-bit LoRA Qwen2 / Qwen3 over packed tokens: padding removed
+inside the batch, every row on its own positions 0..len-1, attention never crossing rows.
 
 Base Soup pads each batch to its longest row and runs every layer on the pads too. Real tokens give
 the same results either way (right padding, causal attention, pads are never keys), so dropping
