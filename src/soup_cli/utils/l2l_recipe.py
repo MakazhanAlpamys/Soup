@@ -18,6 +18,11 @@ from typing import Any, Optional
 
 RECIPE_NAME = "l2l_recipe.json"
 _ORDINARY_CHECKPOINT = {"l2l": False}
+#: Settings a resumed run must share with the checkpoint's run.
+_RESUME_FIELDS = (
+    "effective_k", "activation_codec", "two_read_experts", "grouped_expert_routes",
+    "route_preserving_mbr", "mbr_group_size", "mbr_split_backward", "mbr_ordered_backward",
+)
 _CHECKPOINT_NAME = re.compile(r"checkpoint-(\d+)")
 
 #: Codecs the launch accepts. ``fp8_e4m3`` stays closed until its gradients are checked
@@ -32,10 +37,16 @@ class L2LRecipe:
     effective_k: int
     activation_codec: str
     auto_k: bool
+    two_read_experts: bool = False
+    grouped_expert_routes: bool = False
     #: The global step at which this run began: 0 for a fresh run, the resumed checkpoint's step
     #: otherwise. A recipe in a run directory covers only the checkpoints after it; an older
     #: one belongs to the run that wrote it (a recipe without the field counts as 0).
     start_step: int = 0
+    route_preserving_mbr: bool = False
+    mbr_group_size: Optional[int] = None
+    mbr_split_backward: bool = False
+    mbr_ordered_backward: bool = False
 
 
 def validate_l2l_options(tcfg: Any) -> None:
@@ -91,11 +102,23 @@ def resolve_l2l_recipe(tcfg: Any, *, effective_k: int | None = None) -> L2LRecip
         effective_k = requested
     if type(effective_k) is not int or not 1 <= effective_k <= requested:
         raise ValueError("training.l2l_auto_k requires a resolved, RAM-fitting effective k")
+    mbr_group_size = getattr(tcfg, "l2l_mbr_group_size", None)
+    if mbr_group_size is not None and mbr_group_size > effective_k:
+        raise ValueError(
+            f"training.l2l_mbr_group_size={mbr_group_size} exceeds the "
+            f"effective L2L window of {effective_k} micro-batches"
+        )
     return L2LRecipe(
         requested_k=requested,
         effective_k=effective_k,
         activation_codec=str(tcfg.l2l_activation_codec),
         auto_k=auto_k,
+        two_read_experts=bool(getattr(tcfg, "l2l_two_read_experts", False)),
+        grouped_expert_routes=bool(getattr(tcfg, "l2l_grouped_expert_routes", False)),
+        route_preserving_mbr=getattr(tcfg, "l2l_route_preserving_mbr", False),
+        mbr_group_size=mbr_group_size,
+        mbr_split_backward=getattr(tcfg, "l2l_mbr_split_backward", False),
+        mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
     )
 
 
@@ -139,7 +162,7 @@ def validate_resume(output_dir: "str | os.PathLike[str]", recipe: L2LRecipe) -> 
     saved = load_recipe(output_dir)
     if saved is None:
         return
-    for name in ("effective_k", "activation_codec"):
+    for name in _RESUME_FIELDS:
         before, now = getattr(saved, name), getattr(recipe, name)
         if before != now:
             raise ValueError(
@@ -248,7 +271,8 @@ def validate_resume_source(
     run begins, which is the covering recipe's ``start_step`` when there is one and the
     checkpoint's own step for a checkpoint without L2L provenance.
 
-    - A source recipe that differs in ``effective_k`` or ``activation_codec`` is refused.
+    - A source recipe that differs in ``effective_k``, ``activation_codec``, an expert setting
+      or an MBR setting is refused.
     - A source with a recipe resumed with ``training.l2l`` off is refused.
     - A source without a recipe is accepted with either setting: it is a run without L2L (or
       from before the recipe existed), and the optimizer-step boundaries come from
@@ -266,7 +290,7 @@ def validate_resume_source(
             "but this run has training.l2l off. Set training.l2l to true with the same "
             "settings."
         )
-    for name in ("effective_k", "activation_codec"):
+    for name in _RESUME_FIELDS:
         before, now = getattr(saved, name), getattr(recipe, name)
         if before != now:
             raise ValueError(

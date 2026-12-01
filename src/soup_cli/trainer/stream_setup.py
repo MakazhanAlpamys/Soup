@@ -193,6 +193,7 @@ def _validate_qwen4_ngram_ram_fit(
     free_ram: int,
     resident_ram: int = 0,
     total_ram: int | None = None,
+    expert_staging_bytes: int = 0,
 ) -> None:
     """Refuse a RAM base or PLE before either source allocates its store."""
     from soup_cli.utils.layer_stream import (
@@ -202,7 +203,12 @@ def _validate_qwen4_ngram_ram_fit(
     )
 
     ram_required = stream_source == "ram" or ngram_source == "ram"
-    total_required_ram = required_ram + int(resident_ram)
+    total_required_ram = required_ram + int(resident_ram) + expert_staging_bytes
+    footprint = (
+        "the base plus resident extras and expert pool host staging"
+        if expert_staging_bytes
+        else "the base plus resident extras and selected PLE storage"
+    )
     if (
         ram_required
         and total_ram is not None
@@ -219,8 +225,7 @@ def _validate_qwen4_ngram_ram_fit(
             else "stream_source='auto' to allow the disk tier"
         )
         raise ValueError(
-            f"{policy} but the base plus resident extras and selected PLE "
-            f"storage needs {total_required_ram / 1e9:.1f} GB, "
+            f"{policy} but {footprint} needs {total_required_ram / 1e9:.1f} GB, "
             "which exceeds "
             f"{PHYSICAL_RAM_TIER_HEADROOM_PERCENT}% of physical RAM "
             f"({total_ram / 1e9:.1f} GB). Set {fallback}, free RAM, "
@@ -238,8 +243,7 @@ def _validate_qwen4_ngram_ram_fit(
             else "stream_source='auto' to allow the disk tier"
         )
         raise ValueError(
-            f"{policy} but the base plus resident extras and selected PLE "
-            f"storage needs {total_required_ram / 1e9:.1f} GB and only "
+            f"{policy} but {footprint} needs {total_required_ram / 1e9:.1f} GB and only "
             f"{free_ram / 1e9:.1f} GB of RAM is free. Set {fallback}, free RAM, "
             "or pick a smaller base."
         )
@@ -358,6 +362,44 @@ def _validate_stream_staging_ram_fit(
         f"because they are one layer each. "
         f"{lower}free RAM, or use a smaller base."
     )
+
+
+def _expert_buffer_requirements(shard_dir, index, *, device="cpu"):
+    """(arena bytes on the compute device, host staging bytes) of the expert buffer pool.
+
+    Reads the expert files' headers only: no expert is read and no arena is allocated. The
+    largest layer decides, because one pool serves every MoE layer. ``(0, 0)`` for a cache
+    that is not sharded ``per_expert``.
+    """
+    from soup_cli.utils.expert_shard import ExpertShardReader
+    from soup_cli.utils.expert_stream import (
+        EXPERT_LAYOUT_PER_EXPERT,
+        expert_allocation_budget,
+        plan_expert_buffer,
+    )
+    from soup_cli.utils.layer_shard import expert_paths
+
+    if getattr(index, "expert_layout", "") != EXPERT_LAYOUT_PER_EXPERT:
+        return 0, 0
+    paths = expert_paths(shard_dir, index)
+    if not paths:
+        raise ValueError("the per_expert cache has no expert files; reshard the checkpoint")
+    weight_bytes = staging_bytes = 0
+    for path in paths.values():
+        reader = ExpertShardReader(
+            path,
+            count=index.expert_count,
+            shapes=index.expert_shapes,
+            quant_specs=index.expert_quant_specs,
+            dtype=index.dtype,
+        )
+        try:
+            plan = plan_expert_buffer(reader, dtype=index.dtype)
+            weight_bytes = max(weight_bytes, expert_allocation_budget(plan, device=device))
+            staging_bytes = max(staging_bytes, plan.host_staging_bytes)
+        finally:
+            reader.close()
+    return weight_bytes, staging_bytes
 
 
 def _warn_if_ngram_source_unused(*, arch: str, requested: str, ngram_bytes: int, notify) -> None:
@@ -1187,6 +1229,28 @@ class StreamingSetupMixin:
                 f"per architecture; admitted: {', '.join(PER_EXPERT_LAYOUT_ARCHS)}; this "
                 f"base streams as {arch!r}. Use stream_expert_layout='fused'."
             )
+        # training.l2l on a per_expert cache reads every routed expert through one bounded
+        # buffer pool (``ExpertBufferPool``), which is what the L2L step budgets and counts.
+        # Without l2l a per_expert run keeps its per-use fetcher, bit for bit.
+        l2l_experts = bool(getattr(tcfg, "l2l", False)) and bool(expert_layout)
+        if getattr(tcfg, "l2l", False):
+            # The model and layout half of the launch refusal, before any weight is sharded.
+            from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+            refuse_unsupported_l2l(
+                model_config,
+                n_gpu=0,
+                expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
+                task=cfg.task,
+                stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+            )
+        two_read_experts = bool(getattr(tcfg, "l2l_two_read_experts", False))
+        grouped_expert_routes = bool(getattr(tcfg, "l2l_grouped_expert_routes", False))
+        if (two_read_experts or grouped_expert_routes) and not l2l_experts:
+            raise ValueError(
+                "training.l2l_two_read_experts and training.l2l_grouped_expert_routes need "
+                "training.l2l=true and training.stream_expert_layout='per_expert'."
+            )
         # An FP8 block-quantised base (DeepSeek-V3's published format) is dequantised by
         # the sharder. A spelling it does not dequantise, an FP8 base on another
         # architecture, or any other declared quantiser (compressed-tensors, GPTQ, AWQ,
@@ -1293,7 +1357,6 @@ class StreamingSetupMixin:
         #
         # It runs BEFORE the weights are resolved: it needs only the config, and
         # the disk pre-flight below sizes the shard cache by these same suffixes.
-        quant_suffixes = ()
         # The attention targets (``auto`` resolved, or the user's list), first:
         # they need only the config, and the moe_lora helper below must EXTEND a
         # list target, as it does on the resident trainers since #1590 (a string
@@ -1301,28 +1364,69 @@ class StreamingSetupMixin:
         # routers, on both paths). Handing it ``None`` and replacing the list with its answer
         # dropped every name the MoE list does not repeat -- MLA's q_a/q_b/kv_a/kv_b
         # projections, Qwen3.5's in_proj_qkv / out_proj -- and an explicit list.
-        target_modules = resolve_lora_target_modules(
-            model_config, tcfg.lora.target_modules, console
-        )
-        # #798: the ONE helper that turns moe_lora into targets, and refuses a
-        # dropout peft cannot honour on fused experts. This path kept its own
-        # copy of the block, which is why it was the one path with no refusal.
-        # The probe is a meta skeleton and is the only model available here, so
-        # the call happens while it is alive rather than at the attach below.
-        # With moe_lora off it returns ``target_modules`` unchanged.
-        if quant == QUANT_NF4:
-            probe = self._stream_meta_skeleton(cfg.base, dtype=dtype, quant=quant)
-            target_modules = resolve_moe_lora_targets(
-                probe, tcfg, target_modules, console=console
+        adapter_plan = None
+        if on_cuda:
+            import torch
+
+            from soup_cli.utils.layer_stream import resolve_available_vram_bytes
+            from soup_cli.utils.stream_adapter_preflight import (
+                check_stream_adapter_budget,
+                recommend_stream_adapter_targets,
+                try_build_stream_adapter_plan,
             )
-            quant_suffixes = quantised_layer_suffixes(probe)
-            del probe
-        elif tcfg.moe_lora:
-            probe = self._stream_meta_skeleton(cfg.base, dtype=dtype, quant=quant)
-            target_modules = resolve_moe_lora_targets(
-                probe, tcfg, target_modules, console=console
+
+            optimizer_backend = None
+            if getattr(self, "deepspeed_config", None):
+                optimizer_backend = "DeepSpeed"
+            elif getattr(self, "fsdp_config", None):
+                optimizer_backend = "FSDP"
+            probe_options = dict(
+                dtype=dtype,
+                quant=quant,
+                double_quant=double_quant,
+                trust_remote_code=self._STREAM_NATIVE_MODEL_CODE,
+                on_cuda=on_cuda,
+                optimizer_backend=optimizer_backend,
             )
-            del probe
+            adapter_plan = try_build_stream_adapter_plan(
+                cfg.base, model_config, tcfg, console=console, **probe_options
+            )
+        if on_cuda and adapter_plan is not None:
+            # Driver free memory excludes PyTorch's reserve. Some of that reserve can be
+            # reused, so include it in the upper bound for this early refusal.
+            free_bytes = int(torch.cuda.mem_get_info(self.device)[0])
+            unused_reserved_bytes = max(
+                0,
+                torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device),
+            )
+            available = resolve_available_vram_bytes(
+                measured_bytes=free_bytes + unused_reserved_bytes,
+                override_bytes=tcfg.stream_vram_override,
+            )
+            check_stream_adapter_budget(
+                adapter_plan,
+                available_cuda_bytes=available,
+                console=console,
+                recommendations=lambda: recommend_stream_adapter_targets(
+                    adapter_plan, cfg.base, model_config, tcfg,
+                    available_cuda_bytes=available, **probe_options,
+                ),
+            )
+            target_modules = adapter_plan.target_modules
+            quant_suffixes = adapter_plan.quant_suffixes
+        else:
+            target_modules = resolve_lora_target_modules(
+                model_config, tcfg.lora.target_modules, console
+            )
+            quant_suffixes = ()
+            if quant == QUANT_NF4 or tcfg.moe_lora:
+                probe = self._stream_meta_skeleton(cfg.base, dtype=dtype, quant=quant)
+                target_modules = resolve_moe_lora_targets(
+                    probe, tcfg, target_modules, console=console
+                )
+                if quant == QUANT_NF4:
+                    quant_suffixes = quantised_layer_suffixes(probe)
+                del probe
 
         # One set of arguments for every header estimate of this run's cache.
         estimate_kwargs = dict(
@@ -1525,6 +1629,13 @@ class StreamingSetupMixin:
         layer_store_bytes = sum(layer_byte_sizes)
         embed_bytes = extras_resident_bytes(shard_dir)
         large_store_bytes = large_layer_store_bytes(shard_dir, index)
+        # training.l2l on a per_expert cache: the expert pool's arena (device) and host staging,
+        # from the expert files' headers. Zero everywhere else.
+        expert_pool_bytes = expert_staging_bytes = 0
+        if l2l_experts:
+            expert_pool_bytes, expert_staging_bytes = _expert_buffer_requirements(
+                shard_dir, index, device=str(self.device)
+            )
         large_buffer_bytes = large_layer_buffer_bytes(shard_dir, index)
         large_budget_bytes = self._stream_large_budget_bytes(
             large_buffer_bytes, len(large_layer_specs(shard_dir, index))
@@ -1607,6 +1718,7 @@ class StreamingSetupMixin:
             free_ram=free_ram,
             resident_ram=embed_bytes,
             total_ram=total_ram,
+            expert_staging_bytes=expert_staging_bytes,
         )
         plan_free_ram = free_ram
         if ngram_source == "ram":
@@ -1624,6 +1736,7 @@ class StreamingSetupMixin:
             large_buffer_bytes=large_buffer_bytes,
             available_ram_bytes=plan_free_ram,
             total_ram_bytes=total_ram,
+            persistent_host_bytes=expert_staging_bytes,
             # The page-locked ceiling is a property of the box, not of free RAM;
             # rather than probe it destructively we attempt the pinned store and
             # fall back loudly (see layer_stream_runtime._build_source).
@@ -1702,7 +1815,7 @@ class StreamingSetupMixin:
         # operator has to scroll past a summary to find reads as an afterthought.
         if plan.tier == TIER_DISK:
             _validate_stream_staging_ram_fit(
-                staging_bytes=plan.staging_bytes,
+                staging_bytes=plan.staging_bytes + expert_staging_bytes,
                 read_ahead=read_ahead,
                 free_ram=free_ram,
                 resident_ram=embed_bytes,
@@ -1736,6 +1849,7 @@ class StreamingSetupMixin:
             index=index,
             on_cuda=on_cuda,
             target_modules=target_modules,
+            expert_pool_bytes=expert_pool_bytes,
         )
         console.print(render_stream_panel(plan, forecast_lines))
         console.print(
@@ -1747,15 +1861,16 @@ class StreamingSetupMixin:
             if not enabled:
                 console.print(f"[dim]expandable_segments allocator hint not enabled: {why_not}[/]")
 
-        from soup_cli.utils.peft_wiring import build_lora_config
+        if adapter_plan is None:
+            from soup_cli.utils.peft_wiring import build_lora_config
 
-        # ``target_modules`` was settled before the probe was deleted, moe_lora's
-        # additions included (already announced by resolve_moe_lora_targets).
-        lora_config = build_lora_config(
-            tcfg.lora,
-            target_modules=target_modules,
-            task_type=TaskType.CAUSAL_LM,
-        )
+            lora_config = build_lora_config(
+                tcfg.lora,
+                target_modules=target_modules,
+                task_type=TaskType.CAUSAL_LM,
+            )
+        else:
+            lora_config = adapter_plan.lora_config
 
         # #366 / #434 — CUDA host pinning is inapplicable on every non-CUDA
         # target. An explicit stream_pin=true is honoured by saying so, not by
@@ -1820,6 +1935,17 @@ class StreamingSetupMixin:
             refill_before_backward=self._STREAM_REFILL_BEFORE_BACKWARD,
             nf4_scale_cache=bool(getattr(tcfg, "stream_nf4_scale_cache", False)),
             **({"partial_ram_budget": partial_budget} if partial_budget is not None else {}),
+            # Only under training.l2l on a per_expert cache: every other run builds the
+            # runtime it always built.
+            **(
+                {
+                    "expert_pool": True,
+                    "two_read_experts": two_read_experts,
+                    "grouped_expert_routes": grouped_expert_routes,
+                }
+                if l2l_experts
+                else {}
+            ),
         )
         self._stream_weight_dirs = tuple(
             stripe_dirs(shard_dir, tuple(getattr(index, "stripe_roots", None) or ()))
@@ -2133,7 +2259,8 @@ class StreamingSetupMixin:
         # `_distributed_stream` is set by the data-parallel layer stream (#3267); absent
         # until that lands, so this is a no-op here.
         refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
-        tcfg = self.config.training
+        cfg = self.config
+        tcfg = cfg.training
         codec = str(tcfg.l2l_activation_codec)
         if codec not in AVAILABLE_CODECS:
             raise ValueError(
@@ -2146,8 +2273,10 @@ class StreamingSetupMixin:
             n_gpu=int(training_args.n_gpu),
             fp16=bool(training_args.fp16),
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
+            task=getattr(cfg, "task", None),
+            stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
         )
-        warning = unready_task_warning(getattr(self.config, "task", None))
+        warning = unready_task_warning(getattr(cfg, "task", None))
         if warning is not None:
             console.print(f"[yellow]Warning:[/] {warning}")
         recipe = getattr(self, "_l2l_recipe", None)
@@ -2172,6 +2301,12 @@ class StreamingSetupMixin:
             spill_dir=tcfg.l2l_spill_dir,
             weight_dirs=self._stream_weight_dirs,
             effective_k=effective_k,
+            two_read_experts=bool(getattr(tcfg, "l2l_two_read_experts", False)),
+            grouped_expert_routes=bool(getattr(tcfg, "l2l_grouped_expert_routes", False)),
+            route_preserving_mbr=getattr(tcfg, "l2l_route_preserving_mbr", False),
+            mbr_group_size=getattr(tcfg, "l2l_mbr_group_size", None),
+            mbr_split_backward=getattr(tcfg, "l2l_mbr_split_backward", False),
+            mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
         )
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "
@@ -2236,6 +2371,7 @@ class StreamingSetupMixin:
         on_cuda,
         large_layer_bytes=0,
         target_modules=None,
+        expert_pool_bytes=0,
     ):
         """Predict peak VRAM + bracket throughput, and REFUSE a run that cannot fit.
 
@@ -2243,6 +2379,9 @@ class StreamingSetupMixin:
         unless ``training.stream_vram_probe`` asked for the measured gate (#349).
         ``target_modules`` is the resolved LoRA target list the attach will use
         (see :meth:`_estimate_adapter_params`).
+        ``expert_pool_bytes`` is the arena of the expert buffer pool that ``training.l2l``
+        reads a per_expert cache through; it replaces the single in-flight expert of the
+        fetcher path in the forecast. 0 keeps the fetcher figure.
 
         Raises when the step is predicted not to fit: on Linux that would be a
         hard OOM, and on Windows something worse — WDDM spills to host memory
@@ -2304,6 +2443,9 @@ class StreamingSetupMixin:
                 dtype_bytes=dtype_bytes(index.dtype),
                 quantised=bool(getattr(index, "expert_quant_specs", None)),
             )
+            if expert_pool_bytes:
+                # One pool arena serves every lease (forward, recompute and backward).
+                expert_bytes = int(expert_pool_bytes)
 
         shape_cfg = self._stream_shape_config(model_config)
         vocab = int(getattr(shape_cfg, "vocab_size", 0) or 0)
@@ -2433,8 +2575,10 @@ class StreamingSetupMixin:
             )
         if expert_bytes:
             lines.append(
-                f"  experts      {expert_bytes / 1e9:.3f} GB for the routed expert in flight "
-                "(training.stream_expert_layout='per_expert'), included above"
+                f"  experts      {expert_bytes / 1e9:.3f} GB for the "
+                + ("expert buffer pool arena (training.l2l)" if expert_pool_bytes
+                   else "routed expert in flight")
+                + " (training.stream_expert_layout='per_expert'), included above"
             )
         if calibrated > LOGITS_BYTES_PER_ELEMENT:
             lines.append(

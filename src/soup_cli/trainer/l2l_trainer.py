@@ -57,7 +57,6 @@ from soup_cli.utils.l2l_step import (
     LossHead,
     ReferencePass,
     as_passes,
-    refuse_moe_l2l,
     sft_chunked_head,
     sft_head,
 )
@@ -120,22 +119,38 @@ MAX_CACHED_SHAPES = 64
 
 
 def refuse_unsupported_l2l(
-    model_config: Any, *, n_gpu: int, fp16: bool = False, expert_layout: str = "fused"
+    model_config: Any,
+    *,
+    n_gpu: int,
+    fp16: bool = False,
+    expert_layout: str = "fused",
+    task: Optional[str] = "sft",
+    stream_loss_chunk: Optional[int] = None,
 ) -> None:
     """Refuse unsupported models, expert layouts and GPU counts at launch.
 
-    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``.
+    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``
+    and ``task`` sft: no other window loss has been checked on an MoE model.
+    A per-expert model refuses ``stream_loss_chunk``: the chunked head is untested there.
     Dense models can use fp16 with Accelerate's GradScaler. The per-expert
     path still refuses fp16 because it has not been validated under loss scaling.
     """
     arch = str(getattr(model_config, "model_type", ""))
-    refuse_moe_l2l(arch)
     if arch in PER_EXPERT_ARCHS:
         if expert_layout != EXPERT_LAYOUT_PER_EXPERT:
             raise ValueError(
                 f"training.l2l with model_type {arch!r} requires "
                 f"training.stream_expert_layout={EXPERT_LAYOUT_PER_EXPERT!r}; "
                 f"got {expert_layout!r}."
+            )
+        if task != "sft":
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} supports task 'sft' only; got {task!r}."
+            )
+        if stream_loss_chunk is not None:
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} does not support "
+                f"training.stream_loss_chunk; got {stream_loss_chunk!r}. Set it to null."
             )
         if fp16:
             raise ValueError(
@@ -198,6 +213,8 @@ class L2LState:
     grouped_expert_routes: bool = False
     route_preserving_mbr: bool = False
     mbr_group_size: Optional[int] = None
+    mbr_split_backward: bool = False
+    mbr_ordered_backward: bool = False
 
     def __post_init__(self) -> None:
         if self.loss is None:
@@ -265,6 +282,8 @@ class L2LState:
         if self.route_preserving_mbr:
             fields["l2l_route_preserving_mbr"] = True
             fields["l2l_mbr_group_size"] = self.mbr_group_size or self.effective_k
+            fields["l2l_mbr_split_backward"] = self.mbr_split_backward
+            fields["l2l_mbr_ordered_backward"] = self.mbr_ordered_backward
         return fields
 
     def spill_directory(self) -> str:
@@ -750,6 +769,11 @@ def run_window(
         routing["routing_budget"] = (
             state.memory_plan.routing_record_bytes, state.memory_plan.routing_comparison_bytes
         )
+    # The first window after launch or resume can be short, so the store may only have
+    # that many slots. Keep the recipe's configured size for subsequent windows.
+    mbr_group_size = state.mbr_group_size
+    if mbr_group_size is not None:
+        mbr_group_size = min(mbr_group_size, len(ids_list))
     losses = stepper.run(
         ids_list,
         store,
@@ -759,7 +783,9 @@ def run_window(
         scaler=scaler,
         **routing,
         route_preserving_mbr=state.route_preserving_mbr,
-        mbr_group_size=state.mbr_group_size,
+        mbr_group_size=mbr_group_size,
+        mbr_split_backward=state.mbr_split_backward,
+        mbr_ordered_backward=state.mbr_ordered_backward,
     )
     return losses, stepper.counters
 
@@ -875,6 +901,8 @@ def attach_l2l_state(
     grouped_expert_routes: bool = False,
     route_preserving_mbr: bool = False,
     mbr_group_size: Optional[int] = None,
+    mbr_split_backward: bool = False,
+    mbr_ordered_backward: bool = False,
 ) -> L2LState:
     """Give a trainer from :func:`make_l2l_trainer_class` its streaming runtime.
 
@@ -909,6 +937,8 @@ def attach_l2l_state(
         grouped_expert_routes=grouped_expert_routes,
         route_preserving_mbr=route_preserving_mbr,
         mbr_group_size=mbr_group_size,
+        mbr_split_backward=mbr_split_backward,
+        mbr_ordered_backward=mbr_ordered_backward,
     )
     # The trainer's run directory is the fallback location for activation spill.
     state.output_dir = getattr(args, "output_dir", None)

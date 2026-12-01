@@ -3567,7 +3567,7 @@ class TrainingConfig(BaseModel):
     packed_lora: Optional[PackedLoraConfig] = Field(
         default=None,
         description=(
-            "Triton kernels for the Qwen2 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
+            "Triton kernels for the Qwen2 and Qwen3 QLoRA SFT step (NF4 decode, RMSNorm, RoPE, "
             "SwiGLU, a logit-free head and loss, an int8 MLP input gradient with a "
             "start-up check, saved activations in GPU or pinned host memory instead of "
             "gradient checkpointing). Off by default; yaml only. task='sft' on the "
@@ -4160,9 +4160,12 @@ class TrainingConfig(BaseModel):
             "BETA. Layer-to-layer (L2L) execution for sft and dpo with stream_layers: each "
             "streamed decoder layer is loaded once per optimizer step and runs all "
             "k micro-batches, then the optimizer takes one step on the adapters. k is "
-            "gradient_accumulation_steps. Needs stream_layers=true and a Llama or "
-            "Mistral model on a single GPU; MoE models are refused. k=1 behaves like "
-            "plain streaming. A bool only: 1 or 'yes' is refused."
+            "gradient_accumulation_steps. Needs stream_layers=true and a Llama, "
+            "Mistral, Qwen3.5 or (with stream_expert_layout='per_expert') "
+            "DeepSeek-V3-family model on a single GPU. Dense models take bf16, fp16 or "
+            "fp32. A MoE model is refused with the fused expert layout, fp16, "
+            "stream_loss_chunk or any task but sft. k=1 behaves like plain streaming. "
+            "A bool only: 1 or 'yes' is refused."
         ),
     )
     l2l_spill_dir: Optional[str] = Field(
@@ -4191,10 +4194,64 @@ class TrainingConfig(BaseModel):
         default=False,
         description=(
             "BETA — let the memory planner pick the largest k that fits host RAM, up to "
-            "gradient_accumulation_steps. Plans the window of a MoE model, which L2L "
-            "does not run yet, so the launch refuses it for now. Off: k = "
+            "gradient_accumulation_steps. Plans the window of a MoE model, whose host "
+            "budget the launch does not resolve yet, so it refuses this for now. Off: k = "
             "gradient_accumulation_steps. Only valid with training.l2l=true. A bool "
             "only: 1 or 'yes' is refused."
+        ),
+    )
+    l2l_two_read_experts: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under training.l2l with a per_expert MoE cache, replay each "
+            "layer's routing decisions in the checkpoint recompute so a routed expert is "
+            "read in the forward and in its own backward, not a third time in the "
+            "recompute. Needs training.l2l=true and stream_expert_layout='per_expert'. "
+            "Off by default. A bool only: 1 or 'yes' is refused."
+        ),
+    )
+    l2l_grouped_expert_routes: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under training.l2l with a per_expert MoE cache, find each "
+            "streamed MoE layer's hit experts and their token rows with one nonzero "
+            "instead of one per expert. Needs training.l2l=true and "
+            "stream_expert_layout='per_expert'. Off by default. A bool only: 1 or 'yes' "
+            "is refused."
+        ),
+    )
+    l2l_route_preserving_mbr: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — group streamed DeepSeek-V3 routed experts across L2L micro-batches. "
+            "Attention and routing still run per micro-batch. Requires training.l2l=true, "
+            "stream_expert_layout='per_expert', l2l_two_read_experts=true and "
+            "l2l_grouped_expert_routes=true. Off by default."
+        ),
+    )
+    l2l_mbr_group_size: Optional[int] = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Number of micro-batches per routed-expert group. Requires "
+            "l2l_route_preserving_mbr=true and cannot exceed gradient_accumulation_steps. "
+            "Null uses the full L2L window."
+        ),
+    )
+    l2l_mbr_split_backward: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under l2l_route_preserving_mbr, differentiate grouped experts "
+            "first, then backpropagate through the rest of the layer per micro-batch in L2L "
+            "order. Excludes l2l_mbr_ordered_backward and deferred decoder forward hooks."
+        ),
+    )
+    l2l_mbr_ordered_backward: bool = Field(
+        default=False,
+        description=(
+            "EXPERIMENTAL — under l2l_route_preserving_mbr, build the recompute graph in "
+            "reverse micro-batch order so a single backward per MoE layer visits the "
+            "micro-batches in L2L order. Excludes l2l_mbr_split_backward."
         ),
     )
     stream_source: Literal["auto", "ram", "disk"] = Field(
@@ -4848,7 +4905,11 @@ class TrainingConfig(BaseModel):
             f"{type(v).__name__} {v!r}"
         )
 
-    @field_validator("l2l", "l2l_auto_k", mode="before")
+    @field_validator(
+        "l2l", "l2l_auto_k", "l2l_two_read_experts", "l2l_grouped_expert_routes",
+        "l2l_route_preserving_mbr", "l2l_mbr_split_backward", "l2l_mbr_ordered_backward",
+        mode="before",
+    )
     @classmethod
     @_type_error_as_value_error
     def _validate_l2l_switch_is_bool(cls, v, info: ValidationInfo):
@@ -4859,6 +4920,19 @@ class TrainingConfig(BaseModel):
         raise TypeError(
             f"training.{info.field_name} must be true or false, got "
             f"{type(v).__name__} {v!r}"
+        )
+
+    @field_validator("l2l_mbr_group_size", mode="before")
+    @classmethod
+    def _validate_l2l_mbr_group_size(cls, value: Any) -> Any:
+        if value is None or type(value) is int:
+            return value
+        if isinstance(value, bool):
+            # The wording every numeric training field uses for a bool.
+            raise ValueError("training.l2l_mbr_group_size must be an int, not a bool")
+        raise ValueError(
+            "training.l2l_mbr_group_size must be an integer or null, got "
+            f"{type(value).__name__} {value!r}"
         )
 
     @field_validator("l2l_spill_dir")
@@ -6024,10 +6098,12 @@ def _unsloth_flag_clause(training: "TrainingConfig") -> str:
 
 
 #: The tasks with a trainer on ``backend: mlx``: SFT through mlx-lm's tuner;
-#: DPO, ORPO, SimPO, KTO and GRPO through Soup's own loops (``trainer/mlx_dpo.py``,
+#: DPO, ORPO, SimPO, KTO, GRPO and reward_model through Soup's own loops (``trainer/mlx_dpo.py``,
 #: ``trainer/mlx_orpo.py``, ``trainer/mlx_grpo.py``). Validators that defer
 #: to :meth:`SoupConfig._validate_mlx_task_support` read this, not ``"sft"``.
-MLX_TASKS: frozenset[str] = frozenset({"sft", "dpo", "orpo", "simpo", "kto", "grpo"})
+MLX_TASKS: frozenset[str] = frozenset({
+    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "reward_model",
+})
 
 
 def resolve_mlx_task(task: str, preference_loss: str | None = None) -> str:
@@ -7660,7 +7736,7 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_packed_lora_supported(self) -> "SoupConfig":
-        """``training.packed_lora``: the kernels run one Qwen2 QLoRA SFT step; every other
+        """``training.packed_lora``: the kernels run one Qwen2 / Qwen3 QLoRA SFT step; every other
         setting is refused with its reason (``kernels/packed_lora/config.py``) rather than
         left unpatched."""
         problem = packed_lora_problem(self, self.training.packed_lora)
@@ -8696,10 +8772,19 @@ class SoupConfig(BaseModel):
         launch by ``utils/l2l_recipe.AVAILABLE_CODECS``, not here.
         """
         tcfg = self.training
+        mbr_options = {
+            "l2l_route_preserving_mbr": tcfg.l2l_route_preserving_mbr,
+            "l2l_mbr_group_size": tcfg.l2l_mbr_group_size is not None,
+            "l2l_mbr_split_backward": tcfg.l2l_mbr_split_backward,
+            "l2l_mbr_ordered_backward": tcfg.l2l_mbr_ordered_backward,
+        }
         options = {
             "l2l_spill_dir": tcfg.l2l_spill_dir is not None,
             "l2l_activation_codec": tcfg.l2l_activation_codec != "none",
             "l2l_auto_k": tcfg.l2l_auto_k,
+            "l2l_two_read_experts": tcfg.l2l_two_read_experts,
+            "l2l_grouped_expert_routes": tcfg.l2l_grouped_expert_routes,
+            **mbr_options,
         }
         if not tcfg.l2l:
             for name, is_set in options.items():
@@ -8714,6 +8799,37 @@ class SoupConfig(BaseModel):
                 "training.l2l requires training.stream_layers=true: L2L reuses the "
                 "streamed layer loads, and a resident model has none to reuse."
             )
+        for name in (*mbr_options, "l2l_two_read_experts", "l2l_grouped_expert_routes"):
+            if options[name] and tcfg.stream_expert_layout != "per_expert":
+                raise ValueError(
+                    f"training.{name} acts on the routed experts of a per_expert cache and "
+                    "a fused layout has none to read: set "
+                    f"training.stream_expert_layout='per_expert' or drop {name}."
+                )
+        if tcfg.l2l_route_preserving_mbr:
+            if not (tcfg.l2l_two_read_experts and tcfg.l2l_grouped_expert_routes):
+                raise ValueError(
+                    "training.l2l_route_preserving_mbr requires both "
+                    "l2l_two_read_experts=true and l2l_grouped_expert_routes=true"
+                )
+            if (
+                tcfg.l2l_mbr_group_size is not None
+                and tcfg.l2l_mbr_group_size > tcfg.gradient_accumulation_steps
+            ):
+                raise ValueError(
+                    "training.l2l_mbr_group_size cannot exceed training.gradient_accumulation_steps"
+                )
+            if tcfg.l2l_mbr_ordered_backward and tcfg.l2l_mbr_split_backward:
+                raise ValueError(
+                    "training.l2l_mbr_ordered_backward and training.l2l_mbr_split_backward "
+                    "exclude each other"
+                )
+        else:
+            for name, enabled in mbr_options.items():
+                if enabled:
+                    raise ValueError(
+                        f"training.{name} requires training.l2l_route_preserving_mbr=true"
+                    )
         if self.task not in L2L_SUPPORTED_TASKS:
             raise ValueError(
                 f"training.l2l supports task in {list(L2L_SUPPORTED_TASKS)}; "
@@ -9946,11 +10062,12 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mlx_task_support(self) -> "SoupConfig":
-        """MLX backend supports sft, dpo, orpo, simpo, kto and grpo.
+        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo and reward_model.
 
-        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO and GRPO through
-        Soup's own loops in ``trainer/mlx_dpo.py`` / ``trainer/mlx_orpo.py`` /
-        ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` / ``trainer/mlx_grpo.py``.
+        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO and
+        reward_model through Soup's own loops in ``trainer/mlx_dpo.py`` / ``trainer/mlx_orpo.py`` /
+        ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` / ``trainer/mlx_grpo.py`` /
+        ``trainer/mlx_reward_model.py``.
         Scalar preference aliases share their native task's scope restrictions.
         Every other task is refused here rather than at ``train()`` time.
         """
@@ -9998,7 +10115,7 @@ class SoupConfig(BaseModel):
         if task in MLX_TASKS:
             return self
         raise ValueError(
-            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO and GRPO; "
+            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model; "
             f"task='{self.task}' has "
             "no trainer on backend='mlx'."
             f" Use backend=transformers for task={self.task}."
@@ -10036,7 +10153,7 @@ class SoupConfig(BaseModel):
         ``backend: mlx``. Stop-gap: delete this validator (and
         ``tests/test_mlx_lora_pattern_refusal.py``) when the MLX trainer honours them.
 
-        SFT, DPO, ORPO, SimPO, KTO and GRPO all build the adapter in
+        SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model all build the adapter in
         ``MLXSFTTrainerWrapper._apply_lora`` from one scalar ``lora.r`` and
         ``lora.alpha``, so a config that set a pattern trained a uniform-rank adapter
         without a word. Not part of
@@ -10842,6 +10959,15 @@ class SoupConfig(BaseModel):
                 "training.frozen_prefix_cache does not support "
                 "training.lora.target_parameters."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_mlx_reward_scope(self) -> "SoupConfig":
+        """#2003: keep earlier task/LoRA/eval diagnostics, then check native scope."""
+        if self.backend == "mlx" and self.task == "reward_model":
+            from soup_cli.config.mlx_reward import validate_reward_scope
+
+            validate_reward_scope(self)
         return self
 
     @model_validator(mode="after")

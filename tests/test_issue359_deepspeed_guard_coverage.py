@@ -92,9 +92,13 @@ class TestGuardCoverage:
     #: reads ``self.deepspeed_config`` to name the sharding for its start-up
     #: check; the trainer is built, and the guard attached under
     #: ``if self.deepspeed_config:``, in ``sft.py``.
+    #: ``stream_setup.py`` is likewise a mixin: it only reads
+    #: ``self.deepspeed_config`` to label the optimizer backend for the adapter
+    #: preflight and assigns no ``self.trainer``; the streamed trainer is built
+    #: and guarded by the wrapper that mixes it in.
     #: Named here so that the next such module has to be argued for rather than
     #: slipping through a regex that stopped matching.
-    _GUARD_EXEMPT = {"preference.py", "dispatch.py", "packed_lora_setup.py"}
+    _GUARD_EXEMPT = {"preference.py", "dispatch.py", "packed_lora_setup.py", "stream_setup.py"}
 
     def test_no_deepspeed_capable_module_quietly_loses_the_guard(self):
         """Closes the rebind evasion: ``_BUILDS_TRAINER`` requires the
