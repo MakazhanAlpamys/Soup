@@ -214,6 +214,24 @@ def test_oute_version_mismatch_names_installed_and_required(monkeypatch, tmp_pat
         preprocess._load_components(device="cpu")
 
 
+def test_jsonl_conversion_does_not_wrap_environment_import_error(tmp_path, monkeypatch):
+    import soup_cli.utils.oute_preprocess as preprocess
+
+    source = tmp_path / "input.jsonl"
+    source.write_text(
+        '{"audio":"clip.wav","transcript":"hello"}\n', encoding="utf-8"
+    )
+
+    def reject_version(device=None):
+        raise ImportError(
+            "OuteTTS version mismatch (installed: 0.5.0; required: 0.4.4)."
+        )
+
+    monkeypatch.setattr(preprocess, "_load_components", reject_version)
+    with pytest.raises(ImportError, match=r"installed: 0\.5\.0; required: 0\.4\.4"):
+        preprocess.convert_jsonl(source, tmp_path / "out.jsonl", device="cpu")
+
+
 def test_oute_import_shim_restores_previous_modules(tmp_path, monkeypatch):
     import sys
 
@@ -273,7 +291,8 @@ def test_validate_audio_path_rejects_oversize_before_metadata(tmp_path, monkeypa
 
 def test_validate_audio_path_rejects_overlong_clip_before_read(tmp_path, monkeypatch):
     import numpy as np
-    import soundfile as sf
+
+    sf = pytest.importorskip("soundfile")
 
     import soup_cli.utils.tts_codec as codec
 

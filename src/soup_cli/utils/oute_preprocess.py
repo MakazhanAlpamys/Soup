@@ -227,8 +227,13 @@ def convert_jsonl(
                             raise ValueError("row must be an object")
                         if "audio" not in row or "transcript" not in row:
                             raise ValueError("row must contain audio and transcript")
-                        if components is None:
-                            components = _load_components(device=device)
+                    except Exception as exc:
+                        raise ValueError(f"JSONL row {line_number}: {exc}") from exc
+                    # Dependency and runtime setup errors describe the environment,
+                    # not a bad data row; leave their original exception type intact.
+                    if components is None:
+                        components = _load_components(device=device)
+                    try:
                         prepared = prepare_oute_row(
                             row["audio"],
                             row["transcript"],

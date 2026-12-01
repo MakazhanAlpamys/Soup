@@ -159,9 +159,12 @@ def load_audio_mono(path: str, *, target_sr: int = SNAC_SAMPLE_RATE):
     for codec encoding of speech; operators wanting studio-grade resampling
     should resample offline. Returns a 1-D ``np.float32`` array.
 
-    Only a regular, bounded file is read: a directory, FIFO, device, symlink,
-    oversized file, or overlong clip is rejected before the full audio read.
-    The final read uses ``O_NOFOLLOW`` to close the symlink replacement window.
+    Only a regular file is read: a directory, a FIFO or a device raises
+    ``ValueError`` before ``soundfile`` sees it. The check is made before
+    ``soundfile`` opens the path, so a path replaced in between is not caught.
+    Symlinks, oversized files, and overlong clips are also rejected before the
+    full audio read. The final POSIX read uses ``O_NOFOLLOW`` as an additional
+    symlink check, but the path-based metadata probe above it is not atomic.
     """
     path = validate_audio_path(path)
     import numpy as np
@@ -212,10 +215,14 @@ def validate_audio_path(path: str | os.PathLike[str]) -> str:
         raise FileNotFoundError(
             f"audio file not found: {os.path.basename(path)!r}"
         ) from exc
+    # Symlink rejection — defence-in-depth; the loader already containment-
+    # checks rows under data.audio_dir (v0.17.0 policy).
     if stat.S_ISLNK(mode):
         raise ValueError("audio path must not be a symlink")
+    # A FIFO would block soundfile, and a device would never end.
     if not stat.S_ISREG(mode):
         raise ValueError("audio path must be a regular file")
+    # Byte-size cap before any read — defends against a runaway file.
     if os.path.getsize(path) > _MAX_AUDIO_BYTES:
         raise ValueError(
             f"audio file exceeds the {_MAX_AUDIO_BYTES} byte live-codec cap; "
@@ -225,8 +232,9 @@ def validate_audio_path(path: str | os.PathLike[str]) -> str:
         import soundfile
     except ImportError as exc:  # pragma: no cover - dep present in CI
         raise ImportError(
-            "Audio loading needs the 'soundfile' package. Install it with "
-            "`pip install soundfile` (or `pip install 'soup-cli[audio]'`)."
+            "Live-codec TTS needs the 'soundfile' package to read audio. "
+            "Install it with `pip install soundfile` (or `pip install "
+            "'soup-cli[audio]'`)."
         ) from exc
     info = soundfile.info(path)
     duration = info.frames / float(info.samplerate) if info.samplerate else 0.0
