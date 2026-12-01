@@ -442,7 +442,7 @@ class ExpertBufferPool:
         self.dtype = dtype
         self.group_width = group_width
         self.groups_loaded = 0
-        self.group_compute = None
+        self.group_compute: Any = None
         self.packed_only = packed_only
         self._lease_token = None
         self._slots: list[dict] = []

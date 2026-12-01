@@ -5,7 +5,7 @@ import ctypes
 from pathlib import Path
 from typing import Any
 
-_CACHE = {}
+_CACHE: dict = {}
 
 
 def launch_grouped(
