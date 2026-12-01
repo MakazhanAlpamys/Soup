@@ -1107,6 +1107,12 @@ jobs:
       # oneDNN reports, so a later crash says whether the cap was in force.
       # tests/test_ci_windows_onednn_isa_cap.py pins the cells.
       ONEDNN_MAX_CPU_ISA: ${{ matrix.os == 'windows-latest' && 'AVX512_CORE' || '' }}
+      # 2026-12-01: one torch thread per pytest-xdist worker. The suite runs `-n logical`, so each
+      # worker already has a core; uncapped, every worker also starts a torch pool and the pools
+      # fight for the same cores. The nightly, dispatched and release runs keep a pool of 4, so one
+      # run still exercises torch with threads. A number, never empty: libgomp prints a warning to
+      # stderr for an empty value. tests/test_ci_torch_thread_cap.py pins this.
+      OMP_NUM_THREADS: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/heads/release/')) && '4' || '1' }}
     steps:
       # 2026-11-15: a green `test (ubuntu-latest, 3.12)` of a pull request is not run twice for
       # one merge commit. The quick run records a marker when its cell ends green; when a
