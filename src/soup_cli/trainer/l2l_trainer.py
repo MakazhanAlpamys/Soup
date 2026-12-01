@@ -57,6 +57,7 @@ from soup_cli.utils.l2l_step import (
     LossHead,
     ReferencePass,
     as_passes,
+    sft_chunked_head,
     sft_head,
 )
 
@@ -123,12 +124,14 @@ def refuse_unsupported_l2l(
     n_gpu: int,
     fp16: bool = False,
     expert_layout: str = "fused",
-    task: str = "sft",
+    task: Optional[str] = "sft",
+    stream_loss_chunk: Optional[int] = None,
 ) -> None:
     """Refuse unsupported models, expert layouts and GPU counts at launch.
 
     ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``
     and ``task`` sft: no other window loss has been checked on an MoE model.
+    A per-expert model refuses ``stream_loss_chunk``: the chunked head is untested there.
     Dense models can use fp16 with Accelerate's GradScaler. The per-expert
     path still refuses fp16 because it has not been validated under loss scaling.
     """
@@ -143,6 +146,11 @@ def refuse_unsupported_l2l(
         if task != "sft":
             raise ValueError(
                 f"training.l2l with model_type {arch!r} supports task 'sft' only; got {task!r}."
+            )
+        if stream_loss_chunk is not None:
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} does not support "
+                f"training.stream_loss_chunk; got {stream_loss_chunk!r}. Set it to null."
             )
         if fp16:
             raise ValueError(
@@ -433,6 +441,16 @@ class WindowLoss:
 SFT_WINDOW_LOSS = WindowLoss(
     divide_by="items", read_window=_window_tensors, make_head=sft_head
 )
+
+
+def sft_chunked_window_loss(chunk: int) -> WindowLoss:
+    """The SFT window with ``training.stream_loss_chunk``: the same reading and scale, and a
+    head that computes the loss ``chunk`` positions at a time."""
+    return WindowLoss(
+        divide_by="items",
+        read_window=_window_tensors,
+        make_head=lambda labels, n_items: sft_chunked_head(labels, n_items, chunk),
+    )
 
 
 def _has_dropout(model: Any) -> bool:
