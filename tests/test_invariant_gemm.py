@@ -54,6 +54,97 @@ def test_expert_matmul_is_independent_of_batch_shape_on_cpu(monkeypatch):
     _check_linear("cpu", torch.float32)
 
 
+def test_expert_linear_follows_the_autocast_dtype(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from soup_cli.utils import invariant_gemm
+
+    monkeypatch.setattr(invariant_gemm, "matmul", rowwise_matmul)
+    rows, weight = torch.randn(5, 7), torch.randn(3, 7, dtype=torch.bfloat16)
+    with pytest.raises(ValueError, match="expert input torch.float32 and weight torch.bfloat16"):
+        invariant_gemm.linear(rows, weight)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        result = invariant_gemm.linear(rows, weight)
+    assert torch.equal(result, rowwise_matmul(rows.bfloat16(), weight.t()))
+
+
+def test_expert_linear_gradients(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from soup_cli.utils import invariant_gemm
+
+    calls = []
+
+    def watched(left, right):
+        calls.append(1)
+        return rowwise_matmul(left, right)
+
+    monkeypatch.setattr(invariant_gemm, "matmul", watched)
+    rows, weight = torch.randn(5, 7, requires_grad=True), torch.randn(3, 7, requires_grad=True)
+    with pytest.raises(RuntimeError, match="has no weight gradient"):
+        invariant_gemm.linear(rows, weight).sum().backward()
+    invariant_gemm.linear(rows, weight.detach()).sum().backward()
+    torch.testing.assert_close(rows.grad, weight.detach().sum(0).expand(5, 7))
+    assert len(calls) == 3
+
+
+def test_support_check_refuses_other_dtypes_and_old_cards(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from soup_cli.utils.invariant_gemm import check_supported
+
+    with pytest.raises(ValueError, match="does not support torch.float64"):
+        check_supported("cuda", torch.float64)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: (7, 5))
+    with pytest.raises(ValueError, match="with bfloat16 needs compute capability 8.0"):
+        check_supported("cuda", torch.bfloat16)
+    monkeypatch.setitem(sys.modules, "triton", None)
+    with pytest.raises(ValueError, match="needs Triton installed"):
+        check_supported("cuda", torch.float16)
+
+
+def test_operands_that_do_not_fit_are_refused_before_the_kernel(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from soup_cli.utils import invariant_gemm as module
+
+    def kernel():
+        raise AssertionError("the kernel was reached")
+
+    monkeypatch.setattr(module, "_kernel", kernel)
+    monkeypatch.setattr(module, "_row_dot_kernel", kernel)
+    ones = torch.ones
+    for left, right in (
+        (ones(2, 3), ones(4, 2)), (ones(3), ones(3, 2)), (ones(2, 3), ones(3)),
+    ):
+        with pytest.raises(ValueError, match="invariant matmul needs"):
+            module.matmul(left, right)
+    for right in (ones(3, 2, dtype=torch.float16), ones(3, 2, device="meta")):
+        with pytest.raises(ValueError, match="must share dtype and device"):
+            module.matmul(ones(2, 3), right)
+    for left, right in (
+        (ones(2, 3), ones(2, 4)), (ones(3), ones(3)), (ones(2, 3), ones(2, 3, device="meta")),
+    ):
+        with pytest.raises(ValueError, match="row_dot needs two"):
+            module.row_dot(left, right, torch.float32)
+    for values, weights in ((ones(2, 3), ones(2)), (ones(2, 3), ones(3, 1)), (ones(2), ones(2, 1))):
+        with pytest.raises(ValueError, match="scale_rows needs"):
+            module.scale_rows(values, weights)
+
+
+def test_empty_operands_never_reach_the_kernel(monkeypatch):
+    torch = pytest.importorskip("torch")
+    from soup_cli.utils import invariant_gemm as module
+
+    def kernel():
+        raise AssertionError("the kernel was reached")
+
+    monkeypatch.setattr(module, "_kernel", kernel)
+    monkeypatch.setattr(module, "_row_dot_kernel", kernel)
+    for m, k, n in ((0, 3, 2), (2, 3, 0), (2, 0, 3)):
+        result = module.matmul(torch.ones(m, k), torch.ones(k, n))
+        assert torch.equal(result, torch.zeros(m, n))
+    for m, n in ((0, 3), (2, 0)):
+        result = module.row_dot(torch.ones(m, n), torch.ones(m, n), torch.float16)
+        assert torch.equal(result, torch.zeros(m, 1, dtype=torch.float16))
+
+
 def test_triton_matmul_is_independent_of_batch_shape_under_cpu_interpreter():
     pytest.importorskip("torch")
     pytest.importorskip("triton")
