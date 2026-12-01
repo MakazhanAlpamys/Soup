@@ -32,7 +32,7 @@ from contextlib import ExitStack
 
 import torch
 
-from . import budget, hostembed, int8check, offload, selftest
+from . import budget, hostembed, int8check, int8forward, offload, selftest
 from . import model as packed_model
 from .layout import step_reserve_bytes
 from .offload import PinnedPool, Stash
@@ -88,6 +88,8 @@ class PackedRun:
                 "the kernel self-test failed: " + "; ".join(problems))
         if self.int8.needs_check:
             int8check.decide(packed, self.int8, self.rounding, self.log)
+        if self.int8.wants_forward:
+            self._check_int8_forward(packed)
         n_layers = len(packed.layers)
         int8_on = self.int8.enabled() and self.tokens > 16
         if self.policy.gpu_budget_bytes is not None:
@@ -117,6 +119,20 @@ class PackedRun:
         if self.plan is not None:
             self.log(self.plan.describe())
         return packed
+
+    def _check_int8_forward(self, packed):
+        """Refuse a run that asked for the int8 forward and cannot have it (no silent fallback)."""
+        problem = int8forward.problem(self.int8.enabled(), self.tokens, packed.hidden)
+        if problem is None:
+            from .triton import int8fwd
+
+            problem = int8fwd.kernel_problem(packed.layers[0], packed.dtype)
+            torch.cuda.empty_cache()  # the check's decoded weight must not stay reserved
+        if problem is not None:
+            raise packed_model.UnsupportedError(problem)
+        notice = int8forward.width_notice(packed.hidden)
+        if notice:
+            self.log(notice)
 
     def _tables_args(self):
         causal = self.model
