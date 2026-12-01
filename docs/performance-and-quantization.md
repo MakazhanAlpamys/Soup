@@ -1326,7 +1326,8 @@ reloads each hit expert for input and routing-weight gradients.
 - `grouped` uses eager GEMMs on CPU and grouped cuBLAS on Linux CUDA BF16.
   `sequential` uses one expert at a time as a reference.
 - `triton` uses the CUDA grouped GEMM and fuses the SwiGLU activation.
-  CUDA grouped cuBLAS requires an explicit `cublas_library` and a PyTorch build
+  CUDA grouped cuBLAS is Linux only and calls the cuBLAS 12 or 13 library that PyTorch
+  itself loaded (no setting names another one). It requires a PyTorch build
   with BF16 split-K control. Grouped CUDA NF4 restore also requires Triton.
 - `fused_nf4` requires `training.quantization: 4bit`, `native_rows_from: null`,
   and CUDA BF16. It decodes packed weights inside the GEMM and supports up to

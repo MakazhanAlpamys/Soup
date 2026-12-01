@@ -1774,6 +1774,7 @@ def _build_streamed_experts_class():
                 compute = self.pool.group_compute
                 replay = self._replaying()
                 if compute is not None and not replay:
+                    compute.check_act_fn(self.act_fn)
                     compute.check_activations(
                         tokens=hidden_states.shape[0], top_k=top_k_index.shape[1],
                         experts=self.num_experts,

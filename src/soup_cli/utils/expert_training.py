@@ -6,7 +6,6 @@ import sys
 import threading
 from contextlib import ExitStack
 from importlib.util import find_spec
-from pathlib import Path
 from typing import Any, Sequence
 
 _FIELD = "training.stream_experts"
@@ -107,12 +106,9 @@ def validate_expert_training(
     if torch.cuda.get_device_capability(device)[0] < 8:
         raise ValueError(f"{_FIELD} requires CUDA compute capability 8.0 or newer")
     if options.backend in ("grouped", "triton"):
-        path = Path(options.cublas_library or "")
-        if (sys.platform != "linux" or not path.is_absolute() or not path.is_file()
-                or path.name not in ("libcublas.so.12", "libcublas.so.13")):
-            raise ValueError(
-                f"{_FIELD}.cublas_library must name an absolute Linux cuBLAS 12/13 library"
-            )
+        from soup_cli.utils.expert_group_gemm import loaded_cublas
+
+        loaded_cublas()
 
 
 def _math_policy(stack: ExitStack) -> None:
@@ -186,7 +182,7 @@ class ExpertGroupCompute:
                 self.reference_policy = True
                 with torch.cuda.device(device):
                     self.gemm = GroupedGemm(
-                        Path(options.cublas_library), call_budget_bytes=options.call_budget_bytes,
+                        call_budget_bytes=options.call_budget_bytes,
                         native_olmoe_rows_max=options.native_rows_max,
                         native_olmoe_rows_from=options.native_rows_from,
                         supported_shapes={(shape[1], shape[0]) for shape in self.shapes.values()},
@@ -212,6 +208,20 @@ class ExpertGroupCompute:
         )
         if size > self.options.activation_budget_bytes:
             raise ValueError(f"{_FIELD}.activation_budget_bytes exceeded before expert reads")
+
+    def check_act_fn(self, act_fn: Any) -> None:
+        """Refuse an activation the fused kernel does not compute, in every forward."""
+        if self.options.backend != "triton":
+            return
+        from soup_cli.utils.expert_stream import _validate_training_activation
+
+        try:
+            _validate_training_activation(act_fn)
+        except ValueError as error:
+            raise ValueError(
+                f"{_FIELD}.backend='triton' computes SiLU and requires an unmodified SiLU "
+                f"activation; got {type(act_fn).__name__}"
+            ) from error
 
     def check_call(self, rows: Sequence[int]) -> None:
         if self.packed and max(rows, default=0) > 512:
