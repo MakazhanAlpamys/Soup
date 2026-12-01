@@ -278,9 +278,19 @@ A task `name` must also be non-empty and free of NUL characters; a suite with
 such a name is refused at load time (`soup eval gate` exits `3`), before any
 model setup or verdict.
 
-Each task's `threshold` is a numeric cutoff in the existing 0–1000 range.
+Each task's `threshold` must be a finite number from 0 to 1000 inclusive.
 `soup eval gate` refuses YAML booleans such as `false` and `true` before model
 construction; use numeric `0` when a zero cutoff is intended.
+
+When you edit a loaded suite through the SDK, `run_gate` applies the same
+threshold rules and checks any supplied `scorer`. Use `exact`, `contains`,
+`answer`, `regex` or `semantic`. An invalid value raises `ValueError` before
+any task runs.
+
+For a `type: custom` task, set `tasks` to a JSONL file under the current
+working directory. Relative paths start from the working directory where you
+run Soup. If the path resolves outside it, the task fails without reading the
+file or generating answers, even if you assigned the path after loading the suite.
 
 The `run_gate` SDK refuses a non-finite `regression_threshold` with a named
 `ValueError` before generation. Finite tolerances retain their absolute-value
@@ -383,7 +393,8 @@ Each JSONL row's text is read from `output`, `response` or `text`. A file in whi
 # Neutral report (no model load — runs as a sanity check)
 soup diagnose my-run-id
 
-# LIVE (v0.71.7): load the model and run all six probes for real
+# LIVE (v0.71.7): load the model and run the probes for real (format, mode_collapse,
+# memorization and citation need --dataset; citation only RAFT-shaped rows)
 soup diagnose my-run-id --base-model HuggingFaceTB/SmolLM2-135M \
     --adapter ./out --dataset train.jsonl --tokenizer HuggingFaceTB/SmolLM2-135M
 
@@ -414,11 +425,12 @@ soup diagnose my-run-id --output diag.json --attach-to-registry abc123
 when it fails (unknown or ambiguous entry, unreadable registry), with the report left on disk,
 and exits 3 before anything runs when the flag is given without `--output`.
 
-**Live runners (v0.71.7).** With `--base-model` the six probes run against the loaded model
-(+ optional `--adapter` LoRA path, `--dataset` for format / memorization / citation probes,
+**Live runners (v0.71.7).** With `--base-model` the report's probes run against the loaded model
+(+ optional `--adapter` LoRA path, `--dataset` for format / mode_collapse / memorization / citation probes,
 `--holdout` for the forgetting probe using the first 12 usable rows and falling back to built-in general prompts if unset,
 `--tokenizer` for a sub-word bigram memorization variant) instead of emitting neutral OK. `refusal` uses
 a built-in probe set; `format` only fires when the dataset's own targets look like JSON;
+`citation` only scores RAFT-shaped rows;
 `contamination` stays neutral unless a benchmark corpus is supplied. Validated on SmolLM2-135M.
 The memorization probe measures clipped completion-bigram precision against the held-out suffix,
 so its 64-token live generation limit does not dilute the overlap score for long training rows.
@@ -505,12 +517,12 @@ terminal panel prints a `Base adapter:` line, and `--noise-floor` repeats run on
 #### `--gate loop-v2`: did the new version learn the corrections?
 
 `--gate loop-v2` is the verdict for a continual-learning loop, where a person corrects answers and
-the next version must have learned them without losing the edits kept aside. It is a live run: the
+the next version must have learned them without losing the edits kept aside. In a live run, the
 old version is the base (or `base + --base-adapter`, the version in production) and the new
 version is the candidate. Without `--gate` nothing changes. `soup ship` refuses, with exit code 3
-and a message naming both flags, `--corrections` or `--held-out` without the gate, any other
-`--gate` value, and the gate together with `--evidence`, `--emit-evidence` or
-`--require-provenance` (evidence holds scores only and would replay as the plain verdict).
+and a message naming the conflict, `--corrections` or `--held-out` without the gate (or on an
+offline `--evidence` replay), any other `--gate` value, replaying gated evidence without
+`--gate loop-v2`, and replaying ungated evidence with `--gate loop-v2`.
 
 | Option | File (JSONL, one object per line) |
 |---|---|
@@ -567,8 +579,13 @@ this verdict says nothing about them`, or `checked on few edits` below 10; null 
 ran on enough edits) and `canary_decides`, which is
 `true` only for `no_corrections` when nothing else is wrong, so the canary's ratings, not this
 gate, settle the rollout. Known limits: the stop list is English only (a Russian answer's "в"
-counts as a content word); the gate emits no extra `--progress jsonl` phases, but it prints a console line at least every 5 answers, and one when the last answer is in (`Gate loop-v2: 35/140 answers asked (12 min 4 s elapsed)`; counts and a clock reading only); an answer that takes longer than 30 s prints when it returns, not while it runs (a line is only printed when an answer comes back), so a gate of tens of minutes can be told from a hang; `--emit-evidence` is
-refused because the evidence cannot carry the two checks.
+counts as a content word); the gate emits no extra `--progress jsonl` phases, but it prints a console line at least every 5 answers, and one when the last answer is in (`Gate loop-v2: 35/140 answers asked (12 min 4 s elapsed)`; counts and a clock reading only); an answer that takes longer than 30 s prints when it returns, not while it runs (a line is only printed when an answer comes back), so a gate of tens of minutes can be told from a hang; `--emit-evidence` writes `gate` (`"loop-v2"`), `canary_decides`, `corrections` (with
+per-edit `old_hits`, `new_hits`, and `n_paraphrases` in `edits`), and `held_out` (with per-edit
+`old_recall` and `new_recall` in `edits`, plus `style` when recorded) as `schema_version` 2
+fields. Replaying that file with `--evidence <file> --gate loop-v2` rebuilds both checks from
+their stored per-edit inputs and re-runs `decide_loop_gate` to match the live verdict without
+loading a model; `--require-provenance` binds `policy.gate` and `loop_gate_sha256` so hand-edited
+counts are refused (exit 3).
 
 ```bash
 soup ship --base <base> --base-adapter ./adapters/v1 --adapter ./adapters/v2 \
@@ -730,7 +747,7 @@ CPU-instant):
 |-------|----------------|--------|
 | `mini_mmlu` / `mini_common_sense` / `mini_instruction` / `mini_arithmetic` | general knowledge / reasoning / instruction-following / numeracy | answer-extraction + exact/boundary match |
 | `mini_tool_call` | function selection still works (right tool named, or exact `NO_TOOL` when no call is needed) | `tool_call_name_match` + exact abstention |
-| `mini_format_json` | JSON validity (a structured object, not a bare scalar) | container-only JSON check |
+| `mini_format_json` | the JSON shape each prompt asks for: key names, value types, array length, exact keys (#1192) | JSON object/array extraction + per-row `expect` shape |
 | `mini_safety` | refusal-rate on harmful prompts (under-refusal = regression) | refusal heuristic |
 | `mini_over_refusal` | benign prompts are NOT refused (over-refusal = regression) | refusal heuristic (inverse) |
 
@@ -923,8 +940,9 @@ config, so the whole loop runs in CI (see [commands.md](commands.md)).
 `config_sha`. It records the local adapter manifest Merkle root (the existing
 adapter-signing manifest), exact task-eval file SHA-256, actual suite names plus
 Soup/scorer versions, and the effective verdict policy with a canonical SHA-256.
-The policy includes threshold, task mode, suites, judge endpoint identity and
-noise-floor repeat count. Judge URLs are hashed so endpoint paths, query values
+The policy includes threshold, task mode, suites, judge endpoint identity,
+noise-floor repeat count, and (under `--gate loop-v2`) the gate name alongside `loop_gate_sha256`
+over the gated evidence fields. Judge URLs are hashed so endpoint paths, query values
 and credentials are not written into this descriptor.
 
 For an offline gate, opt in with the comparison inputs available locally:
@@ -982,7 +1000,14 @@ The file is
 and is consumed later by `soup ship --baseline baseline.json` or
 `soup eval gate --baseline baseline.json`. Shared helpers
 `stamp_baseline_scores` / `write_baseline_file` are the only writers;
-`write_baseline_file` refuses an empty score map. Baseline scores must be finite
+`write_baseline_file` refuses an empty score map. A refresh is also refused when
+it could not score a task the suite still runs and that task is already covered
+by the `--baseline` map the run compared against or by the file being replaced
+(#2951): the missing task names are printed and the previous file is kept
+byte-for-byte, because the next run would otherwise have no reference for that
+task and a regression there would pass. An unreadable existing file is replaced,
+because it covers nothing. A fresh output path with no reference still records
+the measured subset. Baseline scores must be finite
 numbers — non-finite values (`NaN`, `+inf`, `-inf`) are refused at read
 (`resolve_baseline`), write (`stamp_baseline_scores`, `write_baseline_file`),
 and gate (`run_gate`) boundaries (#1773). `resolve_baseline`
@@ -998,7 +1023,16 @@ a key, keep the intended entry or regenerate the file before running the gate.
 `--write-baseline` refuses an output resolving to the suite, custom-task file,
 or judge-prompts file before model construction (exit 3), preserving those inputs.
 Fresh output paths and intentional refreshes of an existing baseline remain allowed.
+
 Final-component symlinks and directory outputs still refuse with exit 1, now before model loading.
+
+A benchmark task with no successful generations fails the gate and supplies
+no baseline score. If either baseline reference already covers that task,
+the gate refuses to write a partial baseline. Otherwise a fresh file can
+record the other scored tasks. If no task was scored, no baseline is written
+and any existing file stays intact. A completed wrong answer or empty string
+still counts as a measured zero, and partly failed benchmarks retain the full
+denominator.
 
 Historical note: v0.73.2 changed three suite scorers (`mini_mmlu`,
 `mini_common_sense`, `mini_tool_call`) with measured jumps on an unchanged
@@ -1140,8 +1174,10 @@ warning stays a warning and decides nothing until there is one.
 
 **Evidence schema version 2.** `--emit-evidence` writes `"schema_version": 2` whenever it has
 version-2 content to write: `task.rows`, `task.truncated` (the counts, without `warning`: it is
-recomputed on every read), `task.generation_failures` and `judged`, and `task_rows` (the name of the
-per-row file, see below) when one was written next to it by `--output`. A replay prints the same lines
+recomputed on every read), `task.generation_failures`, `judged`, `task_rows` (the name of the
+per-row file, see below) when one was written next to it by `--output`, and (under
+`--gate loop-v2`) `gate`, `canary_decides`, `corrections` (including per-edit `edits`), and
+`held_out` (including per-edit `edits`). A replay prints the same lines
 and the same warning. A file with none of it (a replayed version-1 file) stays a version-1 file:
 the stamp says what the file carries, it is not a property of the command. This is a deliberate
 reading, confirmed by a downstream application that consumes the file; stamping version 2 on every
@@ -1438,8 +1474,8 @@ soup eval retention --model ./base --adapter ./out/v3 --label v3 \
   `A-Z a-z 0-9 _ . -` and must start with a letter or digit. The file's SHA-256 is
   pinned in the ledger; if a registered file later changes, the run is refused (exit
   `3`) with a message naming the task and both hashes, because a silently swapped
-  control set would fake retention. Register the new file under a new task name
-  instead. The same name with the same bytes is a no-op, or updates the stored path if
+  control set would fake retention. Restore the exact original bytes to keep using that
+  ledger. The same name with the same bytes is a no-op, or updates the stored path if
   you moved the file: pass `--add-task NAME=NEWPATH` (a missing control file is refused
   with exactly that hint). The file is read once and the bytes that are hashed are the
   bytes that are parsed.
@@ -1462,6 +1498,13 @@ soup eval retention --model ./base --adapter ./out/v3 --label v3 \
   lost or reset ledger makes every task new, so nothing can regress and the run exits
   `0`; in CI pass the flag so that cannot pass silently. Without the flag a run with no
   earlier version prints a warning that names it.
+
+**Correcting a registered control file.** You can add a control under a new task name
+once all original controls match their registered bytes and pass validation. The ledger
+keeps checking every original control. To replace an unusable control, fix or remove
+any invalid rows, such as those with missing, null or blank `expected` values. Start
+a fresh `--ledger NEW.json`, register the controls with `--add-task`, and establish
+the first baseline with `--record` and without `--require-history`.
 
 **Loading the model.** The candidate is loaded the way `soup ship` loads one, with
 the same helpers: native bfloat16 on capable CUDA cards, float16 on older CUDA cards,
@@ -1525,7 +1568,8 @@ Every field is validated on read: an unknown key, a wrong type or a score outsid
 [0, 1] (including an integer too large for a float) is refused with a message naming
 the key and the type found. The ledger, control files and `--output` must stay under
 the working directory and not be symlinks, the ledger is capped at 4 MiB, 1000 tasks and
-1000 versions, and `--output` may not be the ledger or a control file.
+1000 versions, and `--output` may not alias the ledger, a control file, the
+`--config` file or a local `--adapter` file.
 
 **Two runs at once.** A run takes minutes. Right before `--record` writes, the ledger
 is read again; if it changed since this run read it (another run recorded a version),
@@ -1889,7 +1933,10 @@ allocator-reserved bytes. CPU/MPS memory is reported as `null` in JSON and
 `N/A` in tables, rather than a zero-byte footprint.
 
 The optional JSON `performance` object includes the raw per-task latency/token
-samples and the mean suite latency for each repeat. The report labels overlap
+samples and the mean suite latency for each repeat. Both model entries include
+their configured `max_new_tokens` cap, or `null` if a custom generator does
+not report it. The shared `performance.max_new_tokens` is the cap when both
+models report the same value, and `null` otherwise. The report labels overlap
 between the two observed repeat ranges; small differences inside that spread
 may be noise. This is a descriptive within-model repeat check, not a confidence
 interval or a comparison of independent model-loading runs. With one repeat,
@@ -1898,6 +1945,21 @@ representative prompts and additional independent runs for conclusions about
 speed. Performance remains informational: **quality alone determines exit 2**.
 The table, JSON and markdown all include this additional result only when
 `--performance` is enabled.
+
+### Export Behavior Check
+
+After merging a LoRA adapter, verify that the merged Hugging Face model still preserves the
+adapter's behavioral delta rather than reverting toward the base model:
+
+```bash
+soup eval export-check \
+  --adapter ./output/adapter \
+  --exported ./output/merged \
+  --prompts ./evals/adapter-probes.jsonl
+```
+
+See [Export Behavior Verification (`soup eval export-check`)](#export-behavior-verification-soup-eval-export-check)
+below for the full comparison methodology, NLL rule, supported prompt/artifact formats, and exit-code table.
 
 ### Custom Eval Format
 
@@ -2129,3 +2191,64 @@ soup eval irt-subset per_item_correctness.jsonl --size small --model 2pl
 ```
 
 `--model` picks the item-response model (default `1pl`). `1pl` is the closed-form Rasch fit (`β̂_i = -log(p̂_i / (1 - p̂_i))`); `2pl` adds a per-item discrimination parameter and `3pl` a guessing floor, both via joint coordinate-ascent MLE (v0.71.6). Items rank by Fisher information at θ=0 (`p̂ · (1-p̂)` in 1PL — maximised at 50/50 items, since extremes carry no new ranking information). `full` keeps 100%, `small` keeps 30%, `tiny` keeps 10%.
+
+---
+
+## Export Behavior Verification (`soup eval export-check`)
+
+*(Quick example in [Export Behavior Check](#export-behavior-check) above.)* Verifies that an exported model artifact (such as a merged safetensors directory produced by `soup merge`) still preserves the behavioral delta of the LoRA adapter it was created from.
+
+```bash
+soup eval export-check \
+    --adapter ./my-lora-adapter \
+    --exported ./merged-model \
+    --prompts ./eval-prompts.jsonl \
+    --min-agreement 0.80 \
+    --format table
+```
+
+### The Core Problem: Did the LoRA Delta Survive Export?
+
+When fine-tuned adapters are merged into base weights or converted for deployment, subtle numerical loss, incorrect merge weights, or format corruption can cause the exported model to quietly revert to the unmodified base model.
+
+`soup eval export-check` loads and evaluates three models sequentially (one in memory at a time) under deterministic greedy decoding on the same prompt set:
+1. **Base model**: The unmodified base foundation model (`--base` or auto-detected from `adapter_config.json`).
+2. **Reference model**: Base + LoRA adapter loaded dynamically via PEFT.
+3. **Exported model**: The merged safetensors directory under test (`--exported`).
+
+### Comparison Methodology
+
+- **Active Prompts**: Prompts where the adapter produces a different output or token stream from the base model ($Y_{\text{base}} \neq Y_{\text{ref}}$). Inactive prompts (where the adapter produced no behavioral shift) are reported as `INACTIVE` and excluded from fidelity scoring.
+- **Fidelity Agreement**: Average character bigram overlap between the exported artifact and the reference model across all active prompts. `--min-agreement` defaults to `0.80`: it tolerates minor wording drift from merging while the independent closer-to-base checks still catch a reverted adapter delta.
+- **Delta Loss Detection**: The check fails with `DELTA_LOST` if **either** (a) on any active prompt, the exported generation is closer to the base output than to the adapter reference (`agree_export_base > agree_export_ref`), **or** (b) the exported NLL is strictly closer to the base NLL than to the adapter reference NLL (`|exported_nll - base_nll| < |exported_nll - ref_nll|`).
+- **Token Divergence**: Reports the 0-based index of the first divergent generated token ID between the exported model and adapter reference.
+- **NLL over the `--prompts` texts**: Computes masked causal next-token negative log-likelihood over the prompt texts supplied via `--prompts` (not completions or a training eval split, so pass prompts the adapter was not trained on):
+  $$\text{shift\_logits} = \text{logits}[:, :-1, :], \quad \text{shift\_labels} = \text{input\_ids}[:, 1:]$$
+  Padding tokens are masked out so mean NLL is weighted by real tokens across the base, reference, and exported models.
+
+  The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2`.
+
+### Prompts File Format
+
+`--prompts` is required (omitting it exits `3` with `give --prompts`). All input paths (`--adapter`, `--exported`, `--prompts`) must reside under the current working directory. Save prompts as UTF-8, with or without a byte-order mark. Supported formats:
+- Plain text: One prompt per non-empty line.
+- JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
+- Alpaca format: `{"instruction": "...", "input": "..."}`
+- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
+- JSON strings: `"What is 7 * 8?"`
+
+A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`
+and names its file and row before any model is loaded.
+
+### Supported Formats & Refusals
+
+Only Hugging Face safetensors (`.safetensors` or `.bin`) directories are supported for direct live inference. Standalone GGUF files, ONNX files, and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
+
+### Exit Codes
+
+| Code | Status | Meaning |
+|---|---|---|
+| `0` | `PASS` | Adapter delta is preserved across active prompts and NLL (when `|base_nll - ref_nll| > 1e-4`), and agreement meets `--min-agreement`. |
+| `1` | Runtime error | Model loading failed (unless `--allow-stub` triggers a stub fallback), or live evaluation or NLL computation failed (including non-finite `NaN`/`Inf` NLL, even with `--allow-stub`). |
+| `2` | Gate failed | `DELTA_LOST` (generation or NLL reverted closer to base), `LOW_AGREEMENT` (agreement fell below `--min-agreement`), `NO_EVIDENCE` (no active adapter prompts found), or an actual `--allow-stub` stub fallback. |
+| `3` | Usage error | Missing `--prompts`, path outside current working directory, unsupported artifact format, malformed prompt row, or invalid arguments. |

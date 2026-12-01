@@ -597,6 +597,14 @@ def hf_space(
         console.print(f"[red]Template directory error:[/] {for_terminal(exc)}", emoji=False)
         raise typer.Exit(1) from exc
 
+    if zero_gpu and template_dir is not None:
+        console.print(
+            "[yellow]ZeroGPU custom template:[/] use Gradio, include spaces in your "
+            "requirements, and decorate GPU-dependent functions with @spaces.GPU. "
+            "Soup uploads the rendered custom template as-is.",
+            emoji=False,
+        )
+
     if sdk == "streamlit":
         console.print(
             "[yellow]Deprecation warning (v0.78.0):[/] Hugging Face no longer creates "
@@ -770,6 +778,15 @@ def autopilot(
         console.print("[red]--target is required (or use --list).[/]")
         raise typer.Exit(2)
 
+    if measure:
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        try:
+            refuse_reward_artifact(base)
+        except ValueError as exc:
+            console.print(str(exc), markup=False)
+            raise typer.Exit(1) from exc
+
     try:
         profile = get_profile(target)
     except (KeyError, ValueError, TypeError) as exc:
@@ -910,6 +927,14 @@ def _run_deploy_autopilot_measure(
     measure_candidates: Optional[str],
 ) -> None:
     """Lazy-import + invoke the measurement helper from utils.deploy_measure."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        refuse_reward_artifact(base)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     import hashlib
 
     from rich.markup import escape
