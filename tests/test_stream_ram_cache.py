@@ -300,3 +300,180 @@ def test_a_small_budget_keeps_its_own_reason(tmp_path, monkeypatch):
         )
     finally:
         ours.close()
+
+
+def test_dropping_the_cache_allocates_nothing_again(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    try:
+        assert ours.ram_cache_stats()["indices"]
+        calls = []
+        monkeypatch.setattr(ours, "_initialize_ram_cache", calls.append)
+        ours.configure_ram_cache(0)
+        assert calls == []
+        assert ours.ram_cache_stats()["indices"] == []
+        assert "reason" not in ours.ram_cache_stats()
+        ours.configure_ram_cache(16384)
+        assert calls == [16384]
+    finally:
+        ours.close()
+
+
+def test_pageable_staging_is_charged_one_sector_per_region(tmp_path, monkeypatch):
+    from soup_cli.utils.async_disk_source import SECTOR_BYTES
+
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    try:
+        assert ours._staging_allocation_bytes([100, 5000]) == 5100 + 2 * SECTOR_BYTES
+    finally:
+        ours.close()
+
+
+def test_cached_layers_do_not_use_up_the_read_ahead_window(tmp_path, monkeypatch):
+    """A layer served from RAM needs no staging slot, so the window reaches past it."""
+    _folder, specs, ours = source(tmp_path, monkeypatch, budget=0)
+    try:
+        ours.get(0, next(iter(specs[0])))
+        span = ours._window_span(ours._group_of[0])
+        assert span < 4
+        assert ours._still_wanted(span - 1) and not ours._still_wanted(span)
+        with ours._ready:
+            ours._cache = {idx: {} for idx in range(1, span)}
+        assert ours._still_wanted(2 * span - 2)
+        assert not ours._still_wanted(2 * span)
+    finally:
+        ours.close()
+
+
+@pytest.mark.parametrize("budget", [-1, True, 1.5, "8"])
+def test_a_bad_host_budget_is_refused_before_staging(tmp_path, monkeypatch, budget):
+    folder = _shards(tmp_path, n_layers=2)
+    specs = RamSource.layer_specs_from_shards(folder, 2)
+    monkeypatch.setattr(
+        AsyncDiskSource, "_allocate_staging", lambda *_args: pytest.fail("staging was allocated")
+    )
+    with pytest.raises(ValueError, match="host RAM budget must be non-negative integer bytes"):
+        AsyncDiskSource(folder, 2, specs, pin=False, read_ahead=1, max_host_bytes=budget)
+
+
+def test_a_reader_error_during_the_preload_is_raised(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+    try:
+        with ours._ready:
+            ours._error = RuntimeError("reader failed sentinel")
+        with pytest.raises(RuntimeError, match="reader failed sentinel"):
+            ours._initialize_ram_cache(16384)
+        assert ours._cache == {}
+    finally:
+        ours.close()
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_only_a_pinned_cache_adds_to_the_pinned_bytes(tmp_path, monkeypatch, pinned):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+    allocate = ours._allocate_staging
+
+    def pageable(sizes):
+        ours.pinned = False
+        try:
+            return allocate(sizes)
+        finally:
+            ours.pinned = pinned
+
+    monkeypatch.setattr(ours, "_allocate_staging", pageable)
+    try:
+        ours.pinned = pinned
+        ours._initialize_ram_cache(4 * 2**20)
+        stats = ours.ram_cache_stats()
+        assert stats["allocated_bytes"] > 0
+        assert ours.pinned_bytes == (stats["allocated_bytes"] if pinned else 0)
+    finally:
+        ours.pinned = False
+        ours.close()
+
+
+@pytest.mark.parametrize("error", [RuntimeError, MemoryError])
+def test_a_cache_the_host_cannot_allocate_names_the_settings(tmp_path, monkeypatch, error):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+
+    def refuse(_sizes):
+        raise error("no memory sentinel")
+
+    monkeypatch.setattr(ours, "_allocate_staging", refuse)
+    try:
+        with pytest.raises(MemoryError, match="lower training.stream_ram_cache_mb") as excinfo:
+            ours.configure_ram_cache(16384)
+        assert "no memory sentinel" in str(excinfo.value.__cause__)
+        assert ours.ram_cache_stats()["indices"] == []
+    finally:
+        ours.close()
+
+
+def test_a_preload_past_its_deadline_is_refused(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from soup_cli.utils import async_disk_source
+
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+    pool = ours._pools[ours._root_of[0]]
+    monkeypatch.setattr(async_disk_source, "_MAX_READ_SECONDS", -1.0)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                pool, "submit", lambda _works: [SimpleNamespace(done=threading.Event())]
+            )
+            patch.setattr(pool, "_check_workers", lambda: pytest.fail("waited past the deadline"))
+            with pytest.raises(
+                RuntimeError, match=r"preload for layer \d+ exceeded read deadline"
+            ):
+                ours.configure_ram_cache(16384)
+    finally:
+        ours.close()
+
+
+def test_resident_layers_already_chosen_do_not_rebuild_the_cache(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    try:
+        ours.set_resident_layers([2])
+        rebuilt = []
+        monkeypatch.setattr(ours, "_replace_ram_cache", lambda *args: rebuilt.append(args))
+        ours.set_resident_layers([2])
+        assert rebuilt == []
+        ours.set_resident_layers([3])
+        assert rebuilt == [(16384, frozenset({3}))]
+    finally:
+        ours.close()
+
+
+def test_a_closed_or_failed_source_is_not_reconfigured(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    before = ours.ram_cache_stats()["indices"]
+    try:
+        with ours._ready:
+            ours._error = RuntimeError("reader failed sentinel")
+        for action in (lambda: ours.set_resident_layers([2]), lambda: ours.configure_ram_cache(0)):
+            with pytest.raises(RuntimeError, match="reader failed sentinel"):
+                action()
+        assert ours.ram_cache_stats()["indices"] == before
+    finally:
+        ours.close()
+    for action in (lambda: ours.set_resident_layers([2]), lambda: ours.configure_ram_cache(0)):
+        with pytest.raises(RuntimeError, match="layer-stream disk source is closed"):
+            action()
+
+
+@pytest.mark.parametrize(
+    ("pinned", "borrowed", "waits"), [(True, True, 1), (True, False, 0), (False, True, 0)]
+)
+def test_close_waits_for_the_device_only_for_a_pinned_cache_on_loan(
+    tmp_path, monkeypatch, pinned, borrowed, waits
+):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    waited = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args: waited.append(1))
+    ours.pinned = pinned
+    if borrowed:
+        ours._cache_borrowed.add(ours.ram_cache_stats()["indices"][0])
+    ours.close()
+    assert len(waited) == waits

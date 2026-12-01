@@ -693,3 +693,100 @@ def test_trainer_refuses_a_ram_cache_without_a_ram_reading(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="training.stream_ram_cache_mb requires a known host RAM"):
         wrapper.setup(dataset)
     build.assert_not_called()
+
+
+def test_a_run_without_a_ram_placement_is_not_resized_by_the_cgroup(tmp_path, monkeypatch):
+    from soup_cli.utils import layer_stream_runtime, stream_ram_cache
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    wrapper.config.training.stream_partial_ram = None
+
+    def available_memory(**_kwargs):
+        raise AssertionError("only a RAM placement reads the memory cgroup here")
+
+    class BuiltError(Exception):
+        pass
+
+    def build(*_args, **_kwargs):
+        raise BuiltError
+
+    monkeypatch.setattr(stream_ram_cache, "available_memory", available_memory)
+    monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", build)
+    with pytest.raises(BuiltError):
+        wrapper.setup(dataset)
+
+
+@pytest.mark.parametrize(
+    ("total", "refused"), [(10_000_000, True), (64 * 2**30, False), (None, False)]
+)
+def test_the_physical_ram_caps_the_partial_ram_envelope(tmp_path, monkeypatch, total, refused):
+    from soup_cli.utils import layer_stream, layer_stream_runtime
+
+    class BuiltError(Exception):
+        pass
+
+    def build(*_args, **_kwargs):
+        raise BuiltError
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    _mock_host_memory(tmp_path, monkeypatch, available=32 * 2**30, cgroup_limit="max")
+    monkeypatch.setattr(layer_stream, "total_ram_bytes", lambda: total)
+    monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", build)
+    if refused:
+        with pytest.raises(ValueError, match="limit_bytes exceeds the current safe host RAM"):
+            wrapper.setup(dataset)
+    else:
+        with pytest.raises(BuiltError):
+            wrapper.setup(dataset)
+
+
+def test_a_ram_cache_on_the_ram_tier_is_reported_and_not_configured(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from soup_cli.trainer import stream_setup
+    from soup_cli.utils.layer_stream_runtime import RamSource
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    wrapper.config.training.stream_partial_ram = None
+    wrapper.config.training.stream_source = "ram"
+    wrapper.config.training.stream_ram_cache_mb = 64
+    _mock_host_memory(tmp_path, monkeypatch, available=32 * 2**30, cgroup_limit="max")
+    configured = []
+    monkeypatch.setattr(RamSource, "configure_ram_cache", configured.append, raising=False)
+    out = io.StringIO()
+    monkeypatch.setattr(stream_setup, "console", Console(file=out, width=400))
+    wrapper.setup(dataset)
+    assert "RAM cache is unnecessary: the complete streamed store fits in RAM." in out.getvalue()
+    assert configured == []
+
+
+@pytest.mark.parametrize(("tier", "kind"), [("ram", "llama"), ("disk", "qwen2")])
+def test_the_runtime_refuses_partial_ram_off_its_route(tmp_path, monkeypatch, tier, kind):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from soup_cli.utils import layer_stream_runtime
+
+    owner = Mock(side_effect=AssertionError("decoder lookup preceded the refusal"))
+    monkeypatch.setattr(layer_stream_runtime, "decoder_owner", owner)
+    with pytest.raises(ValueError) as excinfo:
+        layer_stream_runtime.install_streaming(
+            SimpleNamespace(config=SimpleNamespace(model_type=kind)),
+            shard_dir=str(tmp_path), index=SimpleNamespace(quant="none", quant_specs={}),
+            device="cpu", pin=False, tier=tier,
+            partial_ram_budget=PartialRamBudget(1_000_000, 0, 68),
+        )
+    assert str(excinfo.value) == "partial RAM currently requires disk streaming of dense Llama"
+
+
+def test_the_source_factory_refuses_partial_ram_off_the_disk_tier(tmp_path):
+    from soup_cli.utils.layer_stream_runtime import _build_source
+
+    paths, specs = shards(tmp_path)
+    with pytest.raises(ValueError, match="partial RAM needs the disk tier"):
+        _build_source(
+            str(tmp_path), 5, specs, False, None, "ram", shard_paths=paths,
+            partial_ram_budget=PartialRamBudget(1_000_000, 0, 68), cacheable_layers=5,
+        )
