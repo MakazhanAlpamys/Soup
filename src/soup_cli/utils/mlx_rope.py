@@ -100,7 +100,7 @@ def resolve_mlx_rope_scaling(
                 "not supported on MLX."
             )
         rope_type = existing.get("rope_type") or existing.get("type")
-        if rope_type not in (None, "default"):
+        if target_length > orig_len and rope_type not in (None, "default"):
             raise ValueError(
                 f"Base checkpoint {model_desc!r} already carries RoPE scaling ({existing!r}); "
                 "MLX linear RoPE context extension applies only to checkpoints with "
