@@ -693,3 +693,24 @@ def test_trainer_refuses_a_ram_cache_without_a_ram_reading(tmp_path, monkeypatch
     with pytest.raises(ValueError, match="training.stream_ram_cache_mb requires a known host RAM"):
         wrapper.setup(dataset)
     build.assert_not_called()
+
+
+def test_a_run_without_a_ram_placement_is_not_resized_by_the_cgroup(tmp_path, monkeypatch):
+    from soup_cli.utils import layer_stream_runtime, stream_ram_cache
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    wrapper.config.training.stream_partial_ram = None
+
+    def available_memory(**_kwargs):
+        raise AssertionError("only a RAM placement reads the memory cgroup here")
+
+    class BuiltError(Exception):
+        pass
+
+    def build(*_args, **_kwargs):
+        raise BuiltError
+
+    monkeypatch.setattr(stream_ram_cache, "available_memory", available_memory)
+    monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", build)
+    with pytest.raises(BuiltError):
+        wrapper.setup(dataset)

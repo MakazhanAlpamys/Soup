@@ -300,3 +300,29 @@ def test_a_small_budget_keeps_its_own_reason(tmp_path, monkeypatch):
         )
     finally:
         ours.close()
+
+
+def test_dropping_the_cache_allocates_nothing_again(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    try:
+        assert ours.ram_cache_stats()["indices"]
+        calls = []
+        monkeypatch.setattr(ours, "_initialize_ram_cache", calls.append)
+        ours.configure_ram_cache(0)
+        assert calls == []
+        assert ours.ram_cache_stats()["indices"] == []
+        assert "reason" not in ours.ram_cache_stats()
+        ours.configure_ram_cache(16384)
+        assert calls == [16384]
+    finally:
+        ours.close()
+
+
+def test_pageable_staging_is_charged_one_sector_per_region(tmp_path, monkeypatch):
+    from soup_cli.utils.async_disk_source import SECTOR_BYTES
+
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    try:
+        assert ours._staging_allocation_bytes([100, 5000]) == 5100 + 2 * SECTOR_BYTES
+    finally:
+        ours.close()

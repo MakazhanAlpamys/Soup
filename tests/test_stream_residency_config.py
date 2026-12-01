@@ -258,3 +258,21 @@ def test_l2l_and_expert_reads_without_a_placement_load_as_before(settings):
     payload = _payload()
     payload["training"].update(settings)
     assert SoupConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"optimizer": "adafactor"},
+        {"stream_recompute": "auto"},
+        {"activation_offloading": "cpu"},
+    ],
+)
+def test_the_residency_gates_do_not_touch_a_run_without_resident_layers(settings):
+    payload = _payload(0)
+    payload["training"].update(settings)
+    config = SoupConfig.model_validate(payload)
+    assert config.training.stream_resident_layers == 0
+    payload["training"]["stream_resident_layers"] = 1
+    with pytest.raises(ValidationError, match="training.stream_resident_layers"):
+        SoupConfig.model_validate(payload)
