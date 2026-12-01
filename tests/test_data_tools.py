@@ -199,6 +199,72 @@ def test_convert_missing_file():
     assert result.exit_code == 1
 
 
+@pytest.mark.parametrize(
+    ("filename", "rows", "target_fmt", "expected_fragment"),
+    [
+        (
+            "mixed.jsonl",
+            [
+                {"instruction": "Add 2 and 2", "input": "", "output": "4"},
+                {"instruction": "Name a colour", "input": "", "output": "Blue"},
+                {
+                    "messages": [
+                        {"role": "user", "content": "Hi"},
+                        {"role": "assistant", "content": "Hello!"},
+                    ]
+                },
+            ],
+            "chatml",
+            "mixes unrelated shapes",
+        ),
+        ("unk.jsonl", [{"label": 1, "score": 0.9}], "alpaca", "Cannot detect format"),
+        ("empty.jsonl", [{}, {}], "chatml", "Cannot detect format"),
+        ("markup.jsonl", [{"[red]k": 1}], "chatml", "Cannot detect format"),
+    ],
+)
+def test_convert_undetectable_format_exits_cleanly_without_writing(
+    tmp_path, monkeypatch, filename, rows, target_fmt, expected_fragment
+):
+    """#3513: undetectable format prints an error, exits 1, no traceback, no output written."""
+    monkeypatch.chdir(tmp_path)
+    src = tmp_path / filename
+    src.write_text(
+        "".join(json.dumps(row) + "\n" for row in rows),
+        encoding="utf-8",
+    )
+    out = tmp_path / "out.jsonl"
+    result = runner.invoke(app, ["data", "convert", str(src), "--to", target_fmt, "-o", str(out)])
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    plain = " ".join(strip_ansi(result.output).split())
+    assert "Traceback" not in plain
+    assert expected_fragment in plain
+    assert "has no --from option" in plain
+    assert not out.exists()
+
+
+def test_convert_undetectable_format_preserves_existing_output_and_default_path(
+    tmp_path, monkeypatch
+):
+    """#3513: an existing -o file stays byte-identical and no default output is created."""
+    monkeypatch.chdir(tmp_path)
+    src = tmp_path / "unk.jsonl"
+    src.write_text('{"label": 1, "score": 0.9}\n', encoding="utf-8")
+
+    existing = tmp_path / "out.jsonl"
+    sentinel = b'{"kept": true}\n'
+    existing.write_bytes(sentinel)
+    res_with_o = runner.invoke(
+        app, ["data", "convert", str(src), "--to", "chatml", "-o", str(existing)]
+    )
+    assert res_with_o.exit_code == 1
+    assert existing.read_bytes() == sentinel
+
+    res_default = runner.invoke(app, ["data", "convert", str(src), "--to", "chatml"])
+    assert res_default.exit_code == 1
+    assert not (tmp_path / "unk_chatml.jsonl").exists()
+
+
 def test_merge_command(sample_alpaca_file, sample_sharegpt_file, tmp_path, monkeypatch):
     """soup data merge should merge files."""
     monkeypatch.chdir(tmp_path)
