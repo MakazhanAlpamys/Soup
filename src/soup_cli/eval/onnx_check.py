@@ -52,6 +52,11 @@ def load_validation_prompts(path: Path) -> list[str]:
         text = data.decode("utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise OnnxValidationError(f"Cannot read --prompts: {exc}") from exc
+    if path.suffix.lower() == ".json":
+        raise OnnxValidationError(
+            "--prompts does not support .json. Use .txt with one prompt per line "
+            "or .jsonl with one prompt object per line."
+        )
     prompts = []
     for number, line in enumerate(jsonl_lines(text), 1):
         if not line.strip():

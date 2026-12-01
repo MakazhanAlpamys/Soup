@@ -1016,10 +1016,13 @@ def messages_to_format(row: dict, target_fmt: str) -> Optional[dict]:
 def _to_alpaca(messages: list[dict]) -> Optional[dict]:
     """Convert messages to alpaca format.
 
-    Alpaca holds one system message, one user message and one assistant
-    message. A row with more of any of them, or with a role alpaca has no
-    slot for, cannot be held: return None so the caller counts the row as
-    failed instead of silently keeping only the last message of each role.
+    Alpaca holds one exchange: a user message, the assistant message that
+    answers it, and an optional system message. A row with more of any of
+    them, with a role alpaca has no slot for, or with less than one exchange
+    (no user or no assistant message, or the answer before the question)
+    cannot be held: return None so the caller counts the row as failed
+    instead of writing it with an empty field or keeping only the last
+    message of each role.
     """
     result: dict = {"instruction": "", "input": "", "output": ""}
     seen: set[str] = set()
@@ -1027,6 +1030,8 @@ def _to_alpaca(messages: list[dict]) -> Optional[dict]:
     for msg in messages:
         role = msg["role"]
         if role not in ("system", "user", "assistant") or role in seen:
+            return None
+        if role == "assistant" and "user" not in seen:
             return None
         seen.add(role)
         if role == "system":
@@ -1036,6 +1041,8 @@ def _to_alpaca(messages: list[dict]) -> Optional[dict]:
         else:
             result["output"] = msg["content"]
 
+    if "assistant" not in seen:
+        return None
     return result
 
 
