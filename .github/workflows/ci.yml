@@ -332,7 +332,7 @@ jobs:
   # read from the pull request's own file list (`gh api .../pulls/N/files`, a rename
   # counted by both names) and false on any API error, an empty list, or a list shorter
   # than the pull request's `changed_files` (the endpoint stops at 3000 files). README*.md
-  # and benchmarks/ are NOT in the set: tests read them. When it is true the suite runs
+  # is NOT in the set: tests read it. When it is true the suite runs
   # ONCE: `test (ubuntu-latest, 3.12)` is exactly what it was, and every step of the
   # other test cells and of the three smoke jobs is skipped by its own `if:`. The jobs are
   # not skipped, their steps are: a job skipped by its `if:` reads "skipped", while a job
@@ -345,6 +345,14 @@ jobs:
   # nightly run, a manual dispatch and a release branch are not affected: `docs_only` is
   # false for them. Never filter `pull_request` by `paths` for this: a filtered workflow
   # reports nothing and every required context would stay "Expected".
+  #
+  # 2026-12-01: benchmark records count too: a file under benchmarks/ whose name ends in
+  # .md, .json, .jsonl, .csv, .txt, .log, .out or .xml, or is .gitattributes or SHA256SUMS in
+  # a subdirectory, and .pre-commit-config.yaml, which a record edits to keep the hooks off its
+  # raw files. Python and every other file under benchmarks/ still runs the full set. The tests
+  # that read benchmark text run on ubuntu / 3.12 as before. Measured 2026-12-01: the other
+  # test cells of one full run take 130 to 150 job-minutes, and 20 job slots were full. What it
+  # gives up is what the paragraph above says for docs.
   #
   # `timeout-minutes: 5` is not a measurement: one shell step, no checkout, no
   # install.
@@ -470,7 +478,10 @@ jobs:
           docs_only=false
           is_docs() {
             case "$1" in
-              docs/*|changelog.d/*|CONTRIBUTORS.md|CONTRIBUTING.md) return 0 ;;
+              docs/*|changelog.d/*|CONTRIBUTORS.md|CONTRIBUTING.md|.pre-commit-config.yaml) return 0 ;;
+              benchmarks/*.md|benchmarks/*.json|benchmarks/*.jsonl|benchmarks/*.csv) return 0 ;;
+              benchmarks/*.txt|benchmarks/*.log|benchmarks/*.out|benchmarks/*.xml) return 0 ;;
+              benchmarks/*/.gitattributes|benchmarks/*/SHA256SUMS) return 0 ;;
               *) return 1 ;;
             esac
           }
@@ -613,7 +624,7 @@ jobs:
         # neither listed here nor exempted there. The four non-test_mlx files it
         # found (#2308) are the three below and the exempt upstream tripwire in
         # tests/test_issue23_mlx_val_loss_producer.py.
-        run: pytest -o addopts= -q tests/test_rewind_mlx.py tests/test_mlx_dora_native.py tests/test_mlx_dpo.py tests/test_mlx_orpo.py tests/test_mlx_eval_steps.py tests/test_mlx_simpo.py tests/test_mlx_sft_seed.py tests/test_mlx_kto.py tests/test_mlx_grpo.py tests/test_mlx_grpo_4bit.py tests/test_issue683_mlx_response_masking.py tests/test_issue686_mlx_optimizer_schedule.py tests/test_rewind_wiring.py tests/test_mlx_prompt_cap_bos.py tests/test_mlx_preference_prompt_budget.py tests/test_mlx_cache_native.py tests/test_mlx_vocab_expansion.py tests/test_mlx_rope_scaling.py tests/test_mlx_full_finetune_native.py tests/test_mlx_serve_native.py tests/test_mlx_lora_target_names.py tests/test_mlx_reward_model.py
+        run: pytest -o addopts= -q tests/test_rewind_mlx.py tests/test_mlx_dora_native.py tests/test_mlx_dpo.py tests/test_mlx_orpo.py tests/test_mlx_eval_steps.py tests/test_mlx_simpo.py tests/test_mlx_sft_seed.py tests/test_mlx_kto.py tests/test_mlx_grpo.py tests/test_mlx_grpo_4bit.py tests/test_issue683_mlx_response_masking.py tests/test_issue686_mlx_optimizer_schedule.py tests/test_rewind_wiring.py tests/test_mlx_prompt_cap_bos.py tests/test_mlx_preference_prompt_budget.py tests/test_mlx_cache_native.py tests/test_mlx_vocab_expansion.py tests/test_mlx_rope_scaling.py tests/test_mlx_full_finetune_native.py tests/test_mlx_serve_native.py tests/test_mlx_lora_target_names.py tests/test_mlx_reward_model.py tests/test_mlx_embedding.py
   torchao-contract:
     needs: plan
     # Not on a pull request, approval run included: it is not a required check.

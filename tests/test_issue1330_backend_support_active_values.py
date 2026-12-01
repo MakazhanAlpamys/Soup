@@ -63,8 +63,8 @@ def _config(task: str, backend: str, modality: str) -> dict:
         "data": {"train": "./data/train.jsonl", "format": _FORMAT[modality]},
         "output": "./output",
     }
-    if task == "reward_model" and backend == "mlx":
-        cfg["data"]["format"] = "dpo"
+    if backend == "mlx" and task in {"embedding", "reward_model"}:
+        cfg["data"]["format"] = "embedding" if task == "embedding" else "dpo"
         cfg["training"] = {"quantization": "none", "rewind_log": False}
     if modality != "text":
         cfg["modality"] = modality

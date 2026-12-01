@@ -41,6 +41,7 @@ Sections:
 - [`training`](#training)
 - [`training.lora`](#traininglora)
 - [`training.packed_lora`](#trainingpacked_lora)
+- [`training.stream_experts`](#trainingstream_experts)
 - [`training.eval_gate`](#trainingeval_gate)
 - [`eval`](#eval)
 - [`eval.ship`](#evalship)
@@ -81,9 +82,9 @@ Sections:
 | `data.replay_seed` | `int \| null` | `null` | `>= 0`, `<= 2147483647` | Seed for the replay sample + interleave. None = seed 0. (v0.71.36) |
 | `data.video_dir` | `str \| null` | `null` |  | Base directory for resolving relative video paths in video datasets. Mirrors image_dir / audio_dir. (v0.42.0). Refused at load when set away from its default (v0.77, #808). |
 | `data.tokenized_path` | `str \| null` | `null` |  | Path to a pre-tokenized cache produced by `soup data preprocess`. When set, the trainer skips the tokenize stage and reads tensors directly. Mirrors LF tokenized_path / Axolotl `empty` type. (v0.42.0) |
-| `data.streaming` | `bool` | `false` |  | Pass-through to HF datasets `streaming=True`. Use for datasets that don't fit on disk. Pairs with `buffer_size`. (v0.42.0) |
+| `data.streaming` | `bool` | `false` |  | Stream a Hub dataset, a remote URI, or interleaved local files or remote URIs. Soup materialises the rows before training. Pairs with `buffer_size`. |
 | `data.buffer_size` | `int \| null` | `null` |  | Shuffle buffer size for streaming datasets. None = HF default. Bounds \[1, 1_000_000]. (v0.42.0) |
-| `data.shards` | `int \| null` | `null` |  | Number of shards for HF dataset splits (axolotl `shards`). Bounds \[1, 1024]. (v0.42.0) |
+| `data.shards` | `int \| null` | `null` |  | Legacy dataset shard count. Non-null values are refused. |
 | `data.interleave` | `str \| dict \| null` | `null` |  | Multi-dataset interleave strategy: 'concat' / 'under' / 'over' / {strategy: 'probs', probs: \[...]}. (v0.42.0) |
 | `data.mask_history` | `bool` | `false` |  | LF mask_history — mask all but the last assistant turn during loss computation. (v0.42.0) |
 | `data.train_on_prompt` | `bool` | `false` |  | LF train_on_prompt — include the prompt tokens in the loss. Inverse of train_on_responses_only. (v0.42.0) |
@@ -335,6 +336,8 @@ Sections:
 | `training.l2l_mbr_group_size` | `int \| null` | `null` | `>= 1` | Number of micro-batches per routed-expert group. Requires l2l_route_preserving_mbr=true and cannot exceed gradient_accumulation_steps. Null uses the full L2L window. |
 | `training.l2l_mbr_split_backward` | `bool` | `false` |  | EXPERIMENTAL — under l2l_route_preserving_mbr, differentiate grouped experts first, then backpropagate through the rest of the layer per micro-batch in L2L order. Excludes l2l_mbr_ordered_backward and deferred decoder forward hooks. |
 | `training.l2l_mbr_ordered_backward` | `bool` | `false` |  | EXPERIMENTAL — under l2l_route_preserving_mbr, build the recompute graph in reverse micro-batch order so a single backward per MoE layer visits the micro-batches in L2L order. Excludes l2l_mbr_split_backward. |
+| `training.stream_experts` | `section \| null` | `null` |  | Opt-in bounded grouped compute for frozen routed experts. Requires training.l2l=true and stream_expert_layout='per_expert'. See [`training.stream_experts`](#trainingstream_experts). |
+| `training.stream_expert_gemm` | `str` | `"native"` | one of `"native"`, `"batch_invariant"` | EXPERIMENTAL — use a fixed-order CUDA Triton GEMM for routed experts with 'batch_invariant'. Requires training.l2l=true, stream_expert_layout='per_expert' and l2l_route_preserving_mbr=true. The default keeps the native expert matmul. |
 | `training.stream_source` | `str` | `"auto"` | one of `"auto"`, `"ram"`, `"disk"` | Where the streamed base lives. 'ram' (the only tier implemented in v0.72.0) pins the base in CPU RAM; 'disk' is the v0.72.3 overflow tier; 'auto' picks RAM only when the store fits free-RAM headroom and the store plus resident extras fits the physical RAM ceiling. |
 | `training.stream_ngram_source` | `str` | `"auto"` | one of `"auto"`, `"ram"`, `"disk"` | Where Qwen4-Exp's frozen PLE N-gram embedding lives while layer streaming. 'disk' gathers only requested rows from the original safetensors through a read-only mmap; 'ram' keeps the table in CPU RAM; 'auto' uses RAM only when the table and selected base tier plus resident extras fit within free-RAM headroom and the physical RAM ceiling. oMLX/oQ affine PLE tables require 'disk' (or 'auto') so only selected rows are dequantized. A non-default value warns when the checkpoint has no external PLE table. |
 | `training.stream_buffers` | `int` | `2` | `>= 2`, `<= 8` | Pre-allocated VRAM layer buffers. 2 = double buffering, which is what lets the next layer load while the current one computes. A single buffer cannot overlap load with compute. |
@@ -407,6 +410,18 @@ Sections:
 | `training.packed_lora.int8_backward` | `str` | `"auto"` | one of `"auto"`, `"auto_forward"`, `"on"`, `"stash"`, `"off"` | The MLP input-gradient GEMMs of the backward in int8. 'auto' keeps them on when a start-up gradient check passes, 'auto_forward' does that and also runs the forward's gate and up products in int8 (approximate; meant for wide models, see the docs), 'on' always, 'stash' only stores the gate/up activations as int8, 'off' is the exact mode (no int8 anywhere, about 21-24% slower). |
 | `training.packed_lora.int8_rounding` | `str` | `"grad"` | one of `"nearest"`, `"grad"`, `"stochastic"` | Rounding of the int8 gradient quantisers: 'grad' rounds the gradients stochastically (unbiased in expectation, the default), 'stochastic' also dithers the int8 weights, 'nearest' rounds to nearest (biased: the training loss drifts above plain Soup's). |
 | `training.packed_lora.on_unsupported` | `str` | `"error"` | one of `"error"`, `"stock"` | What to do when a run turns out not to be supported at setup ('error' stops with the reason, 'stock' prints it and trains with the stock step). |
+
+## `training.stream_experts`
+
+| Key | Type | Default | Constraints | Description |
+|---|---|---|---|---|
+| `training.stream_experts.backend` | `str` | `"grouped"` | one of `"sequential"`, `"grouped"`, `"triton"`, `"fused_nf4"` | Compute backend for the leased expert group. |
+| `training.stream_experts.group_width` | `int` | `4` | `>= 1`, `<= 4` | Maximum experts per lease. |
+| `training.stream_experts.weight_budget_bytes` | `int` | `67108864` | `>= 1` | Expert weight arena ceiling in bytes. |
+| `training.stream_experts.activation_budget_bytes` | `int` | `268435456` | `>= 1` | Live expert activations in bytes. |
+| `training.stream_experts.call_budget_bytes` | `int` | `67108864` | `>= 1` | Projection call ceiling in bytes. |
+| `training.stream_experts.native_rows_max` | `int` | `128` | one of `16`, `128` | Native GEMM cutoff for small OLMoE row buckets. |
+| `training.stream_experts.native_rows_from` | `int \| null` | `481` | `>= 129`, `< 2147483648` | First large OLMoE row bucket using native GEMM. Null disables that fallback. |
 
 ## `training.eval_gate`
 

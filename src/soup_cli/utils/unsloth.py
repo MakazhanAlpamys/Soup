@@ -75,6 +75,10 @@ def load_model_and_tokenizer(
     Unsloth's checkpointing kernel, ``False`` disables checkpointing entirely
     (#797: the flag was hardcoded to ``"unsloth"``, so disabling it was ignored).
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_name)
+
     if quantization == "8bit":
         # #1811: the config refuses this pairing; name it here too rather than
         # loading the model in 16-bit if the loader is ever reached another way.

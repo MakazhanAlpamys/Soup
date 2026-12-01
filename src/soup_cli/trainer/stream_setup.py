@@ -351,7 +351,7 @@ def _validate_stream_staging_ram_fit(
     )
 
 
-def _expert_buffer_requirements(shard_dir, index, *, device="cpu"):
+def _expert_buffer_requirements(shard_dir, index, *, device="cpu", stream_experts=None):
     """(arena bytes on the compute device, host staging bytes) of the expert buffer pool.
 
     Reads the expert files' headers only: no expert is read and no arena is allocated. The
@@ -381,9 +381,18 @@ def _expert_buffer_requirements(shard_dir, index, *, device="cpu"):
             dtype=index.dtype,
         )
         try:
-            plan = plan_expert_buffer(reader, dtype=index.dtype)
-            weight_bytes = max(weight_bytes, expert_allocation_budget(plan, device=device))
-            staging_bytes = max(staging_bytes, plan.host_staging_bytes)
+            if stream_experts is None:
+                plan = plan_expert_buffer(reader, dtype=index.dtype)
+                weight = expert_allocation_budget(plan, device=device)
+                staging = plan.host_staging_bytes
+            else:
+                from soup_cli.utils.expert_training import expert_training_reservations
+
+                weight, staging = expert_training_reservations(
+                    reader, stream_experts, dtype=index.dtype, device=device,
+                )
+            weight_bytes = max(weight_bytes, weight)
+            staging_bytes = max(staging_bytes, staging)
         finally:
             reader.close()
     return weight_bytes, staging_bytes
@@ -1059,6 +1068,24 @@ class StreamingSetupMixin:
         # load, a weight resolve or a shard write.
         refuse_if_distributed_launch()
 
+        expert_gemm = getattr(tcfg, "stream_expert_gemm", "native")
+        expert_gemm_dtype = None
+        if expert_gemm == "batch_invariant":
+            import torch
+
+            from soup_cli.utils.invariant_gemm import check_supported
+            from soup_cli.utils.layer_stream import resolve_stream_dtype
+
+            expert_gemm_dtype = resolve_stream_dtype(str(self.device))
+            check_supported(self.device, getattr(torch, expert_gemm_dtype))
+            if not torch.are_deterministic_algorithms_enabled():
+                console.print(
+                    "[yellow]training.stream_expert_gemm='batch_invariant':[/] bitwise "
+                    "L2L parity also requires deterministic kernels outside the routed "
+                    "expert matmuls. Enable PyTorch deterministic algorithms and set "
+                    "CUBLAS_WORKSPACE_CONFIG=:4096:8 before starting the process."
+                )
+
         from dataclasses import replace
 
         from peft import TaskType
@@ -1207,6 +1234,12 @@ class StreamingSetupMixin:
         # Allowlist, not a heuristic — a half-supported architecture streams
         # weights into the wrong module and mis-trains silently.
         arch = stream_arch_of(model_config)
+        stream_experts = getattr(tcfg, "stream_experts", None)
+        if arch == "olmoe":
+            if stream_experts is None:
+                raise ValueError("OLMoE streaming requires training.stream_experts")
+            if getattr(tcfg, "l2l_two_read_experts", False):
+                raise ValueError("OLMoE streaming requires training.l2l_two_read_experts=false")
         # training.stream_expert_layout, in the sharder's spelling ("" = fused).
         # Refused here for an architecture the layout is not gated on: before any
         # weight is resolved, downloaded or sharded.
@@ -1235,6 +1268,7 @@ class StreamingSetupMixin:
                 expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
                 task=cfg.task,
                 stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+                **({"stream_experts": stream_experts} if stream_experts is not None else {}),
             )
         two_read_experts = bool(getattr(tcfg, "l2l_two_read_experts", False))
         grouped_expert_routes = bool(getattr(tcfg, "l2l_grouped_expert_routes", False))
@@ -1268,7 +1302,11 @@ class StreamingSetupMixin:
         # (Kaggle), a V100 or a GTX 16xx does not have it. Hardcoding bf16 here
         # made the entire free tier unsupported without saying so, and could not
         # fail on the Ampere card every published measurement came from.
-        dtype = resolve_stream_dtype(str(self.device))
+        dtype = expert_gemm_dtype or resolve_stream_dtype(str(self.device))
+        if stream_experts is not None:
+            from soup_cli.utils.expert_training import validate_expert_training
+
+            validate_expert_training(stream_experts, device=str(self.device), dtype=dtype)
         if fp8_block is not None:
             console.print(
                 f"[dim]FP8 block-quantised base ({fp8_block[0]}x{fp8_block[1]} blocks): "
@@ -1626,7 +1664,8 @@ class StreamingSetupMixin:
         expert_pool_bytes = expert_staging_bytes = 0
         if l2l_experts:
             expert_pool_bytes, expert_staging_bytes = _expert_buffer_requirements(
-                shard_dir, index, device=str(self.device)
+                shard_dir, index, device=str(self.device),
+                **({"stream_experts": stream_experts} if stream_experts is not None else {}),
             )
         large_buffer_bytes = large_layer_buffer_bytes(shard_dir, index)
         large_budget_bytes = self._stream_large_budget_bytes(
@@ -1636,6 +1675,15 @@ class StreamingSetupMixin:
 
         free_ram = free_ram_bytes()
         total_ram = total_ram_bytes()
+        if stream_experts is not None and not on_cuda:
+            # On CPU the arena lies in host RAM too. The staging is charged below,
+            # as for every per_expert cache.
+            if free_ram is not None:
+                if expert_staging_bytes + expert_pool_bytes >= free_ram:
+                    raise ValueError("training.stream_experts exceeds available host RAM")
+                free_ram -= expert_pool_bytes
+            if total_ram is not None:
+                total_ram -= expert_pool_bytes
         if free_ram is None:
             console.print(
                 "[yellow]psutil unavailable — cannot size the RAM tier; "
@@ -1891,6 +1939,8 @@ class StreamingSetupMixin:
                     "expert_pool": True,
                     "two_read_experts": two_read_experts,
                     "grouped_expert_routes": grouped_expert_routes,
+                    **({"expert_gemm": expert_gemm} if expert_gemm != "native" else {}),
+                    **({"stream_experts": stream_experts} if stream_experts is not None else {}),
                 }
                 if l2l_experts
                 else {}
@@ -2189,6 +2239,8 @@ class StreamingSetupMixin:
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
             task=getattr(cfg, "task", None),
             stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+            **({"stream_experts": tcfg.stream_experts}
+               if getattr(tcfg, "stream_experts", None) is not None else {}),
         )
         warning = unready_task_warning(getattr(cfg, "task", None))
         if warning is not None:
@@ -2221,6 +2273,7 @@ class StreamingSetupMixin:
             mbr_group_size=getattr(tcfg, "l2l_mbr_group_size", None),
             mbr_split_backward=getattr(tcfg, "l2l_mbr_split_backward", False),
             mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
+            expert_gemm=getattr(tcfg, "stream_expert_gemm", "native"),
         )
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "

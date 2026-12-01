@@ -423,7 +423,16 @@ def convert(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
-    src_fmt = detect_format(data)
+    try:
+        src_fmt = detect_format(data)
+    except ValueError as exc:
+        console.print(terminal_text(exc, "red"))
+        console.print(
+            "soup data convert reads the source format from the rows and has no --from "
+            "option: convert each source file on its own (before merging them), or fix "
+            "the rows so one format is detected."
+        )
+        raise typer.Exit(1) from exc
     console.print(f"[dim]Detected source format: {for_terminal(src_fmt)}[/]")
 
     if src_fmt == to:
@@ -2451,10 +2460,13 @@ def register_data(
         help="Dataset format: alpaca, sharegpt, chatml, dpo, kto, auto",
     ),
 ):
-    """Register a local dataset by name for use in soup.yaml.
+    """Record a local dataset under a name in ~/.soup/datasets.json (listed by
+    'soup data registry'); data.train in soup.yaml takes the file path, not
+    the registered name.
 
     Accepts both ``--name X --path Y`` and positional ``X Y``.
     """
+    from soup_cli.data.formats import VALID_FORMATS
     from soup_cli.utils.registry import register_dataset
 
     # Resolve positional vs option, with conflict detection
@@ -2485,6 +2497,22 @@ def register_data(
         )
         raise typer.Exit(1)
     resolved = Path(_os.path.realpath(final_path))
+    if not resolved.is_file():
+        console.print(
+            Text.assemble("Dataset file not found: ", terminal_text(final_path), style="red")
+        )
+        raise typer.Exit(1)
+    if fmt != "auto" and fmt not in VALID_FORMATS:
+        supported = ", ".join(sorted(VALID_FORMATS))
+        console.print(
+            Text.assemble(
+                "Unknown format '",
+                terminal_text(fmt),
+                f"'. Use 'auto' or one of: {supported}.",
+                style="red",
+            )
+        )
+        raise typer.Exit(1)
 
     registry_path = _get_registry_path()
 

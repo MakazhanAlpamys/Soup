@@ -1301,6 +1301,7 @@ training:
 | `l2l_mbr_group_size` | `null` | Micro-batches per expert group. `null` uses the full accumulation window. An explicit size must be between 1 and `gradient_accumulation_steps`. |
 | `l2l_mbr_split_backward` | `false` | Backpropagate through the grouped experts, then through each micro-batch's attention, router and shared experts in L2L order. Refuses deferred decoder forward hooks. |
 | `l2l_mbr_ordered_backward` | `false` | Recompute in reverse micro-batch order so one backward per MoE layer accumulates adapter gradients in L2L order. Excludes split backward. |
+| `stream_expert_gemm` | `native` | Set to `batch_invariant` to use fixed-order Triton matmuls for routed experts. Requires L2L, per-expert streaming and MBR. CUDA only, with compute capability 8.0+ for BF16. |
 
 Both settings require `stream_expert_layout: per_expert` with L2L. Routing replay reads a routed
 expert in the forward pass and again in its backward pass. Grouped routing gathers the hit
@@ -1310,26 +1311,59 @@ LoRA gradients with FP32 and BF16 autocast for the tested settings. CUDA parity 
 MBR leaves attention, routing and the shared experts per micro-batch. Each group dispatches its
 routed rows together, so each hit expert shares one pool lease per group in the forward and one
 in the backward. A supported deferred decoder hook also needs a lease during recompute.
-The group size and the backward switches require MBR to be enabled. With split or ordered
-backward, MBR preserves per-micro-batch expert operation shapes and accumulates LoRA gradients in
-plain L2L order. With both switches off and a group size greater than one, MBR combines expert
-operations across micro-batches and uses a grouped backward, which can change floating-point
-results. The CPU parity test checks exact losses and LoRA gradients in fp32 and under bf16
-autocast over five micro-batches, using group size 1 with both switches off and group size 3
-with each switch enabled separately.
+The group size and the backward switches require MBR to be enabled. With the native GEMM,
+split and ordered backward preserve the per-micro-batch expert operation shapes and the order of
+LoRA gradient accumulation. With both switches off, native grouping can change floating-point
+results.
+
+With `stream_expert_gemm: batch_invariant`, each expert computes its joined rows in one call
+using a fixed reduction order. The same order applies to input and routing-weight gradients.
+MBR uses split backward by default with this GEMM, and honors an explicit ordered backward
+setting. Split backward excludes deferred decoder forward hooks.
+
+With deterministic PyTorch kernels, MBR losses and LoRA gradients match per-micro-batch
+L2L using the same GEMM on the same GPU and software stack. Set
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting the process and enable
+`torch.use_deterministic_algorithms(True)` for the rest of the model.
 
 - **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
 - **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
 - **`fp8_e4m3` is closed.** The activation store has an FP8 codec, but it is lossy and its gradients are not yet checked against the accumulation baseline, so `soup train` refuses it before the model loads: `training.l2l_activation_codec='fp8_e4m3' is not available yet: the launch supports 'none'. Set it to 'none'.`
 - **Recipe and resume.** L2L writes `l2l_recipe.json` with the requested and effective k,
-  activation codec, expert and MBR settings. In an output directory used for L2L, each new checkpoint records
+  activation codec, expert GEMM, expert and MBR settings. In an output directory used for L2L, each new checkpoint records
   its own recipe or that it was saved with L2L off. Retained checkpoints keep their
   provenance when a new run updates the output recipe. Resuming an L2L checkpoint
-  requires L2L to be on with the checkpoint's effective k, codec, expert and MBR settings.
+  requires L2L to be on with the checkpoint's effective k, codec, expert GEMM, expert and MBR settings.
 - **Host RAM.** The expert pool's persistent staging counts against the RAM budget in both
   tiers. With `stream_source: auto`, staging can push the run to the NVMe disk tier.
 - **k = 1** behaves like plain streaming.
+
+#### Grouped compute for routed experts
+
+Set `training.stream_experts: {}` to opt in on a streamed SFT run with
+`training.l2l: true` and `training.stream_expert_layout: per_expert`. The pool
+leases up to four routed experts at a time, processes both projections, then
+scatters their outputs in expert order. Expert weights stay frozen. The backward
+reloads each hit expert for input and routing-weight gradients.
+
+- `grouped` uses eager GEMMs on CPU and grouped cuBLAS on Linux CUDA BF16.
+  `sequential` uses one expert at a time as a reference.
+- `triton` uses the CUDA grouped GEMM and fuses the SwiGLU activation.
+  CUDA grouped cuBLAS is Linux only and calls the cuBLAS 12 or 13 library that PyTorch
+  itself loaded (no setting names another one). It requires a PyTorch build
+  with BF16 split-K control. Grouped CUDA NF4 restore also requires Triton.
+- `fused_nf4` requires `training.quantization: 4bit`, `native_rows_from: null`,
+  and CUDA BF16. It decodes packed weights inside the GEMM and supports up to
+  512 routed rows per expert per call. The standard OLMoE projection geometry
+  uses WMMA on Linux compute capability 8.6 and native GEMM for at most 128
+  rows. Other supported 32-aligned geometries use Triton.
+
+The weight arena, live activations, and projection calls have separate byte
+ceilings under `training.stream_experts`. The call ceiling is checked against
+every routed group before its layer reads expert weights. OLMoE requires the
+grouped opt-in, and disabled router logits and two-read replay. CUDA arithmetic can differ by backend. The run records the settings in
+`l2l_recipe.json` and checks them against the source checkpoint on resume.
 
 #### L2L for DPO
 

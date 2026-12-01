@@ -487,7 +487,9 @@ def test_the_setup_reads_the_levers_and_builds_the_pool_only_under_l2l_on_per_ex
     source = Path(__file__).resolve().parent.parent / "src" / "soup_cli" / "trainer"
     text = (source / "stream_setup.py").read_text(encoding="utf-8")
     assert "l2l_experts = bool(getattr(tcfg, \"l2l\", False)) and bool(expert_layout)" in text
-    call = re.search(r"\*\*\(\s*\{\s*\"expert_pool\": True,.*?else \{\}\s*\)", text, re.S)
+    call = re.search(
+        r"\*\*\(\s*\{\s*\"expert_pool\": True,.*?\}\s*if l2l_experts\s*else \{\}\s*\)", text, re.S
+    )
     assert call is not None
     assert "if l2l_experts" in call.group(0)
     assert "two_read_experts" in call.group(0) and "grouped_expert_routes" in call.group(0)
@@ -526,7 +528,10 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
     builder = Mock(side_effect=_ReachedRuntimeBuilderError)
     monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", builder)
 
-    def setup(*, staging_bytes: int | None = None, **training: Any) -> None:
+    def setup(
+        *, staging_bytes: int | None = None, pool_bytes: int = 0, device: str = "cpu",
+        **training: Any
+    ) -> None:
         if staging_bytes is not None:
             # Synthetic header sizes, with no matching allocations. A 6 GB decoder store
             # fits 7 GB of headroom by itself. Disk staging uses two 2 GB decoder layers.
@@ -537,14 +542,15 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
             monkeypatch.setattr(layer_stream_runtime, "extras_resident_bytes", lambda _dir: 0)
             monkeypatch.setattr(layer_stream_runtime, "large_layer_store_bytes", lambda *_a: 0)
             monkeypatch.setattr(
-                stream_setup, "_expert_buffer_requirements", lambda *_a, **_k: (0, staging_bytes)
+                stream_setup, "_expert_buffer_requirements",
+                lambda *_a, **_k: (pool_bytes, staging_bytes),
             )
         cfg = load_config_from_string(
             _yaml(base=weights, stream_expert_layout="per_expert", **training)
         )
         wrapper = SFTTrainerWrapper.__new__(SFTTrainerWrapper)
         wrapper._trust_remote_code = False
-        wrapper.device = "cpu"
+        wrapper.device = device
         wrapper._setup_streaming_transformers(cfg, cfg.training)
 
     return setup, builder
@@ -664,7 +670,7 @@ def _micro_batches(count: int) -> List[Any]:
     ]
 
 
-def _build(tmp_path: Any, **levers: Any) -> Any:
+def _build(tmp_path: Any, *, device: str = "cpu", **levers: Any) -> Any:
     pytest.importorskip("peft")
     import torch
 
@@ -675,7 +681,7 @@ def _build(tmp_path: Any, **levers: Any) -> Any:
     index = _shard(tmp_path, weights, expert_layout="per_expert")
     model, runtime = build_streamed_model(
         model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
-        lora_config=_lora(), device="cpu", dtype="float32", buffers=2, pin=False, seed=3,
+        lora_config=_lora(), device=device, dtype="float32", buffers=2, pin=False, seed=3,
         **levers,
     )
     with torch.no_grad():  # integer-arithmetic adapter values: every lora_B is non-zero
