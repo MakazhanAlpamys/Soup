@@ -12,6 +12,7 @@ For contributor setup, local test selection and PR checks, see
 | Guide | Covers |
 |---|---|
 | [Training tasks & methods](training.md) | SFT, DPO/GRPO/PPO/KTO/ORPO/SimPO/IPO/BCO, tool-calling, PRM, pre-training, distillation, classification, vision/audio/TTS, unlearning, RAFT/RA-DIT, loop-hardening detectors, reward-verifier synthesis |
+| [Native MLX embeddings](training.md#native-mlx-embedding-fine-tuning) | Dense BERT Q/V LoRA, three embedding objectives, batching/evaluation and adapter-plus-base encoding |
 | [Native MLX reward-model training](training.md#native-mlx-reward-model-training) | Dense scalar reward training, scoring bundles/API, supported settings and numerical contract (#2003) |
 | [AutoDistill artifact contract](autodistill.md) | Issue #580 Milestone A schemas, immutable fingerprints, probability/replay policy, transactional resume, plan-only estimates, and threat model |
 | [PEFT, long context & efficiency](peft-and-efficiency.md) | DoRA, LoRA+, rsLoRA, VeRA, OLoRA, NEFTune, PiSSA, ReLoRA, optimizer & PEFT zoo, LLaMA Pro, GaLore, YaRN/LongLoRA, packing, curriculum, auto-tuning, depth pruning + distill-heal (`soup shrink`) |
