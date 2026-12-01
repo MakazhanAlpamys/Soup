@@ -52,4 +52,4 @@ A100 GPU clocks varied by arm under the observed policy. These are resident resu
 
 Evidence: benchmarks/evidence/resident-lora-stack-comparison-a100-2026-10-14/
 
-None of the 4 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.
+None of the 4 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -53,4 +53,4 @@ Settings, models and precision differ across cohorts. The results cover short co
 
 Evidence: benchmarks/evidence/stream-cache-placement-rtx4060ti-2026-11-04/
 
-15 of the 17 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+15 of the 17 source files listed in its `SOURCES.md` are published there. The synthetic-median table cannot be rechecked in full from this repository. The measurement code is not published with this record.

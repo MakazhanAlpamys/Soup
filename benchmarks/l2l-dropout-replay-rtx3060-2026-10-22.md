@@ -42,4 +42,4 @@ An October 21 dropout-free pilot on a separate RTX 3060 passed the windows 1, 2 
 
 Evidence: benchmarks/evidence/l2l-dropout-replay-rtx3060-2026-10-22/
 
-11 of the 13 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+11 of the 13 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

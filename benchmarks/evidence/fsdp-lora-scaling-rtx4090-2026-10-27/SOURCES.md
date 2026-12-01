@@ -4,7 +4,7 @@ Files marked `no` are not published; the size and SHA-256 name the file the reco
 
 | File | Size (bytes) | SHA-256 | Published | Notes |
 | --- | ---: | --- | --- | --- |
-| h3-acceptance-20261029.md | 7328 | 7f0bac6ed83e06098a4c9c02271dd1b5744e0f4b66353d0b6a047cdf9392de40 | yes | Supplies throughput, speedup and efficiency, sharding counts and the aggregate exact reload result. |
+| h3-acceptance-20261029.md | 7328 | 7f0bac6ed83e06098a4c9c02271dd1b5744e0f4b66353d0b6a047cdf9392de40 | no | Supplies throughput, speedup and efficiency, sharding counts and the aggregate exact reload result. |
 | fp32-summary.json | 67254 | 9e852585b83f248386ea45389d8ce7cc9b0d44828e1eb90e9b620f742a70ce1a | yes | Campaign summary with per-arm throughput and first-pair rank 0 CUDA allocation and reservation bytes. |
 | fp32-host-memory.txt | 210 | dadb39e124a21f19cbcf901dc44d2ecd1e9caba970e7cc4c46a037c7509a21da | yes | Supplies the total and allocated host memory. |
 | fp32-nvidia-smi.txt | 26642 | de137fda6010bdd7073ad0594dd8f3dfd6d1d0c348ade4e666e92ca8f6ac5251 | yes | Frozen hardware capture. Supplies the board, driver and CUDA environment. |

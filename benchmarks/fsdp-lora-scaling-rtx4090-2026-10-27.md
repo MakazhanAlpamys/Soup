@@ -51,4 +51,4 @@ All ratios are within their own cohorts. Setup, heavy probes and reload are outs
 
 Evidence: benchmarks/evidence/fsdp-lora-scaling-rtx4090-2026-10-27/
 
-10 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+9 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

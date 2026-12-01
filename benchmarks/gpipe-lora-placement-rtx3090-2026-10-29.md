@@ -50,4 +50,4 @@ The standalone recipe measures stage placement and final adapter reload. It leav
 
 Evidence: benchmarks/evidence/gpipe-lora-placement-rtx3090-2026-10-29/
 
-11 of the 12 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+11 of the 12 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

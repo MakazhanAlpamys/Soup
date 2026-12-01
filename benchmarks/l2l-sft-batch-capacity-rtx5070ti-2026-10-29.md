@@ -48,4 +48,4 @@ The October 28 overlay hosts could not establish foreign-read validity. GPU cloc
 
 Evidence: benchmarks/evidence/l2l-sft-batch-capacity-rtx5070ti-2026-10-29/
 
-14 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+14 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

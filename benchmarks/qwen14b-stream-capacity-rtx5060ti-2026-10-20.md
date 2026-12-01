@@ -63,4 +63,4 @@ The capacity table uses different formats on RAM and NVMe. It characterizes fall
 
 Evidence: benchmarks/evidence/qwen14b-stream-capacity-rtx5060ti-2026-10-20/
 
-4 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+4 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
