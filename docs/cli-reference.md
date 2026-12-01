@@ -1616,6 +1616,8 @@ Usage: `soup data split [OPTIONS] PATH`
 | `--stratify` | text |  |  | Field name for stratified splitting (preserves category distribution) |
 | `--stratify-semantic` | flag | off |  | Use semantic clustering (TF-IDF + K-Means) to perform stratified splitting without requiring a category field |
 | `--num-clusters` | integer |  |  | Number of semantic clusters to use for semantic stratified splitting (default: 5) |
+| `--by-time` | text |  |  | Split by this timestamp field: the oldest rows train, the newest rows test. Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or milliseconds; years, compact dates and date-times (20260102, 20260102120000), microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is read as seconds |
+| `--embargo-days` | float |  |  | With --by-time, drop rows closer than this to the first row of the next split |
 
 ### `soup data stats`
 

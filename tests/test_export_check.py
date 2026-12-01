@@ -138,6 +138,16 @@ class TestLoadPromptsFile:
         )
         assert load_prompts_file(str(p_file)) == ["Prompt 1", "Prompt 2"]
 
+    @pytest.mark.parametrize(
+        "name,rows",
+        [("prompts.txt", "First\nSecond\n"),
+         ("prompts.jsonl", '{"prompt":"First"}\n{"prompt":"Second"}\n')],
+    )
+    def test_load_utf8_bom_without_altering_the_first_prompt(self, tmp_path, name, rows):
+        p_file = tmp_path / name
+        p_file.write_text(rows, encoding="utf-8-sig")
+        assert load_prompts_file(str(p_file)) == ["First", "Second"]
+
     def test_load_alpaca_format(self, tmp_path):
         p_file = tmp_path / "alpaca.jsonl"
         p_file.write_text(
@@ -169,9 +179,10 @@ class TestLoadPromptsFile:
         with pytest.raises(ValueError, match="contains no prompts"):
             load_prompts_file(str(p_file))
 
-    def test_load_malformed_json_raises(self, tmp_path):
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_load_malformed_json_raises(self, tmp_path, encoding):
         p_file = tmp_path / "bad.jsonl"
-        p_file.write_text("{bad json\n", encoding="utf-8")
+        p_file.write_text("{bad json\n", encoding=encoding)
         with pytest.raises(ValueError, match=r"bad\.jsonl:1:.*invalid JSON"):
             load_prompts_file(str(p_file))
 
