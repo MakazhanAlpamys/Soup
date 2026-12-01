@@ -194,6 +194,20 @@ class ExpertGroupCompute:
         if size > self.options.activation_budget_bytes:
             raise ValueError(f"{_FIELD}.activation_budget_bytes exceeded before expert reads")
 
+    def check_act_fn(self, act_fn: Any) -> None:
+        """Refuse an activation the fused kernel does not compute, in every forward."""
+        if self.options.backend != "triton":
+            return
+        from soup_cli.utils.expert_stream import _validate_training_activation
+
+        try:
+            _validate_training_activation(act_fn)
+        except ValueError as error:
+            raise ValueError(
+                f"{_FIELD}.backend='triton' computes SiLU and requires an unmodified SiLU "
+                f"activation; got {type(act_fn).__name__}"
+            ) from error
+
     def check_call(self, rows: Sequence[int]) -> None:
         if self.packed and max(rows, default=0) > 512:
             raise ValueError(f"{_FIELD}.backend='fused_nf4' supports at most 512 rows per expert")

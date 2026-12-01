@@ -106,7 +106,7 @@ def column_major_problem(rows: int, inner: int, columns: int) -> dict:
 
 
 class GroupedGemm:
-    """Internal BF16 grouped compute for validated OLMoE geometry; forward only."""
+    """Internal BF16 grouped compute for the projection shapes given at setup; forward only."""
 
     def __init__(
         self, *, call_budget_bytes: int, native_olmoe_rows_max: int = 16,
