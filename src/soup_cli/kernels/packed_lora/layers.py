@@ -7,7 +7,7 @@
 # 0); the int8 switch and the rounding of the quantisers come from the step (``Step.int8``,
 # ``Step.rounding``) instead of module switches and environment variables; the bench
 # instrumentation and the gate-first packing option are removed.
-"""Autograd functions of a Qwen2 decoder layer over packed (unpadded) tokens, and of the head.
+"""Autograd functions of a Qwen2 / Qwen3 decoder layer over packed (unpadded) tokens and the head.
 
 Each one follows the base run's numerics (fp32 residual stream and norms, fp16 / bf16 matmuls with
 4-bit weights dequantized to the compute dtype, LoRA through compute-dtype matmuls, fp32 rotary),
