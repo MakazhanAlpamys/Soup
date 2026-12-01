@@ -1227,8 +1227,6 @@ class StreamingSetupMixin:
         if arch == "olmoe":
             if stream_experts is None:
                 raise ValueError("OLMoE streaming requires training.stream_experts")
-            if getattr(tcfg, "moe_aux_loss_coeff", None) != 0:
-                raise ValueError("training.stream_experts on OLMoE requires moe_aux_loss_coeff=0")
             if getattr(tcfg, "l2l_two_read_experts", False):
                 raise ValueError("OLMoE streaming requires training.l2l_two_read_experts=false")
         # training.stream_expert_layout, in the sharder's spelling ("" = fused).
@@ -1298,11 +1296,6 @@ class StreamingSetupMixin:
             from soup_cli.utils.expert_training import validate_expert_training
 
             validate_expert_training(stream_experts, device=str(self.device), dtype=dtype)
-            if stream_experts.backend == "fused_nf4" and not run_is_4bit:
-                raise ValueError(
-                    "training.stream_experts.backend='fused_nf4' requires "
-                    "training.quantization=4bit"
-                )
         if fp8_block is not None:
             console.print(
                 f"[dim]FP8 block-quantised base ({fp8_block[0]}x{fp8_block[1]} blocks): "
@@ -1631,13 +1624,15 @@ class StreamingSetupMixin:
 
         free_ram = free_ram_bytes()
         total_ram = total_ram_bytes()
-        if stream_experts is not None and free_ram is not None:
-            expert_host_bytes = expert_staging_bytes + (0 if on_cuda else expert_pool_bytes)
-            if expert_host_bytes >= free_ram:
-                raise ValueError("training.stream_experts exceeds available host RAM")
-            free_ram -= expert_host_bytes
+        if stream_experts is not None and not on_cuda:
+            # On CPU the arena lies in host RAM too. The staging is charged below,
+            # as for every per_expert cache.
+            if free_ram is not None:
+                if expert_staging_bytes + expert_pool_bytes >= free_ram:
+                    raise ValueError("training.stream_experts exceeds available host RAM")
+                free_ram -= expert_pool_bytes
             if total_ram is not None:
-                total_ram -= expert_host_bytes
+                total_ram -= expert_pool_bytes
         if free_ram is None:
             console.print(
                 "[yellow]psutil unavailable — cannot size the RAM tier; "
@@ -1787,9 +1782,7 @@ class StreamingSetupMixin:
         # operator has to scroll past a summary to find reads as an afterthought.
         if plan.tier == TIER_DISK:
             _validate_stream_staging_ram_fit(
-                staging_bytes=plan.staging_bytes + (
-                    expert_staging_bytes if stream_experts is None else 0
-                ),
+                staging_bytes=plan.staging_bytes + expert_staging_bytes,
                 read_ahead=read_ahead,
                 free_ram=free_ram,
                 resident_ram=embed_bytes,

@@ -1297,8 +1297,7 @@ reloads each hit expert for input and routing-weight gradients.
 The weight arena, live activations, and projection calls have separate byte
 ceilings under `training.stream_experts`. The call ceiling is checked against
 every routed group before its layer reads expert weights. OLMoE requires the
-grouped opt-in, `moe_aux_loss_coeff: 0`, and disabled router logits and two-read
-replay. CUDA arithmetic can differ by backend. The run records the settings in
+grouped opt-in, and disabled router logits and two-read replay. CUDA arithmetic can differ by backend. The run records the settings in
 `l2l_recipe.json` and checks them against the source checkpoint on resume.
 
 #### L2L for DPO

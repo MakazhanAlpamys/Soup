@@ -360,3 +360,92 @@ def test_the_hybrid_budget_adds_restored_nested_statistics():
     scratch = 2 * (2048 * 1024 // 64) * 4
     assert call_bytes(True, 128) == call_bytes(False, 128) + scratch
     assert call_bytes(True, 129) == call_bytes(False, 129)
+
+
+def test_fused_block_sizes_are_checked_before_any_division():
+    import torch
+
+    shape = (2048, 1024)
+    weight = _packed(torch, shape, nested=True, device="cpu")
+    hidden = [torch.ones((8, 1024), dtype=torch.bfloat16)]
+    with pytest.raises(ValueError, match="invalid NF4 blocksize"):
+        _validate(hidden, [replace(weight, blocksize=0)], backend="hybrid_wmma")
+
+
+def test_every_member_of_a_fused_group_has_an_integer_blocksize():
+    import torch
+
+    hidden = [torch.ones((17, 64), dtype=torch.bfloat16)] * 2
+    flat = _packed(torch, (32, 64), nested=False, device="cpu")
+    with pytest.raises(ValueError, match="invalid NF4 blocksize"):
+        _validate(hidden, [flat, replace(flat, blocksize=64.0)])
+
+
+@pytest.mark.parametrize("sizes", [(0, 256), (-1, 256), (64, -1)])
+def test_the_wmma_kernel_refuses_invalid_block_sizes(sizes):
+    import torch
+
+    from soup_cli.utils.expert_group_fused_wmma import compile_kernel
+
+    with pytest.raises(ValueError, match="invalid NF4 scale block sizes"):
+        compile_kernel(torch.bfloat16, *sizes)
+
+
+def test_a_library_status_names_the_failed_function():
+    from types import SimpleNamespace
+
+    from soup_cli.utils.expert_group_fused_wmma import check
+
+    library = SimpleNamespace(ok=lambda *args: 0, bad=lambda *args: 5)
+    check(library, "ok", 1)
+    with pytest.raises(RuntimeError, match="bad failed: 5"):
+        check(library, "bad")
+
+
+@pytest.mark.gpu(reason="the hybrid route runs WMMA and bitsandbytes on CUDA")
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_cuda_hybrid_groups_keep_order_across_both_routes(monkeypatch, nested, transpose):
+    import sys
+
+    import torch
+
+    pytest.importorskip("bitsandbytes")
+    # The gpu marker gates CUDA presence; this only checks for native BF16.
+    if torch.cuda.get_device_capability()[0] < 8 or sys.platform != "linux":
+        pytest.skip("WMMA uses Linux NVRTC and native CUDA BF16")
+    from soup_cli.utils import expert_group_fused, expert_group_gemm
+    from soup_cli.utils.expert_group_fused import fused_group_linear
+
+    policy = []
+    monkeypatch.setattr(expert_group_gemm, "require_reference_policy", lambda: policy.append(1))
+    native = []
+    route = expert_group_fused._native_small_linear
+    monkeypatch.setattr(
+        expert_group_fused, "_native_small_linear",
+        lambda x, *args: (native.append(x.shape[0]), route(x, *args)),
+    )
+    device = torch.device("cuda", torch.cuda.current_device())
+    shape = (2048, 1024)
+    weight = _packed(torch, shape, nested=nested, device=device)
+    owner = []
+    weight.packed._soup_stream_owner_check = lambda: owner.append(1)
+    columns = shape[0 if transpose else 1]
+    dense = weight.code[1:3].repeat(shape[0] * shape[1] // 2).reshape(shape).to(torch.bfloat16)
+
+    def run(*rows):
+        native.clear()
+        inputs = [torch.ones((r, columns), dtype=torch.bfloat16, device=device) for r in rows]
+        outputs = fused_group_linear(
+            inputs, [weight] * len(rows), transpose=transpose, call_budget_bytes=2**30,
+            backend="hybrid_wmma",
+        )
+        for states, output in zip(inputs, outputs):
+            assert torch.equal(output, states @ (dense if transpose else dense.T))
+        return list(native)
+
+    assert run(128, 129, 0) == [128]
+    assert run(16, 8) == [16, 8]
+    assert run(200) == []
+    assert run(0) == []
+    assert (len(policy), len(owner)) == (4, 7)

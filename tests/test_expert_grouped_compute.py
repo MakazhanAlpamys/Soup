@@ -4,7 +4,15 @@ from __future__ import annotations
 
 import pytest
 
-from tests.test_l2l_moe import _assert_same, _build, _l2l, _micro_batches, _yaml
+from tests.test_l2l_moe import (
+    _assert_same,
+    _build,
+    _l2l,
+    _micro_batches,
+    _ReachedRuntimeBuilderError,
+    _yaml,
+    expert_setup,  # noqa: F401 - the streamed setup fixture
+)
 
 
 def _config(**training):
@@ -205,21 +213,10 @@ def test_budget_refusal_precedes_any_group_read(tmp_path):
         runtime.close()
 
 
-def test_olmoe_fused_checkpoint_uses_the_same_l2l_pool(tmp_path):
+def _tiny_olmoe(tmp_path):
     import torch
-
-    pytest.importorskip("peft")
-    from peft import LoraConfig, TaskType
     from safetensors.torch import save_file
     from transformers import OlmoeConfig, OlmoeForCausalLM
-
-    from soup_cli.config.schema import ExpertStreamConfig
-    from soup_cli.utils.layer_shard import (
-        _discover_safetensors,
-        estimate_shard_cache_bytes,
-        shard_checkpoint,
-    )
-    from soup_cli.utils.layer_stream_runtime import build_streamed_model
 
     torch.manual_seed(11)
     base = OlmoeForCausalLM(OlmoeConfig(
@@ -231,6 +228,39 @@ def test_olmoe_fused_checkpoint_uses_the_same_l2l_pool(tmp_path):
     weights.mkdir()
     base.config.save_pretrained(weights)
     save_file(base.state_dict(), str(weights / "model.safetensors"))
+    return weights, base
+
+
+def test_an_olmoe_config_reaches_the_streamed_runtime(
+    expert_setup, monkeypatch, tmp_path  # noqa: F811
+):
+    from soup_cli.utils import kimi_k2, spectrum_scan
+
+    setup, builder = expert_setup
+    root = tmp_path / "olmoe"
+    root.mkdir()
+    weights, model = _tiny_olmoe(root)
+    monkeypatch.setattr(kimi_k2, "load_stream_model_config", lambda *_a, **_k: model.config)
+    monkeypatch.setattr(spectrum_scan, "resolve_model_weights", lambda *_a, **_k: str(weights))
+    with pytest.raises(_ReachedRuntimeBuilderError):
+        lora = {"r": 4, "alpha": 8, "dropout": 0.0, "target_modules": ["q_proj", "v_proj"]}
+        setup(l2l=True, stream_experts={}, lora=lora)
+    assert builder.call_args.kwargs["stream_experts"].backend == "grouped"
+
+
+def test_olmoe_fused_checkpoint_uses_the_same_l2l_pool(tmp_path):
+    pytest.importorskip("peft")
+    from peft import LoraConfig, TaskType
+
+    from soup_cli.config.schema import ExpertStreamConfig
+    from soup_cli.utils.layer_shard import (
+        _discover_safetensors,
+        estimate_shard_cache_bytes,
+        shard_checkpoint,
+    )
+    from soup_cli.utils.layer_stream_runtime import build_streamed_model
+
+    weights, _ = _tiny_olmoe(tmp_path)
     shard_dir = str(tmp_path / "shards")
     cache = dict(dtype="float32", arch="olmoe", expert_layout="per_expert")
     estimate = estimate_shard_cache_bytes(_discover_safetensors(str(weights)), **cache)
@@ -465,3 +495,222 @@ def test_a_failed_group_lease_waits_in_full_and_closes_the_file(tmp_path, monkey
     assert reader._handle is None
     pool.close()
     reader.close()
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({}, "OLMoE streaming requires training.stream_experts"),
+        (
+            {"stream_experts": {}, "l2l_two_read_experts": True},
+            "OLMoE streaming requires training.l2l_two_read_experts=false",
+        ),
+    ],
+)
+def test_olmoe_setup_names_the_missing_setting(
+    expert_setup, monkeypatch, settings, message  # noqa: F811
+):
+    from types import SimpleNamespace
+
+    from soup_cli.utils import kimi_k2
+
+    setup, builder = expert_setup
+    monkeypatch.setattr(
+        kimi_k2, "load_stream_model_config", lambda *_a, **_k: SimpleNamespace(model_type="olmoe")
+    )
+    with pytest.raises(ValueError, match=message):
+        setup(l2l=True, **settings)
+    builder.assert_not_called()
+
+
+def test_the_setup_checks_the_backend_before_the_runtime_is_built(expert_setup):  # noqa: F811
+    setup, builder = expert_setup
+    with pytest.raises(ValueError, match="backend='triton' requires CUDA BF16"):
+        setup(l2l=True, stream_experts={
+            "backend": "triton", "cublas_library": "/opt/libcublas.so.12",
+        })
+    builder.assert_not_called()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_the_setup_reserves_the_memory_of_the_grouped_plan(tmp_path, monkeypatch, grouped):
+    from soup_cli.trainer.stream_setup import _expert_buffer_requirements
+    from soup_cli.utils import expert_training
+    from tests.test_expert_stream import _shard, _tiny_deepseek_v3
+
+    weights, _ = _tiny_deepseek_v3(tmp_path)
+    index = _shard(tmp_path, weights, expert_layout="per_expert")
+    monkeypatch.setattr(
+        expert_training, "expert_training_reservations", lambda *_a, **_k: (11, 13)
+    )
+    options = object() if grouped else None
+    reserved = _expert_buffer_requirements(
+        str(tmp_path / "shards"), index, device="cpu", stream_experts=options
+    )
+    assert (reserved == (11, 13)) is grouped
+
+
+# The fixture has a 6 GB decoder store, 10 GB of free RAM and 100 GB of physical RAM.
+# A run stays in RAM while 70% of the free RAM, minus the staging, holds the store.
+@pytest.mark.parametrize(
+    ("pool_bytes", "tier"), [(0, "ram"), (400_000_000, "ram"), (1_000_000_000, "disk")]
+)
+def test_the_cpu_arena_is_charged_to_free_ram_once(
+    expert_setup, pool_bytes, tier  # noqa: F811
+):
+    setup, builder = expert_setup
+    with pytest.raises(_ReachedRuntimeBuilderError):
+        setup(
+            l2l=True, stream_source="auto", staging_bytes=500_000_000, pool_bytes=pool_bytes,
+            stream_experts={},
+        )
+    assert builder.call_args.kwargs["tier"] == tier
+    assert builder.call_args.kwargs["stream_experts"].backend == "grouped"
+
+
+@pytest.mark.parametrize(("pool_bytes", "fits"), [(9_499_999_999, True), (9_500_000_000, False)])
+def test_the_arena_and_staging_stay_below_free_ram(
+    expert_setup, pool_bytes, fits  # noqa: F811
+):
+    setup, builder = expert_setup
+    with pytest.raises((ValueError, RuntimeError)) as caught:
+        setup(
+            l2l=True, stream_source="auto", staging_bytes=500_000_000, pool_bytes=pool_bytes,
+            stream_experts={},
+        )
+    refused = "training.stream_experts exceeds available host RAM" in str(caught.value)
+    assert refused is not fits
+    builder.assert_not_called()
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_the_cpu_arena_is_charged_to_physical_ram(
+    expert_setup, monkeypatch, known  # noqa: F811
+):
+    from soup_cli.utils import layer_stream
+
+    setup, builder = expert_setup
+    monkeypatch.setattr(layer_stream, "free_ram_bytes", lambda: 50_000_000_000)
+    monkeypatch.setattr(
+        layer_stream, "total_ram_bytes", lambda: 14_000_000_000 if known else None
+    )
+    with pytest.raises((ValueError, _ReachedRuntimeBuilderError)) as caught:
+        setup(
+            l2l=True, stream_source="ram", staging_bytes=1_000_000_000,
+            pool_bytes=2_000_000_000, stream_experts={},
+        )
+    # 7 GB is below 55% of 14 GB (7.7) and above 55% of the 12 GB the arena leaves (6.6)
+    assert ("exceeds 55% of physical RAM (12.0 GB)" in str(caught.value)) is known
+    assert builder.called is not known
+
+
+def test_the_setup_without_a_ram_probe_leaves_the_free_figure_alone(
+    expert_setup, monkeypatch  # noqa: F811
+):
+    from soup_cli.utils import layer_stream
+
+    setup, builder = expert_setup
+    monkeypatch.setattr(layer_stream, "free_ram_bytes", lambda: None)
+    with pytest.raises(_ReachedRuntimeBuilderError):
+        setup(
+            l2l=True, staging_bytes=500_000_000, pool_bytes=400_000_000, stream_experts={},
+        )
+    builder.assert_called_once()
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_the_trainer_hands_the_item_tensor_to_a_grouped_step_only(monkeypatch, grouped):
+    import contextlib
+    from types import SimpleNamespace
+
+    import torch
+
+    from soup_cli.trainer import l2l_trainer
+
+    class _StepError(Exception):
+        pass
+
+    seen = []
+
+    def run_window(state, model, ids, labels, n_items, device, scaler=None):
+        seen.append(n_items)
+        raise _StepError
+
+    monkeypatch.setattr(l2l_trainer, "run_window", run_window)
+    trainer = l2l_trainer.make_l2l_trainer_class(type("Base", (), {}))()
+    trainer.args = SimpleNamespace(device="cpu", neftune_noise_alpha=None)
+    trainer.accelerator = SimpleNamespace(autocast=contextlib.nullcontext)
+    pool = SimpleNamespace(group_compute=object() if grouped else None)
+    trainer._soup_l2l = SimpleNamespace(
+        runtime=SimpleNamespace(device="cpu", expert_pool=pool), window=[{}], position=0,
+        has_dropout=False, loss=SimpleNamespace(
+            divisor=lambda *_a, **_k: 1, read_window=lambda *_a, **_k: ([], [])
+        ),
+    )
+    supplied = torch.tensor(13)
+    with pytest.raises(_StepError):
+        trainer.training_step(torch.nn.Identity(), {}, supplied)
+    assert (seen[0] is supplied) is grouped
+    assert int(seen[0]) == 13
+    trainer._soup_l2l.window, trainer._soup_l2l.position = [{}], 0
+    with pytest.raises(_StepError):
+        trainer.training_step(torch.nn.Identity(), {}, None)
+    assert seen[1] is None
+
+
+@pytest.mark.parametrize(
+    ("settings", "message"),
+    [
+        ({"stream_expert_gemm": "batch_invariant"}, "training.stream_expert_gemm='native'"),
+        (
+            {"stream_experts": {"backend": "fused_nf4", "native_rows_from": None}},
+            "backend='fused_nf4' requires training.quantization=4bit",
+        ),
+        ({"task": "dpo"}, "training.stream_experts requires task='sft'"),
+    ],
+)
+def test_grouped_experts_refuses_an_unsupported_combination(settings, message):
+    fields = {"l2l": True, "stream_expert_layout": "per_expert", "stream_experts": {}}
+    if settings.get("stream_expert_gemm"):
+        fields["l2l_route_preserving_mbr"] = True
+    with pytest.raises(ValueError) as caught:
+        _config(**{**fields, **settings})
+    assert message in str(caught.value)
+
+
+@pytest.mark.parametrize("field", [
+    "group_width", "weight_budget_bytes", "activation_budget_bytes", "call_budget_bytes",
+    "native_rows_max", "native_rows_from",
+])
+@pytest.mark.parametrize("value", [128.0, "128"])
+def test_grouped_experts_names_a_field_that_is_not_an_integer(field, value):
+    from soup_cli.config.schema import ExpertStreamConfig
+
+    with pytest.raises(ValueError, match=f"stream_experts.{field} must be an integer"):
+        ExpertStreamConfig(**{field: value})
+
+
+@pytest.mark.parametrize("row_policy", [
+    {}, {"native_rows_max": 16, "native_rows_from": None}, {"native_rows_from": 481},
+])
+def test_packed_experts_have_one_row_policy(row_policy):
+    from soup_cli.config.schema import ExpertStreamConfig
+
+    assert ExpertStreamConfig(backend="fused_nf4", native_rows_from=None).native_rows_max == 128
+    with pytest.raises(ValueError, match="uses native_rows_max=128 and requires"):
+        ExpertStreamConfig(backend="fused_nf4", **row_policy)
+
+
+@pytest.mark.parametrize("grouped", [False, True])
+def test_a_cpu_run_with_grouped_experts_keeps_the_trainer_on_the_cpu(
+    tmp_path, monkeypatch, grouped
+):
+    from soup_cli.config.schema import ExpertStreamConfig
+    from tests.test_issue341_seed_and_fullft import _wrapper
+
+    pytest.importorskip("peft")
+    wrapper, dataset = _wrapper(tmp_path, monkeypatch)
+    if grouped:
+        wrapper.config.training.stream_experts = ExpertStreamConfig()
+    wrapper.setup(dataset)
+    assert wrapper.trainer.args.use_cpu is grouped

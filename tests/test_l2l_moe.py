@@ -528,7 +528,9 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
     builder = Mock(side_effect=_ReachedRuntimeBuilderError)
     monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", builder)
 
-    def setup(*, staging_bytes: int | None = None, **training: Any) -> None:
+    def setup(
+        *, staging_bytes: int | None = None, pool_bytes: int = 0, **training: Any
+    ) -> None:
         if staging_bytes is not None:
             # Synthetic header sizes, with no matching allocations. A 6 GB decoder store
             # fits 7 GB of headroom by itself. Disk staging uses two 2 GB decoder layers.
@@ -539,7 +541,8 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
             monkeypatch.setattr(layer_stream_runtime, "extras_resident_bytes", lambda _dir: 0)
             monkeypatch.setattr(layer_stream_runtime, "large_layer_store_bytes", lambda *_a: 0)
             monkeypatch.setattr(
-                stream_setup, "_expert_buffer_requirements", lambda *_a, **_k: (0, staging_bytes)
+                stream_setup, "_expert_buffer_requirements",
+                lambda *_a, **_k: (pool_bytes, staging_bytes),
             )
         cfg = load_config_from_string(
             _yaml(base=weights, stream_expert_layout="per_expert", **training)
