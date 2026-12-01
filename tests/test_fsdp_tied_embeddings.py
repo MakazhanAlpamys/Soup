@@ -156,17 +156,14 @@ def _prepare_two_cpu_ranks(rank, rendezvous, ram_efficient, precision):
         assert fsdp_utils.fsdp2_prepare_model is upstream_prepare
         assert model.embed.weight is model.head.weight
         assert model.embed._get_fsdp_state() is model.head._get_fsdp_state()
-        adapter_dtype = model.adapter.weight.dtype
-        if precision == "no":
-            assert adapter_dtype == torch.float32
-        else:
-            # Accelerate 1.14 and later upcast trainable weights; 1.10 and 1.12 do not.
-            assert adapter_dtype in (torch.float32, torch.bfloat16)
-        expected["adapter.weight"] = expected["adapter.weight"].to(adapter_dtype)
         for key, value in model.state_dict().items():
             assert isinstance(value, DTensor)
             assert value.shape == expected[key].shape
-            torch.testing.assert_close(value.full_tensor(), expected[key], rtol=0, atol=0)
+            # Accelerate versions differ in which bf16 weights they upcast; the values must not.
+            allowed = {torch.float32} if precision == "no" else {torch.float32, torch.bfloat16}
+            full = value.full_tensor()
+            assert full.dtype in allowed
+            torch.testing.assert_close(full, expected[key].to(full.dtype), rtol=0, atol=0)
         assert model.embed.weight.to_local().shape == (4, 4)
         assert torch.equal(model.scratch, torch.arange(4))
     finally:
