@@ -395,13 +395,13 @@ class AsyncDiskSource:
 
         if type(ram_cache_bytes) is not int or ram_cache_bytes < 0:
             raise ValueError("ram_cache_bytes must be a non-negative integer byte ceiling")
-        self._cache = {}
-        self._cache_arenas = []
-        self._cache_borrowed = set()
-        self._cache_events = {}
-        self._resident = frozenset()
+        self._cache: Dict[int, Dict[str, Any]] = {}
+        self._cache_arenas: List[Any] = []
+        self._cache_borrowed: set[int] = set()
+        self._cache_events: Dict[Any, Any] = {}
+        self._resident: frozenset[int] = frozenset()
         self._cache_config_lock = threading.Lock()
-        self._cache_stats = {
+        self._cache_stats: Dict[str, Any] = {
             "requested_bytes": ram_cache_bytes, "indices": [], "allocated_bytes": 0,
             "payload_bytes": 0, "preload_seconds": 0.0, "tensor_hits": 0,
         }
@@ -733,7 +733,7 @@ class AsyncDiskSource:
                 else "no repeated layer fits the safe allocation budget"
             )
             return
-        staging_pinned_bytes = self.pinned_bytes
+        staging_pinned_bytes: int = self.pinned_bytes
         try:
             arenas, regions = self._allocate_staging([self._plans[idx].span for idx in indices])
         except (RuntimeError, MemoryError) as error:
@@ -742,7 +742,7 @@ class AsyncDiskSource:
                 "or set training.stream_pin=false if page-locking is unavailable"
             ) from error
         finally:
-            self.pinned_bytes = staging_pinned_bytes
+            self.pinned_bytes: int = staging_pinned_bytes
         self._cache_arenas = arenas
         allocated = sum(arena.numel() * arena.element_size() for arena in arenas)
         if allocated > budget:
