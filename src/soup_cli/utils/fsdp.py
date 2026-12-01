@@ -87,12 +87,15 @@ def prepare_fsdp2_tied_embeddings(trainer: Any) -> bool:
     RAM-efficient loading must capture the full weights before joint placement.
     In that mode install an instance-local preparation hook at Accelerate's
     post-capture auto-wrap boundary; other modes keep the measured eager path.
-    Two-rank CPU runs with the hook forced off fail on Accelerate 1.10, 1.12 and
-    1.14 and pass on 1.15 and 1.16.
+    Two-rank CPU runs without this placement fail on Accelerate 1.10 and 1.14 in
+    both modes and pass on 1.15 and 1.16, which place the pair themselves. So it
+    runs below 1.15 only; a newer or unreadable version is left alone.
     """
     accelerator = getattr(trainer, "accelerator", None)
     plugin = getattr(getattr(accelerator, "state", None), "fsdp_plugin", None)
     if getattr(plugin, "fsdp_version", None) != 2:
+        return False
+    if not _accelerate_needs_joint_placement():
         return False
     if getattr(accelerator, "_soup_fsdp2_tied_embeddings", False):
         return False
@@ -107,6 +110,17 @@ def prepare_fsdp2_tied_embeddings(trainer: Any) -> bool:
             return False
         return True
     return _shard_fsdp2_tied_embeddings(accelerator, model)
+
+
+def _accelerate_needs_joint_placement() -> bool:
+    """True below Accelerate 1.15; False on 1.15, newer and unreadable versions."""
+    try:
+        import accelerate
+
+        major, minor = accelerate.__version__.split(".")[:2]
+        return (int(major), int(minor)) < (1, 15)
+    except (ImportError, AttributeError, ValueError):
+        return False
 
 
 def _has_frozen_tied_embeddings(model: Any) -> bool:

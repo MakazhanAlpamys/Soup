@@ -1,8 +1,49 @@
 """The real Torch 2.13 failure requires joint placement, not two shard counts."""
 
+import os
+import sys
+import traceback
 from types import SimpleNamespace
 
 import pytest
+
+
+@pytest.fixture(autouse=True)
+def _old_accelerate(request, monkeypatch):
+    """Run the placement itself; tests marked ``any_accelerate`` use the installed version."""
+    if "any_accelerate" not in request.fixturenames:
+        from soup_cli.utils import fsdp
+
+        monkeypatch.setattr(fsdp, "_accelerate_needs_joint_placement", lambda: True)
+
+
+@pytest.fixture
+def any_accelerate():
+    """Opt out of ``_old_accelerate``."""
+
+
+@pytest.mark.parametrize(("version", "needed"), [
+    ("1.10.0", True), ("1.14.0", True), ("1.14.1.dev0", True), ("1.15.0", False),
+    ("1.16.0", False), ("1.15.0.dev0", False), ("2.0.0", False), ("0.34.2", True),
+    ("unknown", False), ("1", False), ("x.y.z", False),
+])
+def test_only_accelerate_below_1_15_gets_the_placement(
+    any_accelerate, monkeypatch, version, needed,
+):
+    accelerate = pytest.importorskip("accelerate")
+    from soup_cli.utils import fsdp
+
+    monkeypatch.setattr(accelerate, "__version__", version)
+    placed = []
+    monkeypatch.setattr(
+        fsdp, "_shard_fsdp2_tied_embeddings", lambda *args: placed.append(args) or True
+    )
+    _, _, model = _tied_model()
+    plugin = SimpleNamespace(fsdp_version=2)
+    accelerator = SimpleNamespace(state=SimpleNamespace(fsdp_plugin=plugin))
+    trainer = SimpleNamespace(model=model, accelerator=accelerator)
+    assert fsdp.prepare_fsdp2_tied_embeddings(trainer) is needed
+    assert bool(placed) is needed
 
 
 def test_frozen_tied_embedding_and_head_are_placed_in_one_fsdp2_group(monkeypatch):
@@ -55,6 +96,19 @@ def test_non_distributed_trainer_is_a_noop():
     assert not prepare_fsdp2_tied_embeddings(SimpleNamespace())
 
 
+def _run_and_leave(rank, *args):
+    """Run one rank and end the process without interpreter finalization (#3539, #3561)."""
+    code = 0
+    try:
+        _prepare_two_cpu_ranks(rank, *args)
+    except BaseException:
+        traceback.print_exc()
+        code = 1
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(code)
+
+
 def _prepare_two_cpu_ranks(rank, rendezvous, ram_efficient, precision):
     """Exercise real FSDP2 DTensors and Accelerate full-state broadcast/load."""
     from types import MethodType
@@ -70,7 +124,10 @@ def _prepare_two_cpu_ranks(rank, rendezvous, ram_efficient, precision):
     from torch.distributed.fsdp import FSDPModule
     from torch.distributed.tensor import DTensor
 
-    from soup_cli.utils.fsdp import prepare_fsdp2_tied_embeddings
+    from soup_cli.utils.fsdp import (
+        _accelerate_needs_joint_placement,
+        prepare_fsdp2_tied_embeddings,
+    )
 
     class TiedModel(torch.nn.Module):
         def __init__(self):
@@ -143,7 +200,9 @@ def _prepare_two_cpu_ranks(rank, rendezvous, ram_efficient, precision):
 
         with patch.object(fsdp_utils, "fsdp2_load_full_state_dict", checked_load):
             trainer = SimpleNamespace(model=model, accelerator=accelerator)
-            assert prepare_fsdp2_tied_embeddings(trainer)
+            # From Accelerate 1.15 on, the same end state must come without this placement.
+            needed = _accelerate_needs_joint_placement()
+            assert prepare_fsdp2_tied_embeddings(trainer) is needed
             if ram_efficient:
                 assert not isinstance(model.embed.weight, DTensor)
                 assert not prepare_fsdp2_tied_embeddings(trainer)  # idempotent installation
@@ -205,7 +264,7 @@ def test_real_two_rank_preparation_preserves_full_weights(tmp_path, ram_efficien
         pytest.skip("two-CPU-rank setup regression requires Torch distributed/Gloo")
     _skip_without_internals()
     rendezvous = (tmp_path / "rendezvous").as_uri()
-    context = mp.spawn(_prepare_two_cpu_ranks, (rendezvous, ram_efficient, precision),
+    context = mp.spawn(_run_and_leave, (rendezvous, ram_efficient, precision),
                        nprocs=2, join=False)
     deadline = time.monotonic() + 90
     try:
