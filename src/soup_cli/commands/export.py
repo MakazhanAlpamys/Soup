@@ -91,7 +91,8 @@ def export(
         help=(
             "ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, "
             "3=unusable validation. Other export option conflicts also use 2; "
-            "inspect the diagnostic."
+            "inspect the diagnostic. Validation loads the source model on CPU in float32 "
+            "(about 4 bytes per parameter for weights alone)."
         ),
     ),
     prompts: Optional[str] = typer.Option(

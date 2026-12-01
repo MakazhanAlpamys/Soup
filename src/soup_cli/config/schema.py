@@ -3224,6 +3224,16 @@ class TrainingConfig(BaseModel):
             )
         return v
 
+    @field_validator("frozen_prefix_cache", mode="before")
+    @classmethod
+    def _validate_frozen_prefix_cache_is_bool(cls, v):
+        """A boolean switch: an int or a string is a typo, not a setting."""
+        if not isinstance(v, bool):
+            raise ValueError(
+                f"training.frozen_prefix_cache must be bool, got {type(v).__name__}"
+            )
+        return v
+
     @field_validator("distill_checkpoint", mode="before")
     @classmethod
     def _validate_distill_checkpoint(cls, v):
@@ -3673,7 +3683,10 @@ class TrainingConfig(BaseModel):
         description=(
             "Enable Cut Cross-Entropy (CCE) for large-vocab models. "
             "Saves 8-24GB VRAM on Llama 3.1 128k vocab. Requires cut_cross_entropy. "
-            "Mutually exclusive with Unsloth/MLX backends."
+            "Mutually exclusive with Unsloth/MLX backends. Under stream_layers "
+            "(task='sft' only, not with l2l, raft or stream_loss_chunk) the kernel "
+            "computes the loss from the hidden states and the streamed output head; "
+            "no logits are returned, so the rewind log is off for the run."
         ),
     )
     # v0.28.0 — reserved compatibility field; the implementation never applied
@@ -3962,6 +3975,18 @@ class TrainingConfig(BaseModel):
             "Freeze this fraction of layers (0.75 = freeze 75% from bottom). "
             "Applied by tasks sft and tts on the text path with backend "
             "transformers and no layer streaming, or native MLX text SFT with lora.r=0."
+        ),
+    )
+    frozen_prefix_cache: bool = Field(
+        default=False,
+        description=(
+            "Cache the output of the frozen bottom layers on disk and reuse it in "
+            "later epochs instead of running those layers again. Needs "
+            "training.freeze_layers or training.freeze_ratio with LoRA on the layers "
+            "above them, and task sft + backend transformers on a resident text "
+            "model (no layer streaming); Mistral and OLMoE decoders only. The "
+            "entries are written under the output directory and take disk space "
+            "in proportion to the training set."
         ),
     )
     # v0.71.23 #266 — Spectrum targeted training: full FT of selected params
@@ -4381,7 +4406,8 @@ class TrainingConfig(BaseModel):
             "outputs.logits on a labelled forward, and equality to the last "
             "bit with an unchunked step: the per-token terms are the same, the "
             "order of the final sum is not. task='sft' only; refused beside "
-            "use_cut_ce."
+            "use_cut_ce. With training.l2l the L2L window's head runs the same "
+            "chunked loss."
         ),
     )
 
@@ -4776,6 +4802,12 @@ class TrainingConfig(BaseModel):
                 "training.prefix_tree cannot be combined with training.stream_loss_chunk "
                 "yet: the chunked loss has not been checked on prefix-tree rows. "
                 "Remove one of the two."
+            )
+        if self.stream_layers and self.use_cut_ce:
+            raise ValueError(
+                "training.prefix_tree cannot be combined with training.use_cut_ce under "
+                "training.stream_layers yet: the streamed Cut Cross-Entropy loss has not "
+                "been checked on prefix-tree rows. Remove one of the two."
             )
         if self.neftune_alpha is not None:
             raise ValueError(
@@ -8274,14 +8306,12 @@ class SoupConfig(BaseModel):
                 "training.stream_loss_chunk."
             )
         if tcfg.stream_loss_chunk is not None and tcfg.use_cut_ce:
-            # #1693 — two mechanisms over the same loss. Checked before the
-            # refusal of use_cut_ce under streaming (#2023), so that the
-            # message names both fields.
+            # #1693 — two mechanisms over the same loss; the message names both
+            # fields.
             raise ValueError(
                 "training.stream_loss_chunk and training.use_cut_ce cannot be "
                 "combined: each replaces how the loss over the logits is "
-                "computed. Keep stream_loss_chunk and set use_cut_ce=false; "
-                "streaming refuses use_cut_ce on its own."
+                "computed. Keep stream_loss_chunk and set use_cut_ce=false."
             )
         if self.backend != "transformers":
             raise ValueError(
@@ -8377,12 +8407,29 @@ class SoupConfig(BaseModel):
                 f"is on the meta device under streaming."
             )
         if tcfg.use_cut_ce:
-            raise ValueError(
-                "training.stream_layers cannot be combined with training.use_cut_ce: "
-                "the streamed setup never installs the resident Cut Cross-Entropy patch. "
-                "Set use_cut_ce=false to stream with the conservative logits budget, "
-                "or disable stream_layers to use resident CCE."
-            )
+            # Cut Cross-Entropy under streaming runs through the same hook as
+            # stream_loss_chunk (utils/stream_loss_chunk.py), not the resident patch.
+            if stream_task != "sft":
+                raise ValueError(
+                    f"training.use_cut_ce with training.stream_layers supports task='sft' "
+                    f"only; got task={stream_task!r}. A preference loss reduces the logits "
+                    f"to per-token log-probs instead of a cross-entropy, which the kernel "
+                    f"does not compute. Set use_cut_ce=false or use task='sft'."
+                )
+            if self.data.format == "raft":
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers cannot be combined with "
+                    "data.format='raft': the RAFT loss weights every token and is computed "
+                    "from the full logits, which the kernel does not return. Set "
+                    "use_cut_ce=false."
+                )
+            if tcfg.l2l:
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers cannot be combined with "
+                    "training.l2l: the L2L window computes its own head and loss, and the "
+                    "kernel is not wired into it. Set use_cut_ce=false (training."
+                    "stream_loss_chunk bounds the logits under l2l)."
+                )
         conflicts = []
         if tcfg.unfrozen_parameters:
             conflicts.append("unfrozen_parameters")
@@ -8522,15 +8569,13 @@ class SoupConfig(BaseModel):
             for name, is_set in (
                 ("data.format='raft'", self.data.format == "raft"),
                 ("training.prefix_tree", bool(tcfg.prefix_tree)),
-                ("training.stream_loss_chunk", tcfg.stream_loss_chunk is not None),
             )
             if is_set
         ]
         if own_trainer:
             raise ValueError(
                 f"training.l2l cannot be combined with {' / '.join(own_trainer)}: each "
-                "builds its own trainer or replaces how the loss is computed (the L2L loss "
-                "bypasses the chunked-loss hook), so L2L would skip it. "
+                "builds its own trainer, so L2L would skip it. "
                 "Remove one of the two."
             )
         return self
@@ -10566,6 +10611,75 @@ class SoupConfig(BaseModel):
                 "the vision and audio setup paths load through transformers and "
                 f"do not use Unsloth; got modality={self.modality!r}. "
                 "Use backend: transformers for multimodal SFT."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_frozen_prefix_cache(self) -> "SoupConfig":
+        """``training.frozen_prefix_cache`` runs only where its frozen prefix is real.
+
+        The cache holds the output of the bottom layers, so it needs a freeze
+        plan to say where they end, a LoRA adapter (not full fine-tuning) to keep
+        them frozen, and a forward pass that nothing else rewrites. The backend,
+        modality and layer-streaming gates are not repeated here:
+        :meth:`_validate_freeze_is_applied` refuses a freeze plan on those paths
+        first, and that refusal is the one a user sees.
+        """
+        tcfg = self.training
+        if not tcfg.frozen_prefix_cache:
+            return self
+        if self.task != "sft":
+            raise ValueError(
+                "training.frozen_prefix_cache requires task='sft'; "
+                f"got task={self.task!r}."
+            )
+        if tcfg.freeze_layers is None and tcfg.freeze_ratio is None:
+            raise ValueError(
+                "training.frozen_prefix_cache requires training.freeze_layers or "
+                "training.freeze_ratio: the cache holds the output of the frozen "
+                "bottom layers, so it needs to know where they end."
+            )
+        if tcfg.lora.r < 1:
+            raise ValueError(
+                "training.frozen_prefix_cache requires training.lora.r >= 1: full "
+                "fine-tuning (r=0) trains the embeddings and every layer, so no "
+                "prefix stays frozen."
+            )
+        if tcfg.packing or tcfg.multipack:
+            raise ValueError(
+                "training.frozen_prefix_cache does not support training.packing or "
+                "training.multipack: a packed batch differs every epoch."
+            )
+        if tcfg.gradient_checkpointing is not False:
+            raise ValueError(
+                "training.frozen_prefix_cache requires training.gradient_checkpointing=false."
+            )
+        if tcfg.neftune_alpha is not None:
+            raise ValueError(
+                "training.frozen_prefix_cache cannot be combined with "
+                "training.neftune_alpha: NEFTune adds fresh noise to the embeddings "
+                "on every step, so the cache would keep the first epoch's noise for "
+                "all later epochs. Remove one of them."
+            )
+        if tcfg.batch_size != 1 and not (
+            tcfg.curriculum and tcfg.curriculum_metric == "length"
+        ):
+            raise ValueError(
+                "training.frozen_prefix_cache with training.batch_size above 1 (or "
+                "'auto') needs a fixed data order: the cache is keyed per batch, and "
+                "a shuffled order makes every batch new, so it would only write. Set "
+                "training.batch_size: 1, or turn on training.curriculum with "
+                "training.curriculum_metric: length, which reads the rows in a fixed "
+                "order."
+            )
+        if tcfg.lora.use_vera:
+            raise ValueError(
+                "training.frozen_prefix_cache does not support training.lora.use_vera."
+            )
+        if tcfg.lora.target_parameters is not None:
+            raise ValueError(
+                "training.frozen_prefix_cache does not support "
+                "training.lora.target_parameters."
             )
         return self
 
