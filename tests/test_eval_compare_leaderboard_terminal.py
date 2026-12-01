@@ -82,6 +82,17 @@ def test_leaderboard_keeps_shortened_path_and_literal_text(tracker):
     assert "1 nested/model-:rocket:[red]name 0.7500 0.7500" in lines
 
 
+def test_leaderboard_rejects_unknown_output_format(tracker):
+    tracker.save_eval_result("model", "bench", 0.75, {})
+
+    result = runner.invoke(app, ["eval", "leaderboard", "--format", "jsno"])
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert result.stdout == ""
+    diagnostic = " ".join(strip_ansi(result.stderr).split())
+    assert "Invalid value for --format: Choose table, json, or csv." in diagnostic
+
+
 @pytest.mark.parametrize("value,shown", SPELLINGS)
 @pytest.mark.parametrize("ambiguous", [False, True], ids=["missing", "ambiguous"])
 def test_compare_run_lookup_refusals_show_typed_id(tracker, value, shown, ambiguous):
