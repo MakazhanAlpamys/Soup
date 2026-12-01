@@ -198,21 +198,23 @@ class ModelEvaluator(Protocol):
 
 
 class FunctionModelEvaluator:
-    """Adapts a simple callable or stub generator into a ModelEvaluator."""
+    """Adapts a text or token-aware callable into a ModelEvaluator."""
 
     def __init__(
         self,
-        gen_fn: Callable[[str], str],
+        gen_fn: Callable[[str], str | GenerationOutput],
         nll_fn: Optional[Callable[[list[str]], float]] = None,
     ) -> None:
         self._gen_fn = gen_fn
         self._nll_fn = nll_fn
 
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:  # noqa: ARG002
-        out_text = self._gen_fn(prompt)
+        output = self._gen_fn(prompt)
+        if isinstance(output, GenerationOutput):
+            return output
         # Approximate tokens via utf-8 bytes for synthetic / stub functions without a tokenizer
-        token_ids = list(out_text.encode("utf-8"))
-        return GenerationOutput(text=out_text, token_ids=token_ids)
+        token_ids = list(output.encode("utf-8"))
+        return GenerationOutput(text=output, token_ids=token_ids)
 
     def compute_nll(self, texts: list[str]) -> float:
         if self._nll_fn is not None:
@@ -230,9 +232,9 @@ def _coerce_evaluator(
         return evaluator_or_callable  # type: ignore[return-value]
 
     # It's a callable
-    def _adapted(prompt: str) -> str:
+    def _adapted(prompt: str) -> str | GenerationOutput:
         res = evaluator_or_callable(prompt)  # type: ignore[operator]
-        return res.text if isinstance(res, GenerationOutput) else str(res)
+        return res if isinstance(res, GenerationOutput) else str(res)
 
     return FunctionModelEvaluator(_adapted)
 
