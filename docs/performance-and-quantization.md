@@ -1298,8 +1298,8 @@ L2L using the same GEMM on the same GPU and software stack. Set
   layer and its share of the compute. The VRAM pre-flight and its measured probe run on
   the primary GPU only: a secondary GPU's capacity is not checked before the first
   window, so check it yourself. Split windows require `lora.dropout: 0`, zero model
-  dropout and a frozen embedding. Routed experts, reference passes and frozen-prefix
-  caching are refused.
+  dropout and a frozen embedding. Routed experts, reference passes,
+  `stream_loss_chunk` and frozen-prefix caching are refused.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
 - **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
 - **`fp8_e4m3` is closed.** The activation store has an FP8 codec, but it is lossy and its gradients are not yet checked against the accumulation baseline, so `soup train` refuses it before the model loads: `training.l2l_activation_codec='fp8_e4m3' is not available yet: the launch supports 'none'. Set it to 'none'.`

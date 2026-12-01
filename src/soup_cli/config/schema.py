@@ -8928,6 +8928,11 @@ class SoupConfig(BaseModel):
             )
         if tcfg.l2l_split_gpus > 1 and tcfg.lora.dropout:
             raise ValueError("training.l2l_split_gpus requires training.lora.dropout=0 for SFT.")
+        if tcfg.l2l_split_gpus > 1 and tcfg.stream_loss_chunk is not None:
+            raise ValueError(
+                "training.l2l_split_gpus cannot be combined with training.stream_loss_chunk: "
+                "the chunked loss has not been checked across devices. Remove one of the two."
+            )
         if tcfg.l2l_split_gpus > tcfg.gradient_accumulation_steps:
             # Devices take whole micro-batches, so a window of k uses at most k of them.
             raise ValueError(

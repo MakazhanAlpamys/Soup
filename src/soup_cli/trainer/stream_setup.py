@@ -1199,9 +1199,8 @@ class StreamingSetupMixin:
         if split_gpus > 1:
             # A split window refuses routed experts before the tokenizer or any weight loads.
             from soup_cli.utils.l2l_split import ROUTED_EXPERTS_REFUSAL
-            from soup_cli.utils.l2l_step import MOE_ARCHS
 
-            moe = stream_arch_of(model_config) in MOE_ARCHS
+            moe = stream_arch_of(model_config) in PER_EXPERT_LAYOUT_ARCHS
             if moe or self._stream_total_experts(model_config):
                 raise ValueError(ROUTED_EXPERTS_REFUSAL)
 
