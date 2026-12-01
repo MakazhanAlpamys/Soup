@@ -25,6 +25,7 @@ def colored_console(tmp_path, monkeypatch):
         adapters_command, "console",
         Console(
             width=500, height=25, force_terminal=True, color_system="standard", no_color=False,
+            legacy_windows=False,
         ),
     )
 
