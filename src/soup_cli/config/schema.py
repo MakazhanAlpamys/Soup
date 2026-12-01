@@ -2592,7 +2592,8 @@ class TrainingConfig(BaseModel):
         description=(
             "Apply BNB 4-bit double-quantization (LF / Axolotl parity). "
             "Unset means the shipped default (on, to match every 4-bit load "
-            "path); set false to disable it. Only meaningful when "
+            "path) except for an FP8 block-quantised base under stream_layers, where "
+            "it means off; set false to disable it. Only meaningful when "
             "quantization='4bit'. (v0.53.0)"
         ),
     )

@@ -6,7 +6,7 @@ import types
 
 import pytest
 
-from soup_cli.utils.fp8_block import resolve_fp8_double_quant
+from soup_cli.utils.fp8_block import FP8_DOUBLE_QUANT_WARNING, resolve_fp8_double_quant
 
 BLOCK = (128, 128)
 DEEPSEEK_FP8 = {
@@ -15,14 +15,6 @@ DEEPSEEK_FP8 = {
     "activation_scheme": "dynamic",
     "weight_block_size": [128, 128],
 }
-DOUBLE_QUANT_REFUSAL = (
-    "training.bnb_4bit_use_double_quant=true is not supported for an FP8 "
-    "block-quantised base sharded as NF4: with double-quant on, the NF4 codec "
-    "exceeds the per-block reconstruction bound on a block-scaled weight whose "
-    "block scales span a wide range, and stays within it with double-quant off. "
-    "Leave it unset or set it to false; the cost is about 0.37 bit per parameter "
-    "of extra NF4 statistics."
-)
 
 
 @pytest.mark.parametrize(
@@ -30,6 +22,7 @@ DOUBLE_QUANT_REFUSAL = (
     [
         pytest.param(None, BLOCK, True, False, id="fp8-nf4-unset-is-off"),
         pytest.param(False, BLOCK, True, False, id="fp8-nf4-false-is-off"),
+        pytest.param(True, BLOCK, True, True, id="fp8-nf4-true-is-on"),
         pytest.param(None, None, True, True, id="plain-nf4-unset-keeps-on"),
         pytest.param(True, None, True, True, id="plain-nf4-true-stays-on"),
         pytest.param(False, None, True, False, id="plain-nf4-false-stays-off"),
@@ -42,12 +35,6 @@ def test_the_resolution_table(requested, fp8_block, quant_nf4, expected):
         resolve_fp8_double_quant(requested, fp8_block=fp8_block, quant_nf4=quant_nf4)
         is expected
     )
-
-
-def test_an_explicit_true_is_refused_for_an_fp8_nf4_source():
-    with pytest.raises(ValueError) as exc_info:
-        resolve_fp8_double_quant(True, fp8_block=BLOCK, quant_nf4=True)
-    assert str(exc_info.value) == DOUBLE_QUANT_REFUSAL
 
 
 def _drive(tmp_path, monkeypatch, *, requested, quantization="4bit", **overrides):
@@ -95,19 +82,50 @@ def test_the_setup_shards_an_fp8_nf4_base_without_double_quant(tmp_path, monkeyp
     assert [call["double_quant"] for call in calls] == [False]
 
 
-def test_the_setup_refuses_double_quant_true_for_an_fp8_nf4_base(tmp_path, monkeypatch):
-    with pytest.raises(ValueError) as exc_info:
-        _drive(tmp_path, monkeypatch, requested=True)
-    assert str(exc_info.value) == DOUBLE_QUANT_REFUSAL
+@pytest.mark.parametrize("scale_cache", [False, True])
+def test_an_explicit_true_loads_with_one_warning(tmp_path, monkeypatch, scale_cache):
+    import io
+
+    from rich.console import Console
+
+    from soup_cli.trainer import stream_setup
+
+    out = io.StringIO()
+    monkeypatch.setattr(stream_setup, "console", Console(file=out, width=400))
+    calls = _drive(tmp_path, monkeypatch, requested=True, stream_nf4_scale_cache=scale_cache)
+    assert [call["double_quant"] for call in calls] == [True]
+    text = " ".join(out.getvalue().split())
+    assert text.count(FP8_DOUBLE_QUANT_WARNING) == 1
+    assert "0.17 x the block absmax" in FP8_DOUBLE_QUANT_WARNING
 
 
-def test_the_setup_refuses_the_scale_cache_for_an_fp8_nf4_base(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("requested", "quantization"), [(None, "4bit"), (False, "4bit"), (True, "none")]
+)
+def test_the_warning_is_only_for_double_quant_on_an_fp8_nf4_base(
+    tmp_path, monkeypatch, requested, quantization
+):
+    import io
+
+    from rich.console import Console
+
+    from soup_cli.trainer import stream_setup
+
+    out = io.StringIO()
+    monkeypatch.setattr(stream_setup, "console", Console(file=out, width=400))
+    _drive(tmp_path, monkeypatch, requested=requested, quantization=quantization)
+    assert "bnb_4bit_use_double_quant=true on an FP8" not in out.getvalue()
+
+
+@pytest.mark.parametrize("requested", [None, False])
+def test_the_setup_refuses_the_scale_cache_without_double_quant(tmp_path, monkeypatch, requested):
     with pytest.raises(ValueError) as exc_info:
-        _drive(tmp_path, monkeypatch, requested=None, stream_nf4_scale_cache=True)
+        _drive(tmp_path, monkeypatch, requested=requested, stream_nf4_scale_cache=True)
     assert str(exc_info.value) == (
         "training.stream_nf4_scale_cache caches the expanded nested scales of "
         "double quantisation, and an FP8 block-quantised base is sharded "
-        "without it; unset stream_nf4_scale_cache for this base."
+        "without it; unset stream_nf4_scale_cache or set "
+        "bnb_4bit_use_double_quant to true for this base."
     )
 
 
