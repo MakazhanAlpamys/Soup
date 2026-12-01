@@ -2233,6 +2233,9 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
 - JSON strings: `"What is 7 * 8?"`
 
+A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`
+and names its file and row before any model is loaded.
+
 ### Supported Formats & Refusals
 
 Only Hugging Face safetensors (`.safetensors` or `.bin`) directories are supported for direct live inference. Standalone GGUF files, ONNX files, and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.

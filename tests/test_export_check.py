@@ -163,6 +163,11 @@ class TestLoadPromptsFile:
         p_file.write_text('"Hello world"\n"Second prompt"\n', encoding="utf-8")
         assert load_prompts_file(str(p_file)) == ["Hello world", "Second prompt"]
 
+    def test_load_preserves_nonblank_jsonl_prompt_whitespace(self, tmp_path):
+        p_file = tmp_path / "prompts.jsonl"
+        p_file.write_text('{"prompt":"  padded  "}\n', encoding="utf-8")
+        assert load_prompts_file(str(p_file)) == ["  padded  "]
+
     def test_load_empty_raises(self, tmp_path):
         p_file = tmp_path / "empty.txt"
         p_file.write_text("\n\n", encoding="utf-8")
@@ -541,6 +546,33 @@ class TestExportCheckCLI:
 
         assert result.exit_code == EXIT_USAGE_ERROR, result.output
         assert "Cannot detect base model. Supply --base" in _clean_output(result.output)
+        loader.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            '""',
+            '{"prompt":"  "}',
+            '{"instruction":" ", "input":" "}',
+            '{"messages":[{"role":"user","content":"  "},{"role":"system","content":""}]}',
+        ],
+        ids=["json-string", "prompt-object", "alpaca", "chatml"],
+    )
+    def test_cli_refuses_blank_jsonl_prompt_before_loading(self, tmp_path, monkeypatch, row):
+        monkeypatch.chdir(tmp_path)
+        adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text('{"prompt":"valid"}\n' + row + "\n", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", str(adapter_dir),
+                "--exported", str(exported_dir), "--prompts", str(prompts), "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "prompts.jsonl:2: prompt must not be blank" in _clean_output(result.output)
         loader.assert_not_called()
 
     def test_cli_load_error_exits_runtime_error_without_stub(self, tmp_path, monkeypatch):
