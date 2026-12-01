@@ -42,14 +42,17 @@ def keep_mask(top: torch.Tensor, n_in: int) -> torch.Tensor:
 
 def row_scales(weight: torch.Tensor) -> torch.Tensor:
     """fp32 [n_out]: the int8 step of every row of ``weight`` [n_out, n_in]."""
-    top = torch.cat([part.abs().float().amax(1) for part in weight.split(2048)])
+    top = torch.cat([part.abs().float().amax(1) for part in weight.split(1024)])
     return top.clamp_min(1e-12) / 127.0
 
 
 def quantize_weight(weight: torch.Tensor, scale: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
     """int8 [n_out, n_in], round half to even, zero in the exact columns."""
-    scaled = weight.float() * (1.0 / scale)[:, None] * keep
-    return scaled.round().clamp(-127, 127).to(torch.int8)
+    parts = []  # in slices: the fp32 copy of a whole gate weight is hundreds of MiB
+    for part, step in zip(weight.split(1024), scale.split(1024)):
+        scaled = part.float() * (1.0 / step)[:, None] * keep
+        parts.append(scaled.round().clamp(-127, 127).to(torch.int8))
+    return torch.cat(parts)
 
 
 def quantize_input(x: torch.Tensor, keep: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

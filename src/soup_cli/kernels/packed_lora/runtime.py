@@ -126,6 +126,7 @@ class PackedRun:
             from .triton import int8fwd
 
             problem = int8fwd.kernel_problem(packed.layers[0], packed.dtype)
+            torch.cuda.empty_cache()  # the check's decoded weight must not stay reserved
         if problem is not None:
             raise packed_model.UnsupportedError(problem)
         notice = int8forward.width_notice(packed.hidden)

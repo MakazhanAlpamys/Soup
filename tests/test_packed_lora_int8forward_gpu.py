@@ -3,6 +3,8 @@
 
 GPU tests (``pytest -m gpu --no-cov``, Linux CUDA, WSL2 included), on tiny random models."""
 
+import gc
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -97,6 +99,24 @@ def test_a_narrow_model_gets_a_line_in_the_log():
         assert any("int8_backward=auto_forward -> on" in line for line in run.lines)
     finally:
         run.close()
+
+
+def test_the_start_up_check_leaves_no_memory_reserved():
+    """The check of a 7B-sized layer once left 780 MiB reserved for the whole run."""
+    reserved = {}
+    for mode in ("auto", "auto_forward"):
+        model = build(torch.bfloat16, hidden=1024, inter=16384, heads=8, kv=2, layers=1)
+        ids, _, _ = batch()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.reset_peak_memory_stats()
+        run = make_run(model, torch.bfloat16, ids, int8_backward=mode)
+        reserved[mode] = (torch.cuda.memory_reserved(), torch.cuda.max_memory_reserved())
+        run.close()
+        del run, model
+    mib = 1 << 20
+    assert reserved["auto_forward"][0] - reserved["auto"][0] <= 16 * mib, reserved
+    assert reserved["auto_forward"][1] - reserved["auto"][1] <= 64 * mib, reserved
 
 
 def test_a_failed_gradient_check_is_refused_not_skipped(monkeypatch):
