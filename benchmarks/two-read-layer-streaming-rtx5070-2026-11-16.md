@@ -54,7 +54,7 @@ relative-threshold view.
 
 ## 4. Commands
 
-The protocol and benchmark driver live at the evidence commit. These are the
+The protocol and benchmark driver are not published with this record. These are the
 frozen command profiles. Supply the pinned snapshot with `--source`, the
 per-expert shard cache with `--cache`, and the study directory with `--root`.
 
@@ -74,4 +74,6 @@ The relative and original threshold outcomes are sensitive to foreign I/O
 and should travel together. `training.l2l`, `training.l2l_grouped_expert_routes`,
 `training.l2l_two_read_experts` and `training.stream_experts` are pending.
 
-Evidence: benchmarks/evidence/two-read-layer-streaming-rtx5070-2026-11-16/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/two-read-layer-streaming-rtx5070-2026-11-16/
+
+5 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

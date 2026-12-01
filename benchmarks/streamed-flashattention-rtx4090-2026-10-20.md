@@ -57,7 +57,7 @@ Each hybrid timing process recorded 1,792 external dispatches.
 
 ## 4. Commands
 
-The frozen harness and custom build live at the evidence commit. These are the saved
+The frozen harness and custom build are not published with this record. These are the saved
 capture command forms. The archived protocol gives the batch-two config, other
 layer indices, pure-external arm, and timing order.
 
@@ -79,4 +79,6 @@ by a caller precondition and then a transfer preflight. The timing results estab
 no full-shape kernel attribution, stock-wheel behavior or task quality. Persistent
 weights came from the overlay that predates pending `training.stream_resident_layers`.
 
-Evidence: benchmarks/evidence/streamed-flashattention-rtx4090-2026-10-20/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/streamed-flashattention-rtx4090-2026-10-20/
+
+None of the 9 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

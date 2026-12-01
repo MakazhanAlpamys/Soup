@@ -55,7 +55,7 @@ The reduction is the stored fraction, `(ordinary - complete) / ordinary`.
 
 ## 4. Commands
 
-The frozen rule, arm runner and ABBA driver live at the evidence commit. The
+The frozen rule, arm runner and ABBA driver are not published with this record. The
 original study used the driver's capture, block and verdict commands. The
 runner's recorded invocation form for a single complete arm is below. Supply
 the pinned snapshot, per-expert shard cache and run output path.
@@ -75,4 +75,6 @@ recorded wins apply to this synthetic workload and its RAM emulation. Timing
 evidence for k=4 and k=8 is absent. `training.l2l`, `training.l2l_grouped_expert_routes`,
 `training.l2l_two_read_experts` and `training.stream_experts` are pending.
 
-Evidence: benchmarks/evidence/ordinary-complete-streaming-rtx5070-2026-11-15/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/ordinary-complete-streaming-rtx5070-2026-11-15/
+
+6 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

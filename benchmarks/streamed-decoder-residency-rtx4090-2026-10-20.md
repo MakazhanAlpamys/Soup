@@ -53,7 +53,7 @@ Both semantic comparisons matched all 903 tensors. Logical decoder GiB/update fe
 
 ## 4. Commands
 
-The frozen harness and configurations live at the evidence commit. These are the archived
+The frozen harness and configurations are not published with this record. These are the archived
 batch-one capture commands. Use `b2.yaml` for microbatch two, layers 8–23 for the
 sixteen-layer arm, `--semantics` for semantic capture, and `--warmup 6 --steps 8`
 in place of `--capture` for timing.
@@ -72,4 +72,6 @@ limit generalization. The tensor archives remain in local retention. A network i
 paused export and the same evidence was recovered. No measured arm was superseded.
 The measured overlay predates the pending `training.stream_resident_layers` setting.
 
-Evidence: benchmarks/evidence/streamed-decoder-residency-rtx4090-2026-10-20/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/streamed-decoder-residency-rtx4090-2026-10-20/
+
+None of the 3 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

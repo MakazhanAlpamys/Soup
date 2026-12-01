@@ -57,8 +57,7 @@ was at least 2%. Whole-block bootstrap intervals describe the sampled blocks.
 
 ## 4. Commands
 
-The executed setup and worker live in the numbered review archive at the evidence commit.
-Reassemble and check the parts against its evidence manifest. The frozen setup runs
+The executed setup and worker are not published with this record. The frozen setup runs
 the following worker from the Soup checkout. It delegates the four-arm study to the
 archived joint worker and benchmark.
 
@@ -77,4 +76,6 @@ placements, production-setting performance and task quality unmeasured.
 The measured overlay predates pending `training.stream_ram_cache_mb` and
 `training.stream_resident_layers`.
 
-Evidence: benchmarks/evidence/streamed-nf4-disk-cache-rtx4060ti-2026-10-24/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/streamed-nf4-disk-cache-rtx4060ti-2026-10-24/
+
+None of the 8 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

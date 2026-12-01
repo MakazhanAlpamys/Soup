@@ -51,8 +51,8 @@ foreign-read failures and supplies no usable confirmation estimate.
 
 ## 4. Commands
 
-The measured launch scripts, frozen comparison gate and replay live at the
-evidence commit. The launch scripts supply the recorded absolute deadlines.
+The measured launch scripts, frozen comparison gate and replay are not published
+with this record. The launch scripts supply the recorded absolute deadlines.
 The last two commands recompute the evidence gates from the retained packets.
 The synthetic pilots used the earlier comparison harnesses in that same tree.
 
@@ -77,4 +77,6 @@ covers the RAM-only layer-to-layer integration and cleanup, with no 8B
 layer-to-layer throughput evidence. `training.stream_partial_ram` and
 `training.l2l` are pending.
 
-Evidence: benchmarks/evidence/streamed-partial-ram-nvme-rtx4090-2026-10-31/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/streamed-partial-ram-nvme-rtx4090-2026-10-31/
+
+6 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

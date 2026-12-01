@@ -68,10 +68,12 @@ python benchmarks/stream8-cache-20261022/resume/analyze.py --root output/stream8
 The initial transport preflight and later setup failures produced no qualified timing.
 One timing cohort was void after incomplete archive transfer. The accepted twelve pairs
 were rerun in full on the same physical GPU used for the retained qualification. The
-full tensor archives remain local, with receipts and compact per-run files at the
-evidence commit. Different resident layer counts prevent isolating an additive interaction.
+full tensor archives, receipts and per-run files that are not listed as published in
+`SOURCES.md` stay unpublished. Different resident layer counts prevent isolating an additive interaction.
 The step gate excludes setup, export and saving. The measured overlay predates pending
 `training.stream_resident_layers`. Native activation retention has the
 `training.stream_recompute` field.
 
-Evidence: benchmarks/evidence/streamed-weight-activation-cache-rtx4060-2026-10-22/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/streamed-weight-activation-cache-rtx4060-2026-10-22/
+
+4 of the 6 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

@@ -86,4 +86,6 @@ Four pairs characterize this host and fixed recipe. The 14B run establishes shor
 native fit under the measured setup. The measured overlay predates pending
 `training.stream_resident_layers`.
 
-Evidence: benchmarks/evidence/streamed-residency-inductor-rtx3060ti-2026-10-22/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/streamed-residency-inductor-rtx3060ti-2026-10-22/
+
+7 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
