@@ -90,4 +90,6 @@ data. Model quality was outside the experiment.
 
 Measured by @nurseit14
 
-Evidence: benchmarks/evidence/liger-kernel-comparison-rtx4090-2026-11-02/ (source commit 5ff09d88a017)
+Evidence: benchmarks/evidence/liger-kernel-comparison-rtx4090-2026-11-02/
+
+8 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

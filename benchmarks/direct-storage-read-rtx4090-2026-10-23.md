@@ -34,7 +34,7 @@ python benchmarks/harness/g3_probe.py build --out "$SESSION/build" \
 python benchmarks/harness/g3_probe.py capability --phase capability \
   --work "$SESSION/work" --build "$SESSION/build" \
   --authority "$SESSION/authority.json" --controls "$SESSION/controls/calibration.json" \
-  --commit 50cbebde583e74fa50184b9dc35c6f96b4c50ac5 \
+  --commit "$COMMIT" \
   --rule-sha 49878ed2eee7835b0bc4aaffc3a19660a804dd0799a02533dad5dd6f822ec292
 python benchmarks/harness/g3_probe.py audit --out "$SESSION/work/capability_001"
 ```
@@ -80,4 +80,6 @@ record covers the Linux native path.
 
 Measured by @nurseit14
 
-Evidence: benchmarks/evidence/direct-storage-read-rtx4090-2026-10-23/ (source commit 839ab2422110)
+Evidence: benchmarks/evidence/direct-storage-read-rtx4090-2026-10-23/
+
+1 of the 3 source files listed in its `SOURCES.md` is published there. The measurement code is not published with this record.

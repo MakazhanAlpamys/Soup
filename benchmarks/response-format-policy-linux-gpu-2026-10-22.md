@@ -111,4 +111,6 @@ has no verdict.
 
 Measured by @nurseit14
 
-Evidence: benchmarks/evidence/response-format-policy-linux-gpu-2026-10-22/ (source commit db0287a173ad)
+Evidence: benchmarks/evidence/response-format-policy-linux-gpu-2026-10-22/
+
+4 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

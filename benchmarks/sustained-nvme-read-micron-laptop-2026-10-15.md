@@ -22,11 +22,11 @@ The `runner/sustained.py` harness in the reproduction archive reads a
 4 MiB chunks and wraps at end of file. The harness checked the fixture's
 certificate, size and modification time at run time. For the recorded
 `seq4m` run, `REPO` denotes the checkout used to validate the protocol
-commit. The offline command uses the extracted reproduction tools and
+commit `COMMIT`. The offline command uses the extracted reproduction tools and
 raw-results archive.
 
 ```text
-python runner/sustained.py run --pattern seq4m --repo REPO --commit c8e7dd35c3ed793bdd61c47ae9af3e897751136f
+python runner/sustained.py run --pattern seq4m --repo REPO --commit COMMIT
 python tools/analyze_c4.py evidence regenerated
 ```
 
@@ -81,4 +81,6 @@ a host-specific heuristic.
 
 Measured by @Artix6034
 
-Evidence: benchmarks/evidence/sustained-nvme-read-micron-laptop-2026-10-15/ (source commit b3c86a29dbb7)
+Evidence: benchmarks/evidence/sustained-nvme-read-micron-laptop-2026-10-15/
+
+2 of the 5 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
