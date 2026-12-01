@@ -1261,6 +1261,13 @@ def sample_data(
             console.print("[red]--pct must be a finite number in (0, 100].[/]")
             raise typer.Exit(1)
 
+    # Both sizes given: --pct used to win and --n was dropped silently (#3436).
+    if num is not None and pct is not None:
+        console.print(
+            "[red]Cannot use --n (count) and --pct (percentage) together. Pick one.[/]"
+        )
+        raise typer.Exit(1)
+
     if strategy not in ("random", "diverse", "hard"):
         console.print(
             f"[red]Unknown strategy: {for_terminal(strategy)}[/]\n"
@@ -1355,6 +1362,20 @@ def split_data(
         None, "--num-clusters",
         help="Number of semantic clusters to use for semantic stratified splitting (default: 5)",
     ),
+    by_time: Optional[str] = typer.Option(
+        None, "--by-time", metavar="FIELD",
+        help=(
+            "Split by this timestamp field: the oldest rows train, the newest rows test. "
+            "Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or "
+            "milliseconds; years, compact dates and date-times (20260102, 20260102120000), "
+            "microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is "
+            "read as seconds"
+        ),
+    ),
+    embargo_days: Optional[float] = typer.Option(
+        None, "--embargo-days", metavar="DAYS",
+        help="With --by-time, drop rows closer than this to the first row of the next split",
+    ),
 ):
     """Split dataset into train/val/test files."""
     file_path = Path(path)
@@ -1383,6 +1404,22 @@ def split_data(
 
     if stratify and stratify_semantic:
         console.print("[red]Cannot use --stratify and --stratify-semantic together. Pick one.[/]")
+        raise typer.Exit(1)
+
+    if by_time is not None:
+        if not by_time.strip():
+            console.print("[red]--by-time needs a field name.[/]")
+            raise typer.Exit(1)
+        for option, given in (
+            ("--stratify", bool(stratify)),
+            ("--stratify-semantic", stratify_semantic),
+            ("--seed", seed is not None),
+        ):
+            if given:
+                console.print(f"[red]--by-time cannot be used with {option}.[/]")
+                raise typer.Exit(1)
+    elif embargo_days is not None:
+        console.print("[red]--embargo-days needs --by-time.[/]")
         raise typer.Exit(1)
 
     if num_clusters is not None and num_clusters <= 0:
@@ -1431,7 +1468,18 @@ def split_data(
                 )
 
     # Perform split
-    if stratify:
+    embargoed = 0
+    if by_time is not None:
+        from soup_cli.utils.time_split import split_by_time
+
+        try:
+            split = split_by_time(data, val_count, test_count, by_time, embargo_days or 0.0)
+        except ValueError as exc:
+            console.print(f"[red]{for_terminal(exc)}[/]")
+            raise typer.Exit(1) from exc
+        train_data, val_data, test_data = split.train, split.val, split.test
+        embargoed = split.embargoed
+    elif stratify:
         train_data, val_data, test_data = _stratified_split(
             data, val_count, test_count, stratify, seed=seed,
         )
@@ -1467,6 +1515,9 @@ def split_data(
         test_path = parent / f"{stem}_test.jsonl"
         _write_jsonl(test_path, test_data)
         output_msg += f"\n  Test:  {len(test_data)} -> [bold]{for_terminal(test_path)}[/]"
+
+    if embargoed:
+        output_msg += f"\n  Embargo: {embargoed} rows dropped"
 
     console.print(output_msg)
 
