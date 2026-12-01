@@ -728,7 +728,10 @@ class AsyncDiskSource:
         self._cache_stats.update(memory_admission=memory, budget_bytes=budget)
         indices = plan["indices"]
         if not indices:
-            self._cache_stats["reason"] = "no repeated layer fits the safe allocation budget"
+            self._cache_stats["reason"] = (
+                f"the available RAM is unknown: {memory['error']}" if "error" in memory
+                else "no repeated layer fits the safe allocation budget"
+            )
             return
         staging_pinned_bytes = self.pinned_bytes
         try:
@@ -1579,31 +1582,35 @@ class AsyncDiskSource:
             self._ready.notify_all()
         if self._thread.is_alive():
             self._thread.join(timeout=10.0)
-        # Cache views can outlive a get/release call while a DMA is pending.
-        # Wait only at teardown; there is no global CUDA barrier in the step path.
-        for event in {id(value): value for value in self._cache_events.values()
-                      if value is not None}.values():
-            event.synchronize()
-        if self.pinned and self._cache_borrowed:
-            import torch
+        try:
+            # Cache views can outlive a get/release call while a DMA is pending.
+            # Wait only at teardown; there is no global CUDA barrier in the step path.
+            for event in {id(value): value for value in self._cache_events.values()
+                          if value is not None}.values():
+                event.synchronize()
+            if self.pinned and self._cache_borrowed:
+                import torch
 
-            if torch.cuda.is_available():
-                torch.cuda.synchronize()
-        with self._ready:
-            self._cache = {}
-            self._cache_arenas = []
-            self._cache_events = {}
-            self._cache_borrowed = set()
-            self._slots = []
-            self._regions = []
-            self._arenas = []
-            self._slot_of = {}
-            self._live = []
-            self._drain = []
-            self._pending = {}
-            self._in_flight_batch = ()
-        for pool in self._pools.values():
-            pool.close()
+                if torch.cuda.is_available():
+                    torch.cuda.synchronize()
+            with self._ready:
+                self._cache = {}
+                self._cache_arenas = []
+                self._cache_events = {}
+                self._cache_borrowed = set()
+                self._slots = []
+                self._regions = []
+                self._arenas = []
+                self._slot_of = {}
+                self._live = []
+                self._drain = []
+                self._pending = {}
+                self._in_flight_batch = ()
+        finally:
+            # A failed wait keeps the buffers (a copy may still read them), but a second
+            # close() returns at once, so the range workers get their sentinel here.
+            for pool in self._pools.values():
+                pool.close()
 
     def __del__(self) -> None:
         try:

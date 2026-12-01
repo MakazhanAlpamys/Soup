@@ -212,3 +212,49 @@ def test_residency_failure_closes_created_runtime(tmp_path, monkeypatch):
         )
     assert len(seen) == 1
     seen[0].close.assert_called_once()
+
+
+PLACEMENTS = {
+    "stream_resident_layers": 2,
+    "stream_ram_cache_mb": 64,
+    "stream_partial_ram": {"limit_bytes": 100000, "reserved_bytes": 100, "cache_bytes": 1000},
+}
+
+
+@pytest.mark.parametrize("placement", PLACEMENTS)
+@pytest.mark.parametrize(
+    ("other", "settings"),
+    [
+        ("training.l2l: the placement", {"l2l": True}),
+        (
+            "training.l2l: the placement",
+            {"l2l": True, "stream_expert_layout": "per_expert", "stream_experts": {}},
+        ),
+        (
+            "training.stream_expert_layout='per_expert': the placement",
+            {"stream_expert_layout": "per_expert"},
+        ),
+    ],
+)
+def test_a_placement_is_refused_beside_the_layer_major_step_and_expert_reads(
+    placement, other, settings
+):
+    payload = _payload()
+    del payload["training"]["stream_resident_layers"]
+    payload["training"].update(
+        {placement: PLACEMENTS[placement], "stream_source": "disk", **settings}
+    )
+    with pytest.raises(ValidationError) as caught:
+        SoupConfig.model_validate(payload)
+    text = " ".join(str(caught.value).split())
+    assert f"training.{placement} cannot be combined with {other}" in text
+    for key in settings:
+        del payload["training"][key]
+    assert SoupConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize("settings", [{"l2l": True}, {"stream_expert_layout": "per_expert"}])
+def test_l2l_and_expert_reads_without_a_placement_load_as_before(settings):
+    payload = _payload()
+    payload["training"].update(settings)
+    assert SoupConfig.model_validate(payload)

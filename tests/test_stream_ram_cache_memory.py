@@ -153,3 +153,15 @@ def test_missing_proc_cgroup_respects_platform(tmp_path, monkeypatch, platform, 
     )
     assert report["available_bytes"] == expected
     assert ("error" in report) == (platform == "linux")
+
+
+def test_an_unmeasured_host_is_an_error_and_not_zero_bytes(tmp_path, monkeypatch):
+    from soup_cli.utils import layer_stream
+
+    monkeypatch.setattr(layer_stream, "free_ram_bytes", lambda: None)
+    missing = tmp_path / "missing"
+    report = available_memory(cgroup_file=missing, mountinfo_file=missing)
+    assert report["available_bytes"] == 0
+    assert report["error"] == "available host RAM is unknown"
+    known = available_memory(host_available=5, cgroup_file=missing, mountinfo_file=missing)
+    assert known["host_available_bytes"] == 5

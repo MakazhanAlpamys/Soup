@@ -5063,13 +5063,11 @@ def build_streamed_model(
     the supported entry point.
 
     ``read_ahead_decision`` (R4) is the setup's ``ReadAheadDecision`` for ``read_ahead``,
-    handed to ``install_streaming`` for its page-lock advice. ``two_read_experts`` is
-    ``install_streaming``'s: an API switch, no config field. ``partial_ram_budget`` is
-    ``training.stream_partial_ram`` as a ``PartialRamBudget``.
     handed to ``install_streaming`` for its page-lock advice. ``two_read_experts``,
     ``grouped_expert_routes``, ``expert_pool``, ``expert_transfer``,
     ``expert_host_cache_bytes``, ``expert_prefetch`` and ``expert_gemm``
-    are forwarded to ``install_streaming``.
+    are forwarded to ``install_streaming``. ``partial_ram_budget`` is
+    ``training.stream_partial_ram`` as a ``PartialRamBudget``.
     """
     if getattr(index, "arch", "") == "olmoe" and stream_experts is None:
         raise ValueError("OLMoE streaming requires training.stream_experts")

@@ -411,6 +411,17 @@ def _expert_buffer_requirements(shard_dir, index, *, device="cpu", stream_expert
     return weight_bytes, staging_bytes
 
 
+def _refuse_unknown_host_ram(tcfg: Any) -> None:
+    """A RAM placement is sized from the available RAM: without a reading, refuse by name."""
+    if getattr(tcfg, "stream_partial_ram", None) is not None:
+        raise ValueError("training.stream_partial_ram requires a known host RAM budget")
+    if getattr(tcfg, "stream_ram_cache_mb", 0):
+        raise ValueError(
+            "training.stream_ram_cache_mb requires a known host RAM budget: the available RAM "
+            "could not be read (is psutil installed, and is the memory cgroup readable?)"
+        )
+
+
 def _warn_if_ngram_source_unused(*, arch: str, requested: str, ngram_bytes: int, notify) -> None:
     """Make a user-supplied PLE policy visible when the checkpoint has no PLE."""
     if arch == "qwen4_exp" and requested != "auto" and not ngram_bytes:
@@ -1693,8 +1704,7 @@ class StreamingSetupMixin:
             if total_ram is not None:
                 total_ram -= expert_pool_bytes
         if free_ram is None:
-            if partial_config is not None:
-                raise ValueError("training.stream_partial_ram requires a known host RAM budget")
+            _refuse_unknown_host_ram(tcfg)
             console.print(
                 "[yellow]psutil unavailable — cannot size the RAM tier; "
                 "proceeding and letting the allocation fail loudly if it must[/]"
@@ -1707,11 +1717,9 @@ class StreamingSetupMixin:
             # select a whole-model RAM store using physical-host availability.
             memory = available_memory(host_available=free_ram)
             free_ram = memory["available_bytes"]
+            if "error" in memory:
+                _refuse_unknown_host_ram(tcfg)
             if partial_config is not None:
-                if "error" in memory:
-                    raise ValueError(
-                        "training.stream_partial_ram requires a known host RAM budget"
-                    )
                 ceiling = int(free_ram * RAM_TIER_HEADROOM)
                 if total_ram is not None:
                     ceiling = min(ceiling, int(total_ram * PHYSICAL_RAM_TIER_HEADROOM))

@@ -4560,10 +4560,12 @@ class TrainingConfig(BaseModel):
             "estimated optimizer state). CUDA with the RAM tier or the async SSD "
             "source, dense decoders only. A GPU-resident layer skips its SSD reads "
             "and is excluded from the stream_ram_cache_mb hotset. 'auto' falls back "
-            "to ordinary streaming where it cannot measure, a positive count refuses "
-            "instead. The RAM-tier host store is retained. Setup probes preserve RNG "
-            "and do not update adapters. No speed guarantee. task='sft' with an AdamW "
-            "optimizer only, and refused beside activation_offloading and a "
+            "to ordinary streaming when the probe does not run or runs out of memory, "
+            "or when no whole layer fits; any other probe error is raised. A positive "
+            "count refuses instead. The RAM-tier host store is retained. Setup probes "
+            "preserve RNG and do not update adapters. No speed guarantee. task='sft' "
+            "with an AdamW optimizer only, and refused beside l2l, "
+            "stream_expert_layout='per_expert', activation_offloading and a "
             "non-default stream_recompute."
         ),
     )
@@ -4591,7 +4593,8 @@ class TrainingConfig(BaseModel):
             "host consumer (it is never measured for you) and cache_bytes caps the "
             "allocation for the cached layers. Dense Llama, unquantized, task='sft', "
             "stream_source='disk' only; an allocation envelope, not a process-RSS limit. "
-            "Refused beside stream_ram_cache_mb and stream_resident_layers."
+            "Refused beside stream_ram_cache_mb, stream_resident_layers, l2l and "
+            "stream_expert_layout='per_expert'."
         ),
     )
 
@@ -8484,6 +8487,24 @@ class SoupConfig(BaseModel):
                 "it. Set stream_source='auto' or 'disk', or drop "
                 "stream_read_ahead."
             )
+        for placement, is_set in (
+            ("stream_resident_layers", tcfg.stream_resident_layers != 0),
+            ("stream_ram_cache_mb", tcfg.stream_ram_cache_mb != 0),
+            ("stream_partial_ram", tcfg.stream_partial_ram is not None),
+        ):
+            if is_set and tcfg.l2l:
+                raise ValueError(
+                    f"training.{placement} cannot be combined with training.l2l: the "
+                    f"placement is planned for the ordinary step, and L2L runs a "
+                    f"layer-major step with its own host store. Set one of them."
+                )
+            if is_set and tcfg.stream_expert_layout != "fused":
+                raise ValueError(
+                    f"training.{placement} cannot be combined with "
+                    f"training.stream_expert_layout={tcfg.stream_expert_layout!r}: the "
+                    f"placement does not account for the separate expert reads. Set one "
+                    f"of them."
+                )
         if tcfg.stream_partial_ram is not None:
             if (
                 tcfg.stream_source != "disk"
