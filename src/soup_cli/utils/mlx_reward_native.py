@@ -129,8 +129,10 @@ def evaluate_pairs(model: Any, pairs: list, pad_id: int, batch_size: int) -> dic
     """Pair-weight all rows, restoring training mode and MLX RNG even on failure."""
     import mlx.core as mx
 
+    from soup_cli.utils.mlx import restore_rng, rng_snapshot
+
     training = model.training
-    state = list(mx.random.state)
+    state = rng_snapshot()
     model.eval()
     total_loss = total_margin = correct = 0.0
     try:
@@ -149,7 +151,7 @@ def evaluate_pairs(model: Any, pairs: list, pad_id: int, batch_size: int) -> dic
             total_margin += float(margin.sum().item())
             correct += float((margin > 0).sum().item())
     finally:
-        mx.random.state = state
+        restore_rng(state)
         model.train(training)
     return {
         "val_loss": total_loss / len(pairs),

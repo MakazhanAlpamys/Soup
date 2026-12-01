@@ -368,6 +368,10 @@ def serve(
             "tool endpoints (/v1/tools/bash, /v1/tools/python)."
         )
         raise typer.Exit(code=2)
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base_model)
+
     # The token that check asks for does not cover every route: say which.
     for _notice in _non_loopback_notices(host, backend):
         console.print(f"[yellow]Note:[/] {_notice}")
@@ -1750,6 +1754,11 @@ def _load_model(
     bf16/f16 ``kv_cache_type`` values map here; q8_0 uses
     a quantized cache via generate kwargs and leaves the model dtype unchanged.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -2941,8 +2950,13 @@ def _create_app(
         resolved = _resolve_inside(path, _adapter_root)
         if resolved is None:
             raise HTTPException(status_code=403, detail="adapter path is outside --adapter-dir")
+        from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
         from soup_cli.utils.mlx_reward import SCORING_ONLY, refuse_reward_artifact
 
+        try:
+            refuse_embedding_artifact(resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         try:
             refuse_reward_artifact(resolved)
         except ValueError as exc:
