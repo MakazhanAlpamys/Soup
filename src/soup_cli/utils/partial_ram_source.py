@@ -76,8 +76,8 @@ class PartialRamSource:
         self._closed = False
         self._closing = False
         self._disk_events: list[Any] = []
-        self._disk = None
-        self._ram = None
+        self._disk: Any = None
+        self._ram: Any = None
         self._events: list[Any] = []
         self._lease = None
         self.n_layers = n_layers
