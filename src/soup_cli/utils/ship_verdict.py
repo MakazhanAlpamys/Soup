@@ -94,6 +94,7 @@ from soup_cli.utils.ship_loop_gate import (
 )
 from soup_cli.utils.ship_loop_gate import scoring as _loop_gate_scoring
 from soup_cli.utils.terminal import strip_control as for_terminal
+from soup_cli.utils.terminal import terminal_text
 
 if TYPE_CHECKING:  # typing only: the row module imports this one
     from soup_cli.utils.ship_task_rows import TaskRow
@@ -677,6 +678,8 @@ class ShipVerdict:
     #: and whether the canary settles a DON'T SHIP. ``None`` for every verdict not produced under
     #: the gate, which keeps their output unchanged.
     loop_gate: Optional[LoopGate] = None
+    #: Sorted shared benchmarks where both canonical scores are exactly zero.
+    zero_tie_benchmarks: Tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -1288,6 +1291,9 @@ def decide_ship(
         decision=decision,
         task_win=canonical_win,
         benchmark_deltas=canonical,
+        zero_tie_benchmarks=tuple(sorted(
+            item.name for item in canonical if item.base == item.tuned == 0.0
+        )),
         failed_rule=failed,
         forgetting_threshold=threshold,
         soup_version=soup_version,
@@ -1676,7 +1682,7 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
         for item in verdict.benchmark_deltas:
             flag = "[red]REGRESSED[/]" if item.regressed else "[green]ok[/]"
             table.add_row(
-                escape(for_terminal(item.name)),
+                terminal_text(item.name),
                 f"{item.base:.4f}",
                 f"{item.tuned:.4f}",
                 f"{item.delta:+.4f}",
@@ -1686,9 +1692,18 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
         table.add_row("[dim](none measured)[/]", "-", "-", "-", "[red]missing[/]")
 
     # The explanation names regressed benchmarks, which come from evidence
-    # files: strip control characters as well as escaping markup.
-    footer = f"[dim]{escape(for_terminal(_failed_rule_explanation(verdict)))}[/]"
+    # files, so render it as literal terminal text.
+    footer = terminal_text(_failed_rule_explanation(verdict), "dim")
     parts = [header, "", table, ""]
+    if verdict.zero_tie_benchmarks:
+        names = ", ".join(verdict.zero_tie_benchmarks)
+        parts.extend([
+            terminal_text(
+                f"Warning: Both models scored zero on these shared benchmarks: {names}.",
+                "yellow",
+            ),
+            "These rows provide no evidence of absolute performance.",
+        ])
     if verdict.noise_floor is not None:
         parts.extend([
             _render_noise_floor(verdict.noise_floor),
@@ -2783,6 +2798,7 @@ def verdict_to_dict(
             }
             for item in verdict.benchmark_deltas
         ],
+        "zero_tie_benchmarks": list(verdict.zero_tie_benchmarks),
         "failed_rule": verdict.failed_rule,
         "forgetting_threshold": verdict.forgetting_threshold,
         "soup_version": verdict.soup_version,

@@ -19,12 +19,13 @@ and walk the backward the same way in reverse.
   large slot is not refilled between that recompute and its immediate backward.
 * The backward turns the wrapper's checkpoint off for its per-(layer,
   micro-batch) forward+backward, which would otherwise pay a third forward.
-* The top-level forward is re-implemented for Llama/Mistral and DeepSeek-V3:
-  ``embed_tokens`` -> layers with the kwargs HF passed to layer 0 -> ``norm`` ->
+* The top-level forward is re-implemented for Llama, Mistral, DeepSeek-V3 and Qwen3.5:
+  ``embed_tokens`` -> layers with their captured arguments -> ``norm`` ->
   ``lm_head(h[:, slice(0, None), :])`` -> the model's own ``loss_function``
   with ``num_items_in_batch``. DeepSeek-V3's top-level forward is that same sequence (it
   adds no auxiliary routing loss). ``capture_layer_call`` records the layer kwargs from a
-  real forward instead of rebuilding the rotary embeddings and the mask.
+  real forward instead of rebuilding the rotary embeddings and the mask. For Qwen3.5
+  it captures the arguments for linear attention and full attention separately.
 
 * A preference loss with a reference model passes one or more ``ReferencePass``es: after each
   layer's policy micro-batches the same loaded layer runs the k micro-batches again, without
@@ -57,33 +58,16 @@ from dataclasses import dataclass, field
 from types import MethodType
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
+_QWEN35_ARCHS = ("qwen3_5", "qwen3_5_text")
+
 #: Architectures whose top-level forward this step re-implements. ``training.l2l`` admits them
 #: at launch under the rules in ``trainer.l2l_trainer.refuse_unsupported_l2l``.
-SUPPORTED_ARCHS = ("llama", "mistral", "deepseek_v3")
-
-#: Architectures whose layers carry streamed routed experts. The MoE branches below are kept
-#: in place, but entry is refused until per-expert streaming parity lands.
-MOE_ARCHS = ("deepseek_v3",)
-
-#: Raised at every L2L entry for a MoE model (``model_parts`` and ``refuse_unsupported_l2l``).
-MOE_L2L_REFUSAL = (
-    "L2L on a MoE model needs per-expert streaming parity (not yet in this version)"
-)
-
-#: Flipped by the task that brings per-expert streaming parity; until then MoE is refused.
-MOE_L2L_ENABLED = False
-
-
-def refuse_moe_l2l(arch: str) -> None:
-    """Refuse a MoE architecture with :data:`MOE_L2L_REFUSAL` instead of failing deep inside
-    ``expert_stream``."""
-    if arch in MOE_ARCHS and not MOE_L2L_ENABLED:
-        raise ValueError(MOE_L2L_REFUSAL)
+SUPPORTED_ARCHS = ("llama", "mistral", "deepseek_v3", "olmoe", *_QWEN35_ARCHS)
 
 
 @dataclass(frozen=True)
 class LayerCall:
-    """What HF passes to every decoder layer after ``hidden_states``."""
+    """What HF passes to decoder layers after ``hidden_states``."""
 
     args: Tuple[Any, ...]
     kwargs: Dict[str, Any]
@@ -91,6 +75,15 @@ class LayerCall:
     draws: Tuple[Tuple[Any, ...], ...] = ()
     #: Dropouts the native output head draws after the decoder layers of each micro-batch.
     head_draws: Tuple[Any, ...] = ()
+    #: Hybrid decoders index the captured arguments by layer type.
+    layer_types: Tuple[str, ...] = ()
+    typed: Dict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]] = field(default_factory=dict)
+
+    def for_layer(self, idx: int) -> Tuple[Tuple[Any, ...], Dict[str, Any]]:
+        """The arguments HF passes to decoder layer ``idx``."""
+        if self.typed:
+            return self.typed[self.layer_types[idx]]
+        return self.args, self.kwargs
 
 
 #: ``LoadCounters`` field -> the ``runtime.stats()`` key whose growth it counts.
@@ -161,12 +154,13 @@ def model_parts(model: Any) -> Tuple[Any, Any]:
     owner = decoder_owner(model)
     causal = model.get_base_model() if hasattr(model, "get_base_model") else model
     arch = str(getattr(getattr(causal, "config", None), "model_type", ""))
-    refuse_moe_l2l(arch)
     if arch not in SUPPORTED_ARCHS:
         raise ValueError(
             f"the L2L step re-implements the top-level forward of {SUPPORTED_ARCHS} only; "
             f"got {arch!r}"
         )
+    if arch == "olmoe" and getattr(causal.config, "output_router_logits", False):
+        raise ValueError("training.l2l on OLMoE requires output_router_logits=false")
     for name in ("lm_head", "loss_function"):
         if getattr(causal, name, None) is None:
             raise ValueError(f"the causal LM has no {name!r}")
@@ -184,7 +178,7 @@ def label_tokens(micro_batches: Sequence[Any]) -> int:
 LossHead = Callable[[Any, Any, Any, int], Any]
 
 
-def sft_head(labels: Sequence[Any], n_items: int) -> LossHead:
+def sft_head(labels: Sequence[Any], n_items: Any) -> LossHead:
     """The SFT head: ``norm``, ``lm_head``, the model's ``loss_function`` over ``n_items``."""
 
     def head(causal: Any, owner: Any, hidden: Any, mb: int) -> Any:
@@ -196,6 +190,42 @@ def sft_head(labels: Sequence[Any], n_items: int) -> LossHead:
             vocab_size=int(causal.config.vocab_size),
             num_items_in_batch=n_items,
         )
+
+    return head
+
+
+def sft_chunked_head(
+    labels: Sequence[Any], n_items: int, chunk: Optional[int] = None
+) -> LossHead:
+    """The SFT head with ``training.stream_loss_chunk``: ``norm``, then the chunked causal-LM
+    loss over ``n_items``, so a window never holds one micro-batch's full logits.
+
+    ``chunk`` is the positions per chunk (None: ``training.stream_loss_chunk``'s lower bound).
+    The gradient is taken on the hidden states only, so the output head must be frozen.
+    """
+    from soup_cli.utils.config_bounds import MIN_STREAM_LOSS_CHUNK
+    from soup_cli.utils.stream_loss_chunk import chunked_causal_lm_loss
+
+    size = MIN_STREAM_LOSS_CHUNK if chunk is None else chunk
+
+    def head(causal: Any, owner: Any, hidden: Any, mb: int) -> Any:
+        trainable = [
+            name for name, param in causal.lm_head.named_parameters() if param.requires_grad
+        ]
+        if trainable:
+            raise ValueError(
+                "training.stream_loss_chunk takes the gradient on the hidden states "
+                "only, so the output head must be frozen; trainable: "
+                f"{', '.join(sorted(trainable))}."
+            )
+        loss, _step = chunked_causal_lm_loss(
+            owner.norm(hidden),
+            causal.lm_head,
+            labels[mb],
+            size,
+            num_items_in_batch=n_items,
+        )
+        return loss
 
     return head
 
@@ -233,38 +263,50 @@ class ReferencePass:
 
 
 class _CapturedError(Exception):
-    """Raised from layer 0's pre-hook to end a capture forward before any layer runs."""
+    """End the capture forward once all the needed arguments have been recorded."""
 
 
 def capture_layer_call(model: Any, input_ids: Any, *, draws: bool = True) -> LayerCall:
-    """Run one forward without grad and record what layer 0 receives.
+    """Run one forward without grad and record the first call for each layer type.
 
     The random state is restored afterwards, so the capture draws nothing from it.
 
     With ``draws`` (the default) the forward runs through every layer and the native output
     head and records which dropouts each draws, for the replay in :meth:`L2LStep.run`; on a
-    streamed model that walk loads every layer once. With ``draws=False`` the forward stops at
-    layer 0's pre-hook, which already holds the arguments, so no layer loads or runs. Use it
-    when the model draws no dropout; the returned call has no draws.
+    streamed model that walk loads every layer once. With ``draws=False`` the forward stops
+    before the first layer of the last needed type runs. For a uniform decoder this is layer 0.
+    Use it when the model draws no dropout; the returned call has no draws.
     """
     import torch
 
     from soup_cli.utils.l2l_rng import record_draws
 
     causal, owner = model_parts(model)
-    seen: Dict[str, Any] = {}
+    layer_types = _layer_types(causal, len(owner.layers))
+    kinds = layer_types or ("layer",)
+    firsts: Dict[str, int] = {}
+    for idx, kind in enumerate(kinds):
+        firsts.setdefault(kind, idx)
+    seen: Dict[str, Tuple[Tuple[Any, ...], Dict[str, Any]]] = {}
 
-    def hook(_module: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
-        if "call" not in seen:
-            seen["call"] = (tuple(args[1:]), dict(kwargs))
-            if not draws:
-                raise _CapturedError
+    def make_hook(kind: str) -> Callable[..., None]:
+        def hook(_module: Any, args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> None:
+            if kind not in seen:
+                seen[kind] = (tuple(args[1:]), dict(kwargs))
+                if not draws and len(seen) == len(firsts):
+                    raise _CapturedError
 
-    handle = owner.layers[0].register_forward_pre_hook(hook, with_kwargs=True)
+        return hook
+
     # The capture forward runs in training mode, so NEFTune would draw noise from it.
     cuda = [input_ids.device] if input_ids.device.type == "cuda" else []
     plan: List[List[Any]] = []
+    handles = []
     try:
+        for kind, idx in firsts.items():
+            handles.append(
+                owner.layers[idx].register_forward_pre_hook(make_hook(kind), with_kwargs=True)
+            )
         with torch.no_grad(), torch.random.fork_rng(devices=cuda):
             if draws:
                 with record_draws([*owner.layers, causal.lm_head]) as plan:
@@ -275,17 +317,45 @@ def capture_layer_call(model: Any, input_ids: Any, *, draws: bool = True) -> Lay
                 except _CapturedError:
                     pass
     finally:
-        handle.remove()
-    if "call" not in seen:
-        raise RuntimeError("decoder layer 0 was never called by the forward")
-    args, kwargs = seen["call"]
-    kwargs.pop("num_items_in_batch", None)
+        for handle in handles:
+            handle.remove()
+    missing = [idx for kind, idx in firsts.items() if kind not in seen]
+    if missing:
+        if not layer_types:
+            raise RuntimeError("decoder layer 0 was never called by the forward")
+        raise RuntimeError(f"decoder layer(s) {missing} never called by the forward")
+    for _args, kwargs in seen.values():
+        kwargs.pop("num_items_in_batch", None)
+    args, kwargs = seen[kinds[0]]
+    typed = seen if len(firsts) > 1 else {}
     return LayerCall(
         args=args,
         kwargs=kwargs,
         draws=tuple(tuple(layer) for layer in plan[:-1]),
         head_draws=tuple(plan[-1]) if plan else (),
+        layer_types=layer_types if typed else (),
+        typed=typed,
     )
+
+
+def _layer_types(causal: Any, n_layers: int) -> Tuple[str, ...]:
+    """Read the Qwen3.5 decoder layout from the text config."""
+    config = getattr(causal, "config", None)
+    if getattr(config, "model_type", "") not in _QWEN35_ARCHS:
+        return ()
+    text = config.get_text_config() if hasattr(config, "get_text_config") else config
+    types = getattr(text, "layer_types", None)
+    listed = isinstance(types, (list, tuple)) and bool(types)
+    if not listed or not all(isinstance(kind, str) for kind in types):
+        raise ValueError(
+            f"{config.model_type} config.layer_types must be a non-empty list of layer-type "
+            f"strings, one per decoder layer: the decoder has {n_layers}"
+        )
+    if len(types) < n_layers:
+        raise ValueError(
+            f"config.layer_types names {len(types)} layers, the decoder has {n_layers}"
+        )
+    return tuple(types[:n_layers])
 
 
 class RoutingGuard:
@@ -529,6 +599,8 @@ def _validate_route_preserving_mbr(layers: Sequence[Any], causal: Any) -> None:
             raise ValueError(
                 f"route-preserving MBR layer {index} requires grouped_expert_routes=True"
             )
+        if experts.pool is None:
+            raise ValueError(f"route-preserving MBR layer {index} requires an expert buffer pool")
         if any(
             getattr(experts, name, None)
             for name in (
@@ -592,11 +664,7 @@ def _route_preserving_deepseek_forward(
     attention_kwargs = {
         name: value
         for name, value in layer_kwargs.items()
-        if name in attention_parameters
-        or (
-            accepts_attention_kwargs
-            and name not in {"use_cache", "output_attentions", "past_key_values"}
-        )
+        if name in attention_parameters or accepts_attention_kwargs
     }
 
     residual = hidden_states
@@ -677,7 +745,9 @@ def _patched_route_preserving_forward(layer: Any, capture: List[Dict[str, Any]])
 
 
 @contextmanager
-def _defer_decoder_forward_hooks(layer: Any) -> Iterator[Tuple[Any, Any, List[Any]]]:
+def _defer_decoder_forward_hooks(
+    layer: Any, *, split_backward: bool
+) -> Iterator[Tuple[Any, Any, List[Any]]]:
     """Hide marked hooks during the placeholder call and capture real wrapper inputs."""
     inner = getattr(layer, "inner", layer)
     wrapper_hooks = layer._forward_hooks
@@ -692,6 +762,11 @@ def _defer_decoder_forward_hooks(layer: Any) -> Iterator[Tuple[Any, Any, List[An
             for hook_id, hook in hooks.items()
         ):
             raise ValueError("route-preserving MBR requires explicitly marked deferred hooks")
+    if split_backward and (wrapper_hooks or inner_hooks):
+        raise RuntimeError(
+            "mbr_split_backward does not support deferred decoder forward hooks: "
+            "a hook may read tensors that phase one would sum group-wide"
+        )
 
     def record_inputs(_module: Any, args: Any, kwargs: Any) -> None:
         wrapper_inputs.append((args, dict(kwargs)))
@@ -886,14 +961,15 @@ class L2LStep:
             len(self.layers),
         )
 
-    def _layer(self, module: Any, hidden: Any, state: Any, call: LayerCall) -> Any:
+    def _layer(self, module: Any, hidden: Any, state: Any, call: LayerCall, idx: int = 0) -> Any:
         # ``state`` is where accumulation's stream stands before this (micro-batch, layer)
         # pair, so the forward and the recompute in the backward draw the same mask in any
         # visiting order. ``None`` without dropout.
         from soup_cli.utils import l2l_rng
 
         with l2l_rng.state_at(state) if state is not None else nullcontext():
-            out = module(hidden, *call.args, **call.kwargs)
+            args, kwargs = call.for_layer(idx)
+            out = module(hidden, *args, **kwargs)
         return out[0] if isinstance(out, tuple) else out
 
     def _route_preserving_layer_window(
@@ -904,8 +980,10 @@ class L2LStep:
         calls: Sequence[LayerCall],
         group_size: int,
         deferred_hooks: Tuple[Any, Any, List[Any]],
+        *,
         split_records: Optional[List[Dict[str, Any]]] = None,
         reverse_graph_order: bool = False,
+        preserve_expert_shapes: bool = False,
     ) -> Tuple[List[Any], List[Tuple[Any, Any]], List[List[int]], Dict[str, int]]:
         """Run each layer's attention/router per micro-batch, grouping only routed experts.
 
@@ -913,10 +991,9 @@ class L2LStep:
         its inputs and the residual path become fresh leaves and one record per group lists the
         per-micro-batch tensors behind them, so the caller can run the block's backward once
         and the rest of each micro-batch's backward on its own (see ``_split_group_backward``).
-        ``reverse_graph_order`` builds each group's micro-batches from the last to the first, in
-        the forward pass and the recompute alike (two-read replays router decisions in the order
-        the forward took them), so one backward over the group adds gradients in micro-batch
-        order (see ``mbr_ordered_backward``); rows, outputs and routes keep micro-batch order.
+        ``reverse_graph_order`` builds the micro-batches from the last to the first, in the
+        forward pass and the recompute alike (two-read replays router decisions in the order
+        the forward took them). Rows within a group, outputs and routes keep micro-batch order.
         """
         import torch
 
@@ -937,8 +1014,9 @@ class L2LStep:
 
         inner = getattr(module, "inner", module)
         wrapper_hooks, inner_hooks, wrapper_inputs = deferred_hooks
+        starts = range(0, len(hidden), group_size)
         with _patched_route_preserving_forward(module, captured):
-            for start in range(0, len(hidden), group_size):
+            for start in reversed(starts) if reverse_graph_order else starts:
                 indices = list(range(start, min(start + group_size, len(hidden))))
                 first_record = len(captured)
                 build_order = list(reversed(indices)) if reverse_graph_order else list(indices)
@@ -980,14 +1058,7 @@ class L2LStep:
                     or joined_ids.shape[0] != joined_hidden.shape[0]
                 ):
                     raise RuntimeError("route-preserving MBR joined token counts do not match")
-                # Two-read normally replaces recompute output with zeros. A decoder
-                # hook needs the actual value, so re-read experts for this call.
                 if split_records is not None:
-                    if wrapper_hooks or inner_hooks:
-                        raise RuntimeError(
-                            "mbr_split_backward does not support deferred decoder forward hooks: "
-                            "a hook may read tensors that phase one would sum group-wide"
-                        )
                     split_records.append(
                         _cut_group_graph(indices, rows, joined_hidden, joined_weights, sizes)
                     )
@@ -997,16 +1068,19 @@ class L2LStep:
                 else:
                     residuals = [row["residual"] for row in rows]
                     shared = [row["shared_output"] for row in rows]
-                previous_materialize = experts._mbr_materialize_recompute
-                experts._mbr_materialize_recompute = bool(wrapper_hooks or inner_hooks)
-                # Row counts of the joined micro-batches in micro-batch order, for hooks that
-                # split the joined call (the call order of the micro-batches may be reversed).
-                experts._mbr_group_sizes = list(sizes)
+                # Two-read normally replaces recompute output with zeros. A decoder
+                # hook needs the actual value, so re-read experts for this call.
+                previous_materialize = experts.materialize_recompute
+                experts.materialize_recompute = previous_materialize or bool(
+                    wrapper_hooks or inner_hooks
+                )
                 try:
-                    joined_output = experts(joined_hidden, joined_ids, joined_weights)
+                    joined_output = experts(
+                        joined_hidden, joined_ids, joined_weights,
+                        group_sizes=sizes if preserve_expert_shapes else None,
+                    )
                 finally:
-                    experts._mbr_materialize_recompute = previous_materialize
-                    experts._mbr_group_sizes = None
+                    experts.materialize_recompute = previous_materialize
                 unique_experts_by_group.append(len(experts.last_trace))
                 if joined_output.shape != joined_hidden.shape:
                     raise RuntimeError(
@@ -1037,6 +1111,9 @@ class L2LStep:
 
         if any(output is None for output in outputs) or any(route is None for route in routes):
             raise RuntimeError("route-preserving MBR left a micro-batch without a layer output")
+        if reverse_graph_order:
+            groups.reverse()
+            unique_experts_by_group.reverse()
         return (
             outputs,
             routes,
@@ -1144,11 +1221,12 @@ class L2LStep:
         micro_batches: Sequence[Any],
         store: Any,
         *,
-        n_items: Optional[int] = None,
+        n_items: Any = None,
         labels: Optional[Sequence[Any]] = None,
         calls: Optional[Sequence[LayerCall]] = None,
         head: Optional[LossHead] = None,
         reference: Union[ReferencePass, Sequence[ReferencePass], None] = None,
+        scaler: Any = None,
         routing_budget: Optional[Tuple[int, int]] = None,
         route_preserving_mbr: bool = False,
         mbr_group_size: Optional[int] = None,
@@ -1165,6 +1243,10 @@ class L2LStep:
         ``head`` replaces the SFT head and loss (see :data:`LossHead`); it owns its labels
         and its scale, so it excludes ``labels`` and ``n_items``.
 
+        ``scaler`` optionally scales each head loss before backward. The scale propagates
+        through the recomputed layers, and Accelerate handles unscaling and skipped
+        optimizer steps. The returned losses are unscaled.
+
         ``reference`` adds the gradient-free passes (one :class:`ReferencePass` or a sequence
         of them). It refuses a model whose layers draw dropout: accumulation's extra forwards
         would draw masks too, and the replay of ``l2l_rng`` covers the policy's draws only.
@@ -1174,10 +1256,11 @@ class L2LStep:
         experts and grouped route dispatch. ``mbr_group_size`` defaults to the full window.
         ``mbr_split_backward`` runs each group's backward in two phases (grouped experts once,
         then the rest per micro-batch), so LoRA gradients add up in the order of group size 1.
-        ``mbr_ordered_backward`` gets the same order in one engine call per group: the backward
-        recompute builds each group's micro-batches from the last to the first, so the engine
+        ``mbr_ordered_backward`` gets the same order in one engine call per MoE layer: the backward
+        recompute builds the micro-batches from the last to the first, so the engine
         (highest sequence number first) meets micro-batch 0's nodes first and adds every
         weight's contributions in micro-batch order. It excludes ``mbr_split_backward``.
+        Batch-invariant experts use joined matmuls and split backward by default.
         """
         if type(route_preserving_mbr) is not bool:
             raise ValueError("route_preserving_mbr must be a bool")
@@ -1233,6 +1316,7 @@ class L2LStep:
                         head,
                         reference,
                         backward_floor=floor,
+                        scaler=scaler,
                         route_preserving_mbr=True,
                         mbr_group_size=mbr_group_size,
                         collect_phase_stats=collect_phase_stats,
@@ -1257,6 +1341,7 @@ class L2LStep:
                             head,
                             reference,
                             backward_floor=floor,
+                            scaler=scaler,
                             collect_phase_stats=collect_phase_stats,
                         )
         finally:
@@ -1270,7 +1355,7 @@ class L2LStep:
         self,
         micro_batches: Sequence[Any],
         store: Any,
-        n_items: Optional[int],
+        n_items: Any,
         labels: Optional[Sequence[Any]],
         calls: Optional[Sequence[LayerCall]],
         guard: Optional[RoutingGuard],
@@ -1278,6 +1363,7 @@ class L2LStep:
         reference: Union[ReferencePass, Sequence[ReferencePass], None] = None,
         *,
         backward_floor: int,
+        scaler: Any = None,
         route_preserving_mbr: bool = False,
         mbr_group_size: Optional[int] = None,
         collect_phase_stats: bool = False,
@@ -1300,6 +1386,7 @@ class L2LStep:
         # The final optimizer window can contain fewer micro-batches than the configured
         # capacity; run that shorter window as one group instead of rejecting it.
         group_size = k if mbr_group_size is None else min(mbr_group_size, k)
+        preserve_expert_shapes = mbr_split_backward or mbr_ordered_backward
         if k > store.k:
             raise ValueError(f"{k} micro-batches, but the activation store holds {store.k}")
         if calls is None:
@@ -1311,7 +1398,14 @@ class L2LStep:
                 labels = micro_batches
             elif len(labels) != k:
                 raise ValueError(f"{len(labels)} label tensors for {k} micro-batches")
-            total = label_tokens(micro_batches) if n_items is None else int(n_items)
+            pool = getattr(self.runtime, "expert_pool", None)
+            if n_items is None:
+                total = label_tokens(micro_batches)
+            elif getattr(pool, "group_compute", None) is not None:
+                # Match the native causal loss operand under the grouped training recipe.
+                total = n_items
+            else:
+                total = int(n_items)
             head = sft_head(labels, total)
 
         passes = as_passes(reference)
@@ -1369,11 +1463,18 @@ class L2LStep:
                 if idx >= backward_floor:
                     for mb in range(k):
                         store.put(idx, mb, hidden[mb])
-                if route_preserving_mbr and _streamed_moe_experts(layer) is not None:
+                experts = _streamed_moe_experts(layer) if route_preserving_mbr else None
+                if experts is not None:
+                    invariant_gemm = experts.expert_gemm == "batch_invariant"
                     pair = contexts.get(idx)
                     before = self._expert_read_snapshot() if phase_stats is not None else None
                     with (
-                        _defer_decoder_forward_hooks(layer) as deferred_hooks,
+                        _defer_decoder_forward_hooks(
+                            layer,
+                            split_backward=mbr_split_backward or (
+                                invariant_gemm and not mbr_ordered_backward
+                            ),
+                        ) as deferred_hooks,
                         pair[0] if pair else nullcontext(),
                     ):
                         layer_outputs, layer_routes, layer_groups, dispatch = (
@@ -1385,6 +1486,9 @@ class L2LStep:
                                 group_size,
                                 deferred_hooks,
                                 reverse_graph_order=mbr_ordered_backward,
+                                preserve_expert_shapes=(
+                                    preserve_expert_shapes and not invariant_gemm
+                                ),
                             )
                         )
                     for mb in range(k):
@@ -1435,6 +1539,7 @@ class L2LStep:
                                 hidden[mb],
                                 states[mb][idx] if states else None,
                                 calls[mb],
+                                idx,
                             )
                     if before is not None:
                         after = self._expert_read_snapshot()
@@ -1451,7 +1556,7 @@ class L2LStep:
                     # ``guard.record``, so the routing guard sees the policy forward only.
                     with self._pass_adapters(spec):
                         for mb in range(k):
-                            current[mb] = self._layer(layer, current[mb], None, spec_calls[mb])
+                            current[mb] = self._layer(layer, current[mb], None, spec_calls[mb], idx)
             for spec, current in zip(passes, pass_hidden):
                 spec.outputs.clear()
                 with self._pass_adapters(spec):
@@ -1471,7 +1576,7 @@ class L2LStep:
             ):
                 loss = head(self.causal, self.owner, last, mb)
             with self._backward_context(micro_batches[mb]):
-                loss.backward()
+                (loss if scaler is None else scaler.scale(loss)).backward()
             losses.append(loss.detach())
             grads.append(last.grad)
 
@@ -1481,18 +1586,34 @@ class L2LStep:
             saved = layer.use_checkpoint
             layer.use_checkpoint = False
             try:
-                if route_preserving_mbr and _streamed_moe_experts(layer) is not None:
+                experts = _streamed_moe_experts(layer) if route_preserving_mbr else None
+                if experts is not None:
+                    invariant_gemm = experts.expert_gemm == "batch_invariant"
+                    split_backward = mbr_split_backward or (
+                        invariant_gemm and not mbr_ordered_backward
+                    )
                     inputs = [store.get(idx, mb).requires_grad_(True) for mb in range(k)]
                     pair = contexts.pop(idx, None)
                     before_recompute = (
                         self._expert_read_snapshot() if phase_stats is not None else None
                     )
                     split_records: Optional[List[Dict[str, Any]]] = (
-                        [] if mbr_split_backward else None
+                        [] if split_backward else None
+                    )
+                    # Distinct bf16 casts round each adapter gradient before the fp32 sum,
+                    # as separate L2L backward calls do even when they reuse the same cast.
+                    device_type = inputs[0].device.type
+                    autocast = (
+                        torch.autocast(device_type, cache_enabled=False)
+                        if mbr_ordered_backward and torch.is_autocast_enabled(device_type)
+                        else nullcontext()
                     )
                     with (
                         torch.enable_grad(),
-                        _defer_decoder_forward_hooks(layer) as deferred_hooks,
+                        autocast,
+                        _defer_decoder_forward_hooks(
+                            layer, split_backward=split_backward
+                        ) as deferred_hooks,
                         pair[1] if pair else nullcontext(),
                     ):
                         outputs, layer_routes, layer_groups, dispatch = (
@@ -1503,8 +1624,11 @@ class L2LStep:
                                 calls,
                                 group_size,
                                 deferred_hooks,
-                                split_records,
+                                split_records=split_records,
                                 reverse_graph_order=mbr_ordered_backward,
+                                preserve_expert_shapes=(
+                                    preserve_expert_shapes and not invariant_gemm
+                                ),
                             )
                         )
                     after_recompute = (
@@ -1563,7 +1687,10 @@ class L2LStep:
                         )
                         gate_weight_max_abs = float(weight_delta.abs().max().item())
                         before_backward = self._expert_read_snapshot()
-                    for position, group in enumerate(layer_groups):
+                    # One ordered backward over the layer preserves the running sum across
+                    # group boundaries as well as within each group.
+                    backward_groups = [range(k)] if mbr_ordered_backward else layer_groups
+                    for position, group in enumerate(backward_groups):
                         if split_records is not None:
                             _split_group_backward(
                                 split_records[position],
@@ -1599,7 +1726,7 @@ class L2LStep:
                             "backward_dX",
                             before_backward,
                             after_backward,
-                            layer_calls=len(layer_groups),
+                            layer_calls=len(backward_groups),
                             tokens=sum(int(value.shape[0] * value.shape[1]) for value in inputs),
                         )
                         layer_stats["recompute_forward"].update(dispatch)
@@ -1626,7 +1753,7 @@ class L2LStep:
                             pair[1] if pair else nullcontext(),
                         ):
                             out = self._layer(
-                                layer, inputs, states[mb][idx] if states else None, calls[mb]
+                                layer, inputs, states[mb][idx] if states else None, calls[mb], idx
                             )
                         phase_recompute_after = (
                             self._expert_read_snapshot() if phase_stats is not None else None

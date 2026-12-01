@@ -670,7 +670,7 @@ Usage: `soup bench infer [OPTIONS] MODEL`
 | `--prompts-file` | text |  |  | Path to custom prompts file (.txt or .jsonl) |
 | `--p50` | flag | off |  | Print p50 (median) per-prompt latency. v0.53.9 #26. |
 | `--p95` | flag | off |  | Print p95 per-prompt latency. v0.53.9 #26. |
-| `--backend` | text | `auto` |  | Inference backend hint: auto (default) \| transformers \| mlx. v0.53.9 #28. |
+| `--backend` | text | `auto` |  | auto (default) \| transformers. soup bench measures the transformers engine; another backend is refused, and an auto-detected one is named and benchmarked as transformers (#1811). |
 | `--cuda-graphs` | flag | off |  | Experimental CUDA graph decode for resident, unquantized Qwen2/Llama models. |
 
 ### `soup bench train`
@@ -1528,7 +1528,7 @@ Usage: `soup data recipe [OPTIONS] PATH`
 
 ### `soup data register`
 
-Register a local dataset by name for use in soup.yaml.
+Record a local dataset under a name in \~/.soup/datasets.json (listed by 'soup data registry'); data.train in soup.yaml takes the file path, not the registered name.
 
 Usage: `soup data register [OPTIONS] [NAME_ARG] [PATH_ARG]`
 
@@ -1616,6 +1616,8 @@ Usage: `soup data split [OPTIONS] PATH`
 | `--stratify` | text |  |  | Field name for stratified splitting (preserves category distribution) |
 | `--stratify-semantic` | flag | off |  | Use semantic clustering (TF-IDF + K-Means) to perform stratified splitting without requiring a category field |
 | `--num-clusters` | integer |  |  | Number of semantic clusters to use for semantic stratified splitting (default: 5) |
+| `--by-time` | text |  |  | Split by this timestamp field: the oldest rows train, the newest rows test. Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or milliseconds; years, compact dates and date-times (20260102, 20260102120000), microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is read as seconds |
+| `--embargo-days` | float |  |  | With --by-time, drop rows closer than this to the first row of the next split |
 
 ### `soup data stats`
 
@@ -1677,6 +1679,7 @@ Usage: `soup data validate [OPTIONS] PATH`
 | `--format`, `-f` | text | `auto` |  | Expected format: auto, alpaca, sharegpt, chatml, dpo, kto, plaintext |
 | `--min-valid-fraction` | float, 0.0 to 1.0 | `0.0` |  | Exit 2 when the fraction of valid rows is below this value |
 | `--result-json` | flag | off |  | Emit a machine-readable result (preview) |
+| `--json` | flag | off |  | Print one JSON validation report to stdout; messages go to stderr |
 
 ## `soup delinearize-llama4`
 

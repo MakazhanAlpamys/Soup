@@ -241,13 +241,15 @@ class TestMLXRouting:
         assert mlx_routing.MLX_TRAINER_REGISTRY["sft"].__name__ == "MLXSFTTrainerWrapper"
         assert mlx_routing.MLX_TRAINER_REGISTRY["dpo"].__name__ == "MLXDPOTrainerWrapper"
         assert mlx_routing.MLX_TRAINER_REGISTRY["grpo"].__name__ == "MLXGRPOTrainerWrapper"
+        assert (
+            mlx_routing.MLX_TRAINER_REGISTRY["embedding"].__name__ == "MLXEmbeddingTrainerWrapper"
+        )
 
     def test_mlx_unsupported_task_rejected(self):
         from soup_cli.trainer import mlx_routing
 
         assert "ppo" not in mlx_routing.MLX_TRAINER_REGISTRY
         assert "pretrain" not in mlx_routing.MLX_TRAINER_REGISTRY
-        assert "embedding" not in mlx_routing.MLX_TRAINER_REGISTRY
 
 
 # ---------------------------------------------------------------------------
