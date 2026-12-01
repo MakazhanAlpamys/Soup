@@ -180,12 +180,20 @@ def test_selective_nontext_is_reported_and_refused_before_model_loading(modality
     from soup_cli.config.schema import SoupConfig
     from soup_cli.trainer.mlx_sft import MLXSFTTrainerWrapper
 
-    cfg = SoupConfig(
-        base="local-base", backend="mlx", modality=modality,
-        data={"train": "unused.jsonl", mode: True,
-              "train_on_responses_only": mode == "mask_history"},
-        training={"quantization": "none"},
-    )
+    if modality == "vision":
+        cfg = SoupConfig(
+            base="local-base", backend="mlx", modality="text",
+            data={"train": "unused.jsonl", mode: True,
+                  "train_on_responses_only": mode == "mask_history"},
+            training={"quantization": "none"},
+        ).model_copy(update={"modality": "vision"})
+    else:
+        cfg = SoupConfig(
+            base="local-base", backend="mlx", modality=modality,
+            data={"train": "unused.jsonl", mode: True,
+                  "train_on_responses_only": mode == "mask_history"},
+            training={"quantization": "none"},
+        )
     gaps = {entry.field: entry.status for entry in check_config(cfg)}
     assert gaps[f"data.{mode}"] == REJECTED
     with pytest.raises(ValueError, match="selective.*text SFT only"):
@@ -417,7 +425,13 @@ def test_nontext_doctor_omits_settings_refused_by_schema(modality, field):
                   data={'train': 'unused.jsonl'})
     with pytest.raises(ValueError, match=field):
         SoupConfig(**kwargs, training={field: True})
-    control = SoupConfig(**kwargs, training={field: False})
+    if modality == 'vision':
+        control = SoupConfig(
+            base='local-base', backend='mlx', modality='text',
+            data={'train': 'unused.jsonl'}, training={field: False},
+        ).model_copy(update={'modality': 'vision'})
+    else:
+        control = SoupConfig(**kwargs, training={field: False})
     assert f'training.{field}' not in {entry.field for entry in check_config(control)}
     assert f'training.{field}' not in {
         entry.field for entry in unsupported_for('sft', 'mlx', modality)

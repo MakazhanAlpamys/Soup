@@ -360,6 +360,7 @@ spelling is unchanged. See [the README's install section](../README.md#1-install
 | `vision` | `pip install "soup-cli[vision]"` | Vision / multimodal fine-tuning (Pillow) |
 | `audio` | `pip install "soup-cli[audio]"` | Audio / speech fine-tuning (librosa, soundfile) |
 | `mlx` | `pip install "soup-cli[mlx]"` | Standalone Apple Silicon backend for SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model with local data; `[train]` is not required |
+| `mlx-vision` | `pip install "soup-cli[mlx-vision]"` | Optional MLX-VLM vision runtime (`mlx-vlm==0.7.12`, `mlx>=0.32.4`, `transformers`, `datasets`, `opencv-python`, `fastapi`, `uvicorn`, `mlx-audio`, `cryptography`, and declared peers), kept separate from `[mlx]`; `backend: mlx` with `task: sft` and `modality: vision` stays refused until native MLX vision training lands (use `backend: transformers` for image training) |
 | `qat` | `pip install "soup-cli[qat]"` | torchao: FP8 training (`quantization_aware: fp8`), FP8 attention, NVFP4, the `ao_adamw_*` optimizers and `soup export --format torchao` |
 | `serve` | `pip install "soup-cli[serve]"` | Inference server (FastAPI + uvicorn) |
 | `serve-fast` | `pip install "soup-cli[serve-fast]"` | vLLM inference backend (2-4x throughput) |

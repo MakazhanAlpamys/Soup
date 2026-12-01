@@ -31,7 +31,7 @@ def _plain(text: str) -> str:
 # Heavy deps that the documented "light core" (v0.71.0 deps-split) excludes.
 # These live behind the [train] extra; the CLI must import without them.
 HEAVY = ("torch", "transformers", "accelerate", "peft", "trl", "datasets", "bitsandbytes",
-         "mlx", "mlx_lm", "safetensors")
+         "mlx", "mlx_lm", "mlx_vlm", "safetensors")
 
 _PROBE = (
     "import sys\n"

@@ -96,6 +96,13 @@ environment also needs the PyTorch/TRL Transformers backend: both extras now sha
 dataset still needs `datasets` because that data source owns the dependency; the
 local file path below does not.
 
+The optional `[mlx-vision]` extra pins `mlx-vlm==0.7.12` with `mlx>=0.32.4` and carries
+MLX-VLM's full declared dependency set (`datasets`, `opencv-python`, `fastapi`, `uvicorn`,
+`mlx-audio`, `cryptography`, and its remaining runtime peers) separately from `[mlx]` so
+text-only installs keep their existing floors and footprint. Native MLX vision training has
+not landed yet: `backend: mlx` with `task: sft` and `modality: vision` is refused at config
+load and in trainer routing. Use `backend: transformers` for image training today.
+
 `detect_device()` and `get_gpu_info()` recognise Apple Silicon when
 `backend: mlx` is set, preserving `training.quantization: 4bit` for
 `mlx-community` pre-quantized checkpoints instead of silently downgrading to

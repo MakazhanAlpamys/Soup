@@ -29,6 +29,26 @@ def detect_mlx() -> bool:
     return True
 
 
+def detect_mlx_vlm() -> bool:
+    """Return True if the optional ``mlx_vlm`` package is importable."""
+    try:
+        import mlx_vlm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def import_mlx_vlm() -> Any:
+    """Lazily import and return the ``mlx_vlm`` package (#1982)."""
+    try:
+        import mlx_vlm
+    except ImportError as exc:
+        raise ImportError(
+            'mlx-vlm is not installed. Install it with: pip install "soup-cli[mlx-vision]"'
+        ) from exc
+    return mlx_vlm
+
+
 def is_apple_silicon() -> bool:
     """Return True if the current machine is an Apple Silicon Mac."""
     return platform.system() == "Darwin" and platform.machine() in ("arm64", "aarch64")
