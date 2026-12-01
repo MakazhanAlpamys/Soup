@@ -77,8 +77,9 @@ if mode.get("sleep"):
 args = sys.argv[1:]
 prompt = ""
 for i, a in enumerate(args):
-    if a == "-p" and i + 1 < len(args):
-        prompt = args[i + 1]
+    if a == "-f" and i + 1 < len(args):
+        with open(args[i + 1], encoding="utf-8") as fh:
+            prompt = fh.read()
 
 forced = mode.get("force")
 if forced == "base":
@@ -118,14 +119,14 @@ def _fake_argv_log(script):
 
 
 def _no_llama_cli_env(monkeypatch, tmp_path):
-    """Point HOME/PATH/LLAMA_CPP_HOME at empty dirs so no binary resolves."""
+    """Point HOME/PATH/LLAMA_CPP_PATH at empty dirs so no binary resolves."""
     empty_home = tmp_path / "home"
     empty_home.mkdir()
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     monkeypatch.setenv("HOME", str(empty_home))
     monkeypatch.setenv("PATH", str(empty_bin))
-    monkeypatch.delenv("LLAMA_CPP_HOME", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
 
 
 # ---------------------------------------------------------------------------
@@ -163,8 +164,78 @@ def test_find_llama_cli_finds_soup_build_dir(monkeypatch, tmp_path):
     empty_bin.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("PATH", str(empty_bin))
-    monkeypatch.delenv("LLAMA_CPP_HOME", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
     assert find_llama_cli() == os.path.realpath(script)
+
+
+def test_find_llama_cli_finds_soup_bin_dir(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    bin_dir = home / ".soup" / "llama.cpp" / "bin"
+    bin_dir.mkdir(parents=True)
+    script = _fake_llama_cli(bin_dir)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
+    assert find_llama_cli() == os.path.realpath(script)
+
+
+def test_find_llama_cli_finds_llama_cpp_path_build_dir(monkeypatch, tmp_path):
+    checkout = tmp_path / "checkout"
+    built = checkout / "build" / "bin"
+    built.mkdir(parents=True)
+    script = _fake_llama_cli(built)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("LLAMA_CPP_PATH", str(checkout))
+    assert find_llama_cli() == os.path.realpath(script)
+
+
+def test_find_llama_cli_finds_llama_cpp_path_bin_dir(monkeypatch, tmp_path):
+    checkout = tmp_path / "checkout"
+    bin_dir = checkout / "bin"
+    bin_dir.mkdir(parents=True)
+    script = _fake_llama_cli(bin_dir)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("LLAMA_CPP_PATH", str(checkout))
+    assert find_llama_cli() == os.path.realpath(script)
+
+
+def test_find_llama_cli_finds_llama_cpp_path_top_level(monkeypatch, tmp_path):
+    """An extracted release has llama-cli at the checkout top level."""
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    script = _fake_llama_cli(checkout)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("LLAMA_CPP_PATH", str(checkout))
+    assert find_llama_cli() == os.path.realpath(script)
+
+
+def test_find_llama_cli_ignores_llama_cpp_home(monkeypatch, tmp_path):
+    """LLAMA_CPP_HOME is not a place any llama.cpp command reads."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    fake_home = tmp_path / "llama-home"
+    built = fake_home / "bin"
+    built.mkdir(parents=True)
+    _fake_llama_cli(built)
+    empty_bin = tmp_path / "empty-bin"
+    empty_bin.mkdir()
+    monkeypatch.setenv("HOME", str(home_dir))
+    monkeypatch.setenv("PATH", str(empty_bin))
+    monkeypatch.setenv("LLAMA_CPP_HOME", str(fake_home))
+    monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
+    with pytest.raises(FileNotFoundError):
+        find_llama_cli()
 
 
 def test_find_llama_cli_missing_names_the_search(monkeypatch, tmp_path):
@@ -172,7 +243,7 @@ def test_find_llama_cli_missing_names_the_search(monkeypatch, tmp_path):
     with pytest.raises(FileNotFoundError) as excinfo:
         find_llama_cli()
     assert "llama-cli not found" in str(excinfo.value)
-    assert "LLAMA_CPP_HOME" in str(excinfo.value)
+    assert "LLAMA_CPP_PATH" in str(excinfo.value)
 
 
 # ---------------------------------------------------------------------------
@@ -218,13 +289,50 @@ def test_gguf_evaluator_passes_greedy_flags(tmp_path):
     evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
     evaluator.generate("plain prompt", max_new_tokens=8)
     argv = _fake_argv_log(script)
+    tokens = argv.split()
     assert f"-m {gguf}" in argv
-    assert "-p plain prompt" in argv
+    assert "-f" in tokens
+    assert "-p" not in tokens
+    # The prompt never appears in argv: it travels in a temp file, so a
+    # leading "-" or "@file" prompt cannot be read as an option.
+    assert "plain prompt" not in argv
     assert "-n 8" in argv
     assert "--temp 0" in argv
     assert "--no-display-prompt" in argv
     assert "--log-disable" in argv
     assert "--simple-io" in argv
+
+
+def test_gguf_evaluator_hostile_prompt_reaches_model(tmp_path):
+    """A prompt starting with "-" or "@file" is the prompt, not an option.
+
+    The prompt travels in a temp file passed with -f, so it never appears
+    in argv at all; the fake binary reads it from the file and echoes it.
+    """
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    for hostile, expected in (
+        ("-nonsense", "base output"),
+        ("--temp", "base output"),
+        ("@file", "base output"),
+        ("DELTA -n", "adapted output"),
+    ):
+        out = evaluator.generate(hostile, max_new_tokens=8)
+        assert out.text.strip() == expected
+    tokens = _fake_argv_log(script).split()
+    # Four runs, each with one real "--temp 0" flag and one "-f" file.
+    assert tokens.count("--temp") == 4
+    assert tokens.count("-f") == 4
+    assert "-p" not in tokens
+    assert "-nonsense" not in tokens
+    assert "@file" not in tokens
+    assert "DELTA" not in tokens
+    # Every temp prompt file is removed after its run.
+    for i, token in enumerate(tokens):
+        if token == "-f":
+            assert not os.path.exists(tokens[i + 1])
 
 
 def test_gguf_evaluator_empty_prompt_runs_nothing(tmp_path):
@@ -314,6 +422,30 @@ def test_factory_run_with_gguf_exporter_intact_passes(tmp_path):
     assert result.base_nll == 2.0
     assert result.ref_nll == 1.0
     assert result.exported_nll is None
+    # The report names the binary that ran and the basis of the verdict.
+    assert result.llama_cli == os.path.realpath(tmp_path / "llama-cli")
+    data = json.loads(result.to_json())
+    assert data["verdict_basis"] == "greedy agreement only"
+    assert data["llama_cli"] == os.path.realpath(tmp_path / "llama-cli")
+
+
+def test_factory_run_with_gguf_exporter_no_evidence_when_adapter_changes_nothing(tmp_path):
+    """A GGUF run where the adapter changes nothing is NO_EVIDENCE (#3577)."""
+    ref_no_change = FunctionModelEvaluator(
+        lambda _p: "base output", nll_fn=lambda _texts: 2.0
+    )
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=lambda: ref_no_change,
+        exported_factory=_gguf_factory(tmp_path),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is False
+    assert result.verdict == "NO_EVIDENCE"
+    assert result.active_prompt_count == 0
+    assert result.exported_nll is None
+    data = json.loads(result.to_json())
+    assert data["verdict_basis"] == "greedy agreement only"
 
 
 def test_factory_run_with_gguf_exporter_destroyed_delta_fails(tmp_path):
@@ -479,6 +611,12 @@ def test_smoke_real_llama_cli_tiny_gguf_passes(tmp_path):
     assert result.active_prompt_count >= 1
     assert result.exported_nll is None
 
+    # Hostile prompts reach the real binary through -f, not as argv options.
+    gguf_eval = make_gguf_evaluator(str(gguf_path), llama_cli=str(llama_cli))
+    for hostile in ("-nonsense", "--temp", "@file"):
+        out = gguf_eval.generate(hostile, max_new_tokens=8)
+        assert isinstance(out.text, str)
+
 
 
 def _setup_gguf_dirs(tmp_path):
@@ -502,14 +640,14 @@ def _put_fake_on_path(monkeypatch, tmp_path):
         "PATH", str(bin_dir) + os.pathsep + os.environ.get("PATH", "")
     )
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.delenv("LLAMA_CPP_HOME", raising=False)
+    monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
     return script
 
 
 def test_cli_gguf_intact_passes(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     adapter_dir, gguf_file, prompts = _setup_gguf_dirs(tmp_path)
-    _put_fake_on_path(monkeypatch, tmp_path)
+    script = _put_fake_on_path(monkeypatch, tmp_path)
 
     with patch("soup_cli.eval.export_check.make_hf_evaluator") as mock_hf_eval, \
          patch("soup_cli.eval.export_check.make_hf_adapter_evaluator") as mock_ref_eval:
@@ -530,6 +668,8 @@ def test_cli_gguf_intact_passes(tmp_path, monkeypatch):
     assert data["base_nll"] == 2.0
     assert data["ref_nll"] == 1.0
     assert data["exported_nll"] is None
+    assert data["verdict_basis"] == "greedy agreement only"
+    assert data["llama_cli"] == os.path.realpath(script)
 
 
 def test_cli_gguf_destroyed_delta_fails_gate(tmp_path, monkeypatch):

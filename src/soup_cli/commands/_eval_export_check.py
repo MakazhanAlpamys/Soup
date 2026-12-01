@@ -358,15 +358,18 @@ def register(app: typer.Typer, console: Console) -> None:
 
         # --- Summary panel (table format only) ---
         if fmt == "table":
-            if exported_format == "gguf":
+            if exported_format == "gguf" and not result.stub:
                 # The verdict for a GGUF export rests on greedy-output
-                # agreement: llama-cli has no prompt-text NLL path, so the
-                # exported NLL is absent while base/reference NLLs are shown.
-                console.print(
-                    "[dim]NLL is not computed for the GGUF export "
-                    "(llama-cli has no prompt-text NLL path); the verdict "
-                    "uses greedy-output agreement.[/]"
+                # agreement only: llama-cli has no prompt-text NLL path, so
+                # the exported NLL is absent while base/reference NLLs are
+                # shown. The note also names the binary that ran.
+                note = (
+                    "[dim]GGUF export: no NLL (llama-cli has no prompt-text "
+                    "NLL path); the verdict rests on greedy agreement only."
                 )
+                if result.llama_cli:
+                    note += f" llama-cli: {for_terminal(result.llama_cli)}"
+                console.print(note + "[/]")
             if result.stub:
                 summary = (
                     "[red]EXPORT CHECK FAILED[/] — Stub generators cannot verify export fidelity."

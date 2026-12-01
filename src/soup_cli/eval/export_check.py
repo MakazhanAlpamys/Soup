@@ -45,6 +45,7 @@ from __future__ import annotations
 import math
 import os
 import subprocess  # noqa: S404 — list-args invocation only, never a shell
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Union
@@ -320,6 +321,9 @@ class ExportCheckResult:
     exported_nll: Optional[float] = None
     verdict: str = "PASS"
     stub: bool = False
+    #: Absolute path of the llama-cli binary that ran the exported stage,
+    #: for GGUF runs; None for safetensors runs and stub runs.
+    llama_cli: Optional[str] = None
 
     def to_json(self) -> str:
         import json
@@ -340,6 +344,16 @@ class ExportCheckResult:
             for field in ("prompt", "base_output", "ref_output", "exported_output"):
                 row[field] = for_terminal(row[field])
 
+        # What the verdict rested on: without an exported NLL (GGUF runs —
+        # llama-cli has no prompt-text NLL path) it is greedy-output
+        # agreement only; with one, the NLL closer-to-base check also ran.
+        if self.stub:
+            verdict_basis = "stub generators"
+        elif self.exported_nll is None:
+            verdict_basis = "greedy agreement only"
+        else:
+            verdict_basis = "greedy agreement and NLL"
+
         payload: dict[str, Any] = {
             "overall_agreement": self.overall_agreement,
             "exact_match_rate": self.exact_match_rate,
@@ -347,9 +361,11 @@ class ExportCheckResult:
             "delta_lost": self.delta_lost,
             "passed": self.passed,
             "verdict": self.verdict,
+            "verdict_basis": verdict_basis,
             "base_nll": self.base_nll,
             "ref_nll": self.ref_nll,
             "exported_nll": self.exported_nll,
+            "llama_cli": self.llama_cli,
             "rows": rows,
         }
         if self.stub:
@@ -523,6 +539,7 @@ def _aggregate_rows_and_nll(
     exp_nll_val: Optional[float],
     min_agreement: float,
     stub: bool,
+    llama_cli: Optional[str] = None,
 ) -> ExportCheckResult:
     """Shared aggregation logic used by run_export_check and
     run_export_check_from_factories.
@@ -621,6 +638,7 @@ def _aggregate_rows_and_nll(
         exported_nll=exp_nll_val,
         verdict=verdict,
         stub=stub,
+        llama_cli=llama_cli,
     )
 
 
@@ -702,6 +720,8 @@ def run_export_check_from_factories(
     exp_nll_val: Optional[float] = None
     if compute_nll and not stub and getattr(exp_eval, "supports_nll", True):
         exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
+    # The report names the binary that ran the exported stage (GGUF runs).
+    exp_llama_cli = getattr(exp_eval, "llama_cli_path", None)
     del exp_eval
     gc.collect()
 
@@ -715,6 +735,7 @@ def run_export_check_from_factories(
         exp_nll_val=exp_nll_val,
         min_agreement=min_agreement,
         stub=stub,
+        llama_cli=exp_llama_cli,
     )
 
 
@@ -783,6 +804,9 @@ def run_export_check(
         if getattr(exp_eval, "supports_nll", True):
             exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
 
+    # The report names the binary that ran the exported stage (GGUF runs).
+    exp_llama_cli = getattr(exp_eval, "llama_cli_path", None)
+
     return _aggregate_rows_and_nll(
         prompts=effective_prompts,
         base_outputs=base_outputs,
@@ -793,6 +817,7 @@ def run_export_check(
         exp_nll_val=exp_nll_val,
         min_agreement=min_agreement,
         stub=stub,
+        llama_cli=exp_llama_cli,
     )
 
 
@@ -980,9 +1005,11 @@ def find_llama_cli(*, explicit: Optional[str] = None) -> str:
 
     Search order (first hit wins):
     1. ``explicit`` — a path passed by the caller (e.g. ``--llama-cli``).
-    2. ``$LLAMA_CPP_HOME/bin`` and ``$LLAMA_CPP_HOME/build/bin``.
-    3. ``~/.soup/llama.cpp/build/bin`` — the pinned build ``soup export``
-       creates when it converts a model.
+    2. The ``build/bin``, ``bin``, and top-level directories of the
+       llama.cpp checkout named by ``$LLAMA_CPP_PATH`` — the same variable
+       ``soup export`` reads for its ``--llama-cpp`` checkout.
+    3. The same three directories of ``~/.soup/llama.cpp`` — the pinned
+       build ``soup export`` creates when it converts a model.
     4. The directories on PATH — the same lookup ``soup llama cli`` uses.
 
     The pinned build wins over PATH on purpose: the completion parser is
@@ -1002,13 +1029,18 @@ def find_llama_cli(*, explicit: Optional[str] = None) -> str:
         )
 
     search_entries: list[str] = []
-    llama_home = os.environ.get("LLAMA_CPP_HOME")
-    if llama_home:
-        search_entries.append(os.path.join(llama_home, "bin"))
-        search_entries.append(os.path.join(llama_home, "build", "bin"))
+    llama_cpp_path = os.environ.get("LLAMA_CPP_PATH")
+    if llama_cpp_path:
+        checkout = os.path.abspath(llama_cpp_path)
+        search_entries.append(os.path.join(checkout, "build", "bin"))
+        search_entries.append(os.path.join(checkout, "bin"))
+        search_entries.append(checkout)
     from soup_cli.utils.constants import SOUP_DIR
 
-    search_entries.append(str(Path.home() / SOUP_DIR / "llama.cpp" / "build" / "bin"))
+    soup_llama = Path.home() / SOUP_DIR / "llama.cpp"
+    search_entries.append(str(soup_llama / "build" / "bin"))
+    search_entries.append(str(soup_llama / "bin"))
+    search_entries.append(str(soup_llama))
     search_entries.append(os.environ.get("PATH", os.defpath))
     search_path = os.pathsep.join(entry for entry in search_entries if entry)
     try:
@@ -1017,7 +1049,7 @@ def find_llama_cli(*, explicit: Optional[str] = None) -> str:
         raise FileNotFoundError(
             "llama-cli not found. Install llama.cpp (the pinned b12423 build "
             "from 'soup export' lands in ~/.soup/llama.cpp), put llama-cli on "
-            "PATH, or set LLAMA_CPP_HOME to the llama.cpp checkout. Searched: "
+            "PATH, or set LLAMA_CPP_PATH to the llama.cpp checkout. Searched: "
             f"{search_path}"
         ) from exc
 
@@ -1062,6 +1094,14 @@ class LlamaCppGGUFBackendEvaluator:
     passthrough template (see :data:`_LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH`)
     so the prompt reaches the model raw instead of wrapped in ChatML.
 
+    The prompt reaches the binary through a file (``-f``), never as an
+    argv value: a prompt starting with ``-`` or ``@file`` would otherwise
+    be read by the binary's option parser instead of as the prompt. ``-f``
+    feeds the file through the same chat template and the binary echoes
+    the prompt the same way, so the completion parser is unchanged
+    (verified on b12423: identical echo and completion for the same
+    prompt via ``-p`` and ``-f``).
+
     Two behaviours of the binary are handled explicitly. It enters its REPL
     after the first generation and waits on stdin, so stdin is
     ``DEVNULL``: end-of-file there makes it exit after one generation
@@ -1101,46 +1141,66 @@ class LlamaCppGGUFBackendEvaluator:
 
         self._env = filtered_environment(LLAMA_ENV_ALLOWLIST, os.environ)
 
+    @property
+    def llama_cli_path(self) -> str:
+        """Absolute path of the llama-cli binary this evaluator runs."""
+        return self._llama_cli
+
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
         if not prompt:
             return GenerationOutput(text="", token_ids=[])
-        argv = [
-            self._llama_cli,
-            "-m", self._gguf_path,
-            "-p", prompt,
-            "-n", str(max_new_tokens),
-            "--temp", "0",
-            "--no-display-prompt",
-            "--log-disable",
-            "--simple-io",
-            "--chat-template", _LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH,
-        ]
+        # The prompt goes through a temp file (see the class docstring):
+        # it must never appear in argv, where a leading ``-`` or ``@file``
+        # would be read as an option. The file holds the exact prompt and
+        # is removed after the run, even when the run fails or times out.
+        prompt_file = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", suffix=".txt", delete=False
+        )
         try:
-            proc = subprocess.run(  # noqa: S603 — list args, no shell
-                argv,
-                capture_output=True,
-                text=True,
-                timeout=self._timeout_seconds,
-                env=self._env,
-                stdin=subprocess.DEVNULL,
-                check=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise RuntimeError(
-                f"llama-cli timed out after {self._timeout_seconds}s on a prompt "
-                f"starting {prompt[:40]!r}; the GGUF run is stuck or far slower "
-                "than a tiny CPU model should be."
-            ) from exc
-        except OSError as exc:
-            raise RuntimeError(f"failed to launch llama-cli: {exc}") from exc
-        if proc.returncode != 0:
-            tail = strip_control(proc.stderr[-_LLAMA_CLI_STDERR_TAIL_CHARS:])
-            raise RuntimeError(
-                f"llama-cli exited {proc.returncode} for '{self._gguf_path}'"
-                + (f": {tail}" if tail else "")
-            )
-        text = _extract_completion(strip_control(proc.stdout), prompt)
-        return GenerationOutput(text=text, token_ids=list(text.encode("utf-8")))
+            prompt_file.write(prompt)
+            prompt_file.close()
+            argv = [
+                self._llama_cli,
+                "-m", self._gguf_path,
+                "-f", prompt_file.name,
+                "-n", str(max_new_tokens),
+                "--temp", "0",
+                "--no-display-prompt",
+                "--log-disable",
+                "--simple-io",
+                "--chat-template", _LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH,
+            ]
+            try:
+                proc = subprocess.run(  # noqa: S603 — list args, no shell
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    timeout=self._timeout_seconds,
+                    env=self._env,
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"llama-cli timed out after {self._timeout_seconds}s on a prompt "
+                    f"starting {prompt[:40]!r}; the GGUF run is stuck or far slower "
+                    "than a tiny CPU model should be."
+                ) from exc
+            except OSError as exc:
+                raise RuntimeError(f"failed to launch llama-cli: {exc}") from exc
+            if proc.returncode != 0:
+                tail = strip_control(proc.stderr[-_LLAMA_CLI_STDERR_TAIL_CHARS:])
+                raise RuntimeError(
+                    f"llama-cli exited {proc.returncode} for '{self._gguf_path}'"
+                    + (f": {tail}" if tail else "")
+                )
+            text = _extract_completion(strip_control(proc.stdout), prompt)
+            return GenerationOutput(text=text, token_ids=list(text.encode("utf-8")))
+        finally:
+            try:
+                os.unlink(prompt_file.name)
+            except OSError:
+                pass
 
     def compute_nll(self, texts: list[str]) -> float:  # noqa: ARG002
         raise NotImplementedError(
@@ -1263,6 +1323,8 @@ def render_markdown(result: ExportCheckResult) -> str:
         lines.append(f"**Reference NLL:** {result.ref_nll:.4f}")
     if result.exported_nll is not None:
         lines.append(f"**Exported NLL:** {result.exported_nll:.4f}")
+    if result.llama_cli is not None:
+        lines.append(f"**llama-cli:** {for_terminal(result.llama_cli)}")
     lines.append(f"**Delta lost:** {'yes' if result.delta_lost else 'no'}")
     lines.append(f"**Result:** {'PASS' if result.passed else 'FAIL'} ({result.verdict})")
     return "\n".join(lines)
