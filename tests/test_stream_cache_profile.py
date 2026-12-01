@@ -727,3 +727,141 @@ def test_reuse_with_a_malformed_history_keeps_ordinary_streaming_and_names_the_f
                             model=object(), optimizer=object())
     assert "invalid history" in messages[-1] and "broken-history.json" in messages[-1]
     assert not callback.recording
+
+
+@pytest.mark.parametrize(("fields", "message"), [
+    ({"ram_mib": -1}, "cache profile counts must be non-negative integers"),
+    ({"retained_layers": True}, "cache profile counts must be non-negative integers"),
+    ({"gpu_indices": (2, 1)}, "invalid cache profile layer indices"),
+    ({"ram_indices": (-1, 3)}, "invalid cache profile layer indices"),
+    ({"ram_indices": (0, 0)}, "invalid cache profile layer indices"),
+    ({"resident_count": 3}, "cache profile resident count differs from indices"),
+    ({"ram_mib": 0}, "disabled RAM cache has layer indices"),
+    ({"baseline_allocated": 0}, "resident profile requires the original baseline footprint"),
+    ({"baseline_reserved": 99}, "resident profile requires the original baseline footprint"),
+    ({"ram_indices": (0, 2)}, "profile RAM and GPU caches must be disjoint"),
+])
+def test_an_inconsistent_measurement_is_refused(fields, message):
+    with pytest.raises(ValueError) as excinfo:
+        replace(rows()[1], **fields)
+    assert str(excinfo.value) == message
+
+
+@pytest.mark.parametrize(("updates", "ceilings", "message"), [
+    (0, {}, "invalid cache profile workload or RAM ceiling"),
+    (True, {}, "invalid cache profile workload or RAM ceiling"),
+    (10, {"ram_mib": -1}, "invalid cache profile workload or RAM ceiling"),
+    (10, {"ram_mib": 1.5}, "invalid cache profile workload or RAM ceiling"),
+    (10, {"resident_limit": -1}, "invalid cache profile GPU ceiling"),
+    (10, {"resident_limit": True}, "invalid cache profile GPU ceiling"),
+    (10, {"resident_limit": "all"}, "invalid cache profile GPU ceiling"),
+])
+def test_a_bad_ceiling_is_refused(updates, ceilings, message):
+    with pytest.raises(ValueError) as excinfo:
+        choose_cache(rows(), updates, **{"ram_mib": 0, "resident_limit": 0, **ceilings})
+    assert str(excinfo.value) == message
+
+
+def _entry(count, **changes):
+    made = [{**asdict(CacheMeasurement(0, 0, 20., 10.)), "retained_layers": n}
+            for n in range(count)]
+    return {"updated": 1.0, "rows": made, **changes}
+
+
+@pytest.mark.parametrize(("entry", "message"), [
+    (_entry(17), "invalid cache profile candidate list"),
+    (_entry(1, rows={}), "invalid cache profile candidate list"),
+    (_entry(1, rows=_entry(1)["rows"] * 2), "duplicate cache profile candidate"),
+])
+def test_a_bad_candidate_list_is_refused_with_the_file_named(tmp_path, entry, message):
+    from soup_cli.utils.stream_cache_profile import validate_profile_file
+
+    path = tmp_path / "cache.json"
+    path.write_text(json.dumps({"version": 1, "profiles": {"key": _entry(16)}}))
+    validate_profile_file(path)
+    path.write_text(json.dumps({"version": 1, "profiles": {"key": entry}}))
+    with pytest.raises(ValueError) as excinfo:
+        validate_profile_file(path)
+    assert str(excinfo.value) == f"cache profile {path}: entry key: {message}"
+
+
+def test_a_profile_keeps_at_most_16_candidates_and_64_workloads(tmp_path, monkeypatch):
+    from soup_cli.utils import stream_cache_profile
+
+    path = tmp_path / "cache.json"
+    for n in range(16):
+        save_measurement(path, "key", replace(rows()[0], retained_layers=n))
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="too many cache profile candidates"):
+        save_measurement(path, "key", replace(rows()[0], retained_layers=16))
+    assert path.read_bytes() == before
+    clock = iter(range(1000, 2000))
+    monkeypatch.setattr(stream_cache_profile.time, "time", lambda: float(next(clock)))
+    path.unlink()
+    for n in range(65):
+        save_measurement(path, f"key{n}", rows()[0])
+    kept = json.loads(path.read_text())["profiles"]
+    assert len(kept) == 64 and "key0" not in kept and "key64" in kept
+
+
+def test_a_failed_write_keeps_the_profile_and_leaves_no_file_behind(tmp_path, monkeypatch):
+    from soup_cli.utils import stream_cache_profile
+
+    path = tmp_path / "cache.json"
+    save_measurement(path, "key", rows()[0])
+    before = path.read_bytes()
+
+    def refuse(*_args):
+        raise OSError("replace sentinel")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(stream_cache_profile.os, "replace", refuse)
+        with pytest.raises(OSError, match="replace sentinel"):
+            save_measurement(path, "key", rows()[1])
+    with monkeypatch.context() as patch:
+        patch.setattr(stream_cache_profile, "PROFILE_MAX_BYTES", len(before) + 1)
+        with pytest.raises(ValueError, match="cache profile exceeds size limit"):
+            save_measurement(path, "key", rows()[1])
+    assert path.read_bytes() == before
+    assert [item.name for item in tmp_path.iterdir()] == ["cache.json"]
+
+
+def test_unset_optional_fields_are_not_written(tmp_path):
+    path = tmp_path / "cache.json"
+    save_measurement(path, "key", rows()[0])
+    save_measurement(path, "key", replace(rows()[1], retained_layers=1, record_only_seconds=2.0))
+    plain, full = json.loads(path.read_text())["profiles"]["key"]["rows"]
+    assert not {"retained_layers", "record_only_seconds"} & set(plain)
+    assert (full["retained_layers"], full["record_only_seconds"]) == (1, 2.0)
+
+
+@pytest.mark.parametrize(("case", "message"), [
+    ("fingerprint", "cache profiles require a fingerprinted finite training dataset"),
+    ("empty", "cache profiles require a fingerprinted finite training dataset"),
+    ("world", "cache profiles require single-device training"),
+    ("uuid", "cache profiles require a stable GPU UUID"),
+    ("none", "cache profiles require a stable GPU UUID"),
+    ("driver", "cache profiles require the actual GPU driver identity"),
+])
+def test_an_unstable_runtime_has_no_identity(tmp_path, monkeypatch, case, message):
+    torch = pytest.importorskip("torch")
+    from soup_cli.utils import stream_cache_profile
+
+    fingerprint = {"fingerprint": None, "empty": ""}.get(case, "data")
+    owner = SimpleNamespace(
+        trainer=SimpleNamespace(train_dataset=SimpleNamespace(_fingerprint=fingerprint)),
+        _stream_runtime=SimpleNamespace(pool=SimpleNamespace(device="cuda:0")),
+    )
+    uuid = {"uuid": "", "none": None}.get(case, "1234")
+    monkeypatch.setattr(
+        torch.cuda, "get_device_properties", lambda _device: SimpleNamespace(uuid=uuid)
+    )
+    asked = []
+    monkeypatch.setattr(
+        stream_cache_profile, "_read_driver_version", lambda value: asked.append(value)
+    )
+    args = SimpleNamespace(world_size=2 if case == "world" else 1)
+    with pytest.raises(ValueError) as excinfo:
+        stream_cache_profile._runtime_identity(owner, None, args, tmp_path, None)
+    assert str(excinfo.value) == message
+    assert asked == (["GPU-1234"] if case == "driver" else [])
