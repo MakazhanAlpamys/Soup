@@ -380,3 +380,93 @@ def test_download_alpaca_all_rows_left_out_fails(mock_download, tmp_path, monkey
     assert result.exit_code == 1
     assert "All rows failed to convert." in _collapsed(result.output)
     assert not output.exists()
+
+
+# --- Alpaca needs one whole exchange (#3491) ---
+
+_USER_ONLY = _chatml_row(("user", "What is two plus two?"))
+_ANSWER_FIRST = _chatml_row(("assistant", "Four."), ("user", "What is two plus two?"))
+_SYSTEM_ONLY = _chatml_row(("system", "Be brief."))
+_HI = _chatml_row(("user", "Hi"), ("assistant", "Hello!"))
+
+
+def _write_rows(path: Path, rows: list[dict]) -> Path:
+    with open(path, "w", encoding="utf-8") as f:
+        for row in rows:
+            f.write(json.dumps(row) + "\n")
+    return path
+
+
+def test_convert_alpaca_counts_rows_without_one_exchange_as_failed(tmp_path, monkeypatch):
+    """No answer, answer first and system only are failed rows, not empty fields."""
+    monkeypatch.chdir(tmp_path)
+    source = _write_rows(tmp_path / "c.jsonl", [_USER_ONLY, _ANSWER_FIRST, _SYSTEM_ONLY, _HI])
+    output = tmp_path / "a.jsonl"
+
+    result = runner.invoke(
+        app, ["data", "convert", str(source), "--to", "alpaca", "-o", str(output)]
+    )
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    message = " ".join(strip_ansi(result.output).split())
+    assert "Converted 1 rows" in message
+    assert "3 rows failed to convert." in message
+    written = output.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in written] == [
+        {"instruction": "Hi", "input": "", "output": "Hello!"}
+    ]
+
+
+def test_convert_alpaca_no_row_with_one_exchange_fails(tmp_path, monkeypatch):
+    """A file where no row holds one exchange stops before writing."""
+    monkeypatch.chdir(tmp_path)
+    source = _write_rows(tmp_path / "c.jsonl", [_USER_ONLY, _ANSWER_FIRST, _SYSTEM_ONLY])
+    output = tmp_path / "a.jsonl"
+
+    result = runner.invoke(
+        app, ["data", "convert", str(source), "--to", "alpaca", "-o", str(output)]
+    )
+
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert "All rows failed to convert." in _collapsed(result.output)
+    assert not output.exists()
+
+
+def test_convert_sharegpt_keeps_rows_without_one_exchange(tmp_path, monkeypatch):
+    """ShareGPT holds any turn list, so the same rows all convert to it."""
+    monkeypatch.chdir(tmp_path)
+    source = _write_rows(tmp_path / "c.jsonl", [_USER_ONLY, _ANSWER_FIRST, _SYSTEM_ONLY, _HI])
+    output = tmp_path / "s.jsonl"
+
+    result = runner.invoke(
+        app, ["data", "convert", str(source), "--to", "sharegpt", "-o", str(output)]
+    )
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    message = " ".join(strip_ansi(result.output).split())
+    assert "Converted 4 rows" in message
+    assert "failed to convert" not in message
+    assert len(output.read_text(encoding="utf-8").splitlines()) == 4
+
+
+@patch("soup_cli.commands.data._hf_download_dataset")
+def test_download_alpaca_leaves_out_row_without_one_exchange(
+    mock_download, tmp_path, monkeypatch,
+):
+    """download --format alpaca leaves out a row with no answer and says so."""
+    monkeypatch.chdir(tmp_path)
+    mock_download.return_value = [_USER_ONLY, _HI]
+    output = tmp_path / "downloaded.jsonl"
+
+    result = runner.invoke(
+        app,
+        ["data", "download", "test/dataset", "--format", "alpaca", "-o", str(output)],
+    )
+
+    assert result.exit_code == 0, (result.output, result.exception)
+    message = " ".join(strip_ansi(result.output).split())
+    assert "1 rows were left out because they do not convert to alpaca." in message
+    written = output.read_text(encoding="utf-8").splitlines()
+    assert [json.loads(line) for line in written] == [
+        {"instruction": "Hi", "input": "", "output": "Hello!"}
+    ]

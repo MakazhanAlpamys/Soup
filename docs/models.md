@@ -182,6 +182,17 @@ have been checked on meta, and a tiny random hybrid decoder passes a CPU LoRA
 forward/backward check. This does not validate full 27B weights, GRPO rollouts,
 NF4 execution, GPU memory fit or training quality.
 
+`soup recipes use qwen3.8-27b-dpo` selects the `Qwen/Qwen3.8-27B` language decoder
+for text preference rows with `prompt`, `chosen` and `rejected` in
+`./data/preference_train.jsonl`. It inherits the `qwen3.5-27b-dpo` starting settings,
+including the 4096-token limit, 4-bit base quantization and LoRA rank 16 / alpha 32.
+
+`soup recipes use qwen3.8-27b-grpo` selects the same language decoder for
+`./data/reasoning_train.jsonl`, where the `accuracy` reward reads the reference
+answer from an `answer` column or the final assistant message. It inherits the
+`qwen3.5-27b-grpo` starting settings, including four generations per prompt,
+a 4096-token limit and gradient checkpointing.
+
 `soup recipes use qwen3.5-122b-a10b-dpo` selects the 122B-A10B language decoder
 for `prompt`, `chosen` and `rejected` text preferences in
 `./data/preference_train.jsonl`. It inherits the 122B SFT recipe's one epoch,
@@ -348,7 +359,7 @@ spelling is unchanged. See [the README's install section](../README.md#1-install
 | `fast` | `pip install "soup-cli[fast]"` | Unsloth backend (2-5x faster, lower VRAM) |
 | `vision` | `pip install "soup-cli[vision]"` | Vision / multimodal fine-tuning (Pillow) |
 | `audio` | `pip install "soup-cli[audio]"` | Audio / speech fine-tuning (librosa, soundfile) |
-| `mlx` | `pip install "soup-cli[mlx]"` | Standalone Apple Silicon backend for SFT, DPO, ORPO, SimPO, KTO and GRPO with local data; `[train]` is not required |
+| `mlx` | `pip install "soup-cli[mlx]"` | Standalone Apple Silicon backend for SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding (dense BERT) and reward_model with local data; `[train]` is not required |
 | `qat` | `pip install "soup-cli[qat]"` | torchao: FP8 training (`quantization_aware: fp8`), FP8 attention, NVFP4, the `ao_adamw_*` optimizers and `soup export --format torchao` |
 | `serve` | `pip install "soup-cli[serve]"` | Inference server (FastAPI + uvicorn) |
 | `serve-fast` | `pip install "soup-cli[serve-fast]"` | vLLM inference backend (2-4x throughput) |

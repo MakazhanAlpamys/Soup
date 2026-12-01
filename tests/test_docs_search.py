@@ -320,6 +320,8 @@ def test_rebuilt_fixture_lock_and_complete_label_migration():
     audit = json.loads((fixtures / "pinned_docs_v1-migration.json").read_bytes())
     lock = json.loads((root / "benchmarks/docs-search-3192/pinned_docs_v1-lock.json").read_bytes())
     for name, expected in lock["files"].items():
+        if not name.startswith("tests/fixtures/docs_search/"):
+            continue
         data = (root / name).read_bytes()
         if name == "tests/fixtures/docs_search/original28-source.json":
             frozen = json.loads(data)
@@ -348,6 +350,14 @@ def test_rebuilt_fixture_lock_and_complete_label_migration():
         not row["old_target_queries"] and not row["new_target_queries"]
         for row in audit["disputed_passages"]
     )
+
+
+def test_current_ranker_passes_pinned_docs_ranking_gate():
+    from scripts.check_docs_search_ranking import compare
+
+    path = Path(__file__).parents[1] / "tests/fixtures/docs_search/pinned_docs_v1.json"
+    report = compare(json.loads(path.read_bytes()))
+    assert report["passed"], report
 
 
 @pytest.mark.parametrize("name", ["original28-source.json", "friend30.json"])

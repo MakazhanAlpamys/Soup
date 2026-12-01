@@ -323,11 +323,16 @@ which is no longer the PR's gate.
 
 ## Verification and cost
 
-`.gitattributes` pins LF checkout for the files covered by frozen byte hashes.
-A `core.autocrlf=true` checkout originally changed all 11 locked file hashes;
-after the attribute fix, all 11 match the frozen identities. This verifies Git
-checkout conversion locally; it is not a Windows runtime test. No candidate,
-fixture or evaluation-script contents changed for this fix.
+The pre-scoring locks retain source and script hashes as records of the measured
+runs. The fixture-integrity test checks only paths under
+`tests/fixtures/docs_search/`; it does not require current product sources or
+scripts to retain their measured byte hashes. A separate test runs the current
+ranker against `pinned_docs_v1.json` and requires option B to pass.
+
+`.gitattributes` retains LF checkout for fixture/evidence files and the two
+recorded scripts; product docs-search sources have no dedicated LF rule. The
+earlier all-11-file checkout check described the measured snapshot. It is not
+a requirement that future product or script edits preserve those hashes.
 
 Each of the six retained rule components was removed in turn: Mac/Macs,
 continue/resume, batch-size, contextual MLX, reference-free phrase and heading
