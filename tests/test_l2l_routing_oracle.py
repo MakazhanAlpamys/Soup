@@ -347,3 +347,77 @@ def test_cuda_bf16_mbr_replay_preserves_losses_and_lora_gradients(
             assert torch.equal(grads[name], want), name
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(("limit", "fits"), [(160, True), (159, False)])
+def test_the_resolved_plan_bounds_the_oracle(router, limit, fits):
+    model, _idx, _gate = router
+    with DeepseekRoutingOracle(model, max_host_bytes=limit, pin=False) as oracle:
+        if fits:
+            oracle.reserve_tokens(5)
+            assert oracle.host_bytes()["owned_host_storage_bytes"] == 160
+            return
+        with pytest.raises(MemoryError) as caught:
+            oracle.reserve_tokens(5)
+        assert str(caught.value) == (
+            "DeepSeek routing oracle: needs 160 bytes, exceeding the resolved oracle "
+            "memory plan of 159 bytes"
+        )
+        assert oracle.host_bytes()["owned_host_storage_bytes"] == 0
+
+
+@pytest.mark.parametrize(("available", "fits"), [(160, True), (159, False), (None, False)])
+def test_the_available_ram_bounds_the_oracle_only_when_asked(router, monkeypatch, available, fits):
+    from soup_cli.utils import l2l_spill
+
+    model, _idx, _gate = router
+    snapshot = SimpleNamespace(budget_bytes=available)
+    monkeypatch.setattr(l2l_spill, "ram_budget", lambda: snapshot)
+    with DeepseekRoutingOracle(model, pin=False) as oracle:
+        if fits:
+            assert oracle.reserve_tokens(5, check_available_ram=True) is snapshot
+        else:
+            with pytest.raises(MemoryError) as caught:
+                oracle.reserve_tokens(5, check_available_ram=True)
+            assert str(caught.value) == (
+                "DeepSeek routing oracle: needs 160 bytes; "
+                f"available host budget is {available!r}"
+            )
+        assert oracle.reserve_tokens(6) is None
+
+
+def test_a_smaller_window_keeps_the_allocation(router):
+    model, _idx, _gate = router
+    with DeepseekRoutingOracle(model, pin=False) as oracle:
+        oracle.reserve_tokens(8)
+        kept = oracle._ids
+        oracle.reserve_tokens(8)
+        oracle.reserve_tokens(5)
+        assert oracle._ids is kept
+        oracle.reserve_tokens(9)
+        assert oracle._ids is not kept
+
+
+def test_an_idle_oracle_ends_and_closes_without_a_step(router):
+    model, _idx, gate = router
+
+    def own(*args, **kwargs):
+        raise AssertionError("the gate was called")
+
+    oracle = DeepseekRoutingOracle(model, pin=False)
+    oracle.end_step()
+    assert oracle.report()["steps_completed"] == 0
+    assert "forward" in gate.__dict__
+    oracle.close()
+    assert "forward" not in gate.__dict__
+    gate.forward = own
+    oracle.close()
+    assert gate.__dict__["forward"] is own
+
+
+def test_a_gate_forward_removed_meanwhile_does_not_stop_the_close(router):
+    model, _idx, gate = router
+    oracle = DeepseekRoutingOracle(model, pin=False)
+    del gate.forward
+    oracle.close()
+    assert oracle.report()["closed"] and "forward" not in gate.__dict__

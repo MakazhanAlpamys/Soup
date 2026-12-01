@@ -253,3 +253,30 @@ def test_fp8_scale_slab_rounding_changes_the_admitted_window(limit, expected_k):
     )
     assert plan.effective_k == expected_k
     assert plan.host_bytes == (74 if expected_k == 2 else 114)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"routing_oracle": 1}, "MoE L2L routing_oracle must be a bool"),
+        (
+            {"codec": "fp8_e4m3"},
+            "MoE L2L routing_oracle requires uncompressed L2L activations",
+        ),
+        ({"num_experts": None}, "MoE L2L routing_oracle requires num_experts >= experts_per_token"),
+        ({"num_experts": True}, "MoE L2L routing_oracle requires num_experts >= experts_per_token"),
+        ({"num_experts": 2}, "MoE L2L routing_oracle requires num_experts >= experts_per_token"),
+    ],
+)
+def test_a_bad_oracle_plan_is_refused(options, message):
+    settings = {**PLAN_ARGS, "routing_oracle": True, "num_experts": 8, **options}
+    with pytest.raises(ValueError) as caught:
+        plan_moe_l2l(HostMemoryBudget(10**6), **settings)
+    assert str(caught.value) == message
+
+
+def test_an_oracle_plan_accepts_every_expert_chosen():
+    plan = plan_moe_l2l(
+        HostMemoryBudget(10**6), **PLAN_ARGS, routing_oracle=True, num_experts=3,
+    )
+    assert plan.routing_oracle_bytes > 0
