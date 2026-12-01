@@ -3,18 +3,26 @@
 ``training.gradient_accumulation_steps`` is what the user asks for. The effective k is what the
 run uses. Every consumer (the HF training arguments, the loss scale the HF loop derives from
 them, the activation store capacity, the log) reads the effective k from one
-:class:`L2LRecipe`, so none of them can disagree. The recipe is written to the output
-directory and checked on resume, because a different k changes the optimizer-step boundaries.
+:class:`L2LRecipe`, so none of them can disagree. The recipe is recorded with checkpoints
+and checked on resume, because a different k changes the optimizer-step boundaries.
 """
 
 import json
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import MISSING, asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Any, Optional
 
 RECIPE_NAME = "l2l_recipe.json"
+_ORDINARY_CHECKPOINT = {"l2l": False}
+#: Settings a resumed run must share with the checkpoint's run.
+_RESUME_FIELDS = (
+    "effective_k", "activation_codec", "two_read_experts", "grouped_expert_routes",
+)
+_CHECKPOINT_NAME = re.compile(r"checkpoint-(\d+)")
 
 #: Codecs the launch accepts. ``fp8_e4m3`` stays closed until its gradients are checked
 #: against the accumulation baseline; the trainer and planner accept it through the API
@@ -30,7 +38,9 @@ class L2LRecipe:
     auto_k: bool
     two_read_experts: bool = False
     grouped_expert_routes: bool = False
-    # A run-root recipe covers checkpoints made after this step.
+    #: The global step at which this run began: 0 for a fresh run, the resumed checkpoint's step
+    #: otherwise. A recipe in a run directory covers only the checkpoints after it; an older
+    #: one belongs to the run that wrote it (a recipe without the field counts as 0).
     start_step: int = 0
 
 
@@ -97,24 +107,24 @@ def resolve_l2l_recipe(tcfg: Any, *, effective_k: int | None = None) -> L2LRecip
     )
 
 
-def write_recipe(output_dir: "str | os.PathLike[str]", recipe: L2LRecipe | None) -> str:
-    """Write the L2L recipe or an explicit record of ordinary training to a checkpoint."""
+def write_recipe(output_dir: "str | os.PathLike[str]", recipe: Optional[L2LRecipe]) -> str:
+    """Write a recipe or ordinary checkpoint record; return its path."""
     from soup_cli.utils.paths import atomic_write_text
 
     path = os.path.join(os.fspath(output_dir), RECIPE_NAME)
-    data = asdict(recipe) if recipe is not None else {"l2l": False}
+    data = _ORDINARY_CHECKPOINT if recipe is None else asdict(recipe)
     text = json.dumps(data, indent=2, sort_keys=True) + "\n"
     return atomic_write_text(text, path, field="l2l recipe")
 
 
 def load_recipe(output_dir: "str | os.PathLike[str]") -> Optional[L2LRecipe]:
-    """The recipe saved in ``output_dir``, or None if there is none."""
+    """The saved recipe, or None for a missing or explicitly ordinary record."""
     path = Path(output_dir) / RECIPE_NAME
     if not path.is_file():
         return None
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if isinstance(data, dict) and data.get("l2l") is False:
+        if isinstance(data, dict) and len(data) == 1 and data.get("l2l") is False:
             return None
         values = {}
         for field in fields(L2LRecipe):
@@ -135,12 +145,9 @@ def validate_resume(output_dir: "str | os.PathLike[str]", recipe: L2LRecipe) -> 
     No saved recipe (a run from before the recipe existed) is accepted.
     """
     saved = load_recipe(output_dir)
-    if saved is not None:
-        _validate_recipe_match(saved, recipe)
-
-
-def _validate_recipe_match(saved: L2LRecipe, recipe: L2LRecipe) -> None:
-    for name in ("effective_k", "activation_codec", "two_read_experts", "grouped_expert_routes"):
+    if saved is None:
+        return
+    for name in _RESUME_FIELDS:
         before, now = getattr(saved, name), getattr(recipe, name)
         if before != now:
             raise ValueError(
@@ -149,63 +156,130 @@ def _validate_recipe_match(saved: L2LRecipe, recipe: L2LRecipe) -> None:
             )
 
 
-def checkpoint_step(checkpoint: str | os.PathLike[str]) -> int | None:
-    """Read the trainer's global step, falling back to the standard checkpoint name."""
-    path = Path(os.path.realpath(checkpoint))
+def checkpoint_step(checkpoint: "str | os.PathLike[str]") -> Optional[int]:
+    """The global step of a checkpoint directory, or None when it cannot be read.
+
+    ``trainer_state.json`` wins; the ``checkpoint-N`` directory name is the fallback.
+    """
+    path = os.path.realpath(os.fspath(checkpoint))
+    state = os.path.join(path, "trainer_state.json")
     try:
-        state = json.loads((path / "trainer_state.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        state = None
-    step = state.get("global_step") if isinstance(state, dict) else None
-    if type(step) is int and step >= 0:
-        return step
-    match = re.fullmatch(r"checkpoint-(\d+)", path.name)
+        with open(state, encoding="utf-8") as handle:
+            step = json.load(handle).get("global_step")
+        if type(step) is int and step >= 0:
+            return step
+    except (OSError, ValueError, AttributeError):
+        pass
+    match = _CHECKPOINT_NAME.fullmatch(os.path.basename(path))
     return int(match.group(1)) if match else None
 
 
-def validate_resume_source(
-    checkpoint: str | os.PathLike[str], recipe: L2LRecipe | None,
-) -> L2LRecipe | None:
-    """Validate the checkpoint or its run-root recipe, then return the recipe to write.
+def _source_recipe(checkpoint: "str | os.PathLike[str]") -> Optional[L2LRecipe]:
+    """The recipe that covers ``checkpoint``, or None for a checkpoint without L2L provenance.
 
-    Accept legacy checkpoints with no covering recipe. When resuming a legacy checkpoint,
-    the new run-root recipe starts at that checkpoint's step, so it cannot reclassify the
-    checkpoint itself or earlier ones. A checkpoint-local recipe takes precedence.
+    A checkpoint's own record is authoritative, including an explicit ordinary marker.
+    A recipe in the parent run directory covers the checkpoint only when its step exceeds the
+    ``start_step``: the run that wrote the recipe began at ``start_step`` (a legacy checkpoint
+    resumed with ``training.l2l``), so that checkpoint and the older ones predate it. A step
+    that cannot be read counts as covered.
     """
-    path = Path(os.path.realpath(checkpoint))
-    step = None
-    if (path / RECIPE_NAME).is_file():
-        saved = load_recipe(path)
-    else:
-        saved = load_recipe(path.parent)
-        if saved is not None:
-            step = checkpoint_step(path)
-            if step is not None and step <= saved.start_step:
-                saved = None
+    path = os.path.realpath(os.fspath(checkpoint))
+    if os.path.isfile(os.path.join(path, RECIPE_NAME)):
+        return load_recipe(path)
+    parent = os.path.dirname(path)
+    saved = load_recipe(parent)
+    if saved is None:
+        return None
+    step = checkpoint_step(path)
+    if step is not None and step <= saved.start_step:
+        return None
+    return saved
+
+
+def write_run_recipe(output_dir: "str | os.PathLike[str]", recipe: L2LRecipe) -> None:
+    """Preserve retained checkpoints' provenance before publishing a new run recipe."""
+    output = Path(os.path.realpath(output_dir))
+    if load_recipe(output) == recipe:
+        return
+    if output.is_dir():
+        for checkpoint in output.iterdir():
+            if not checkpoint.is_dir() or (checkpoint / RECIPE_NAME).is_file():
+                continue
+            if not (
+                _CHECKPOINT_NAME.fullmatch(checkpoint.name)
+                or (checkpoint / "trainer_state.json").is_file()
+            ):
+                continue
+            # A link can refer to a checkpoint in another output directory.
+            if os.path.normcase(os.path.realpath(checkpoint)) != os.path.normcase(checkpoint):
+                continue
+            write_recipe(checkpoint, _source_recipe(checkpoint))
+    write_recipe(output_dir, recipe)
+
+
+@contextmanager
+def checkpoint_recipe_context(
+    trainer: Any, output_dir: str, recipe: Optional[L2LRecipe]
+) -> Iterator[None]:
+    """Record the training mode with each checkpoint in an output that uses L2L."""
+    if recipe is None and not (Path(output_dir) / RECIPE_NAME).is_file():
+        yield
+        return
+
+    from transformers import TrainerCallback
+    from transformers.trainer_utils import PREFIX_CHECKPOINT_DIR
+
+    class CheckpointRecipeCallback(TrainerCallback):
+        def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
+            if args.should_save:
+                checkpoint = Path(args.output_dir) / f"{PREFIX_CHECKPOINT_DIR}-{state.global_step}"
+                if checkpoint.is_dir():
+                    write_recipe(checkpoint, recipe)
+
+    callback = CheckpointRecipeCallback()
+    trainer.add_callback(callback)
+    try:
+        yield
+    finally:
+        trainer.remove_callback(callback)
+
+
+def validate_resume_source(
+    checkpoint: "str | os.PathLike[str]", recipe: Optional[L2LRecipe]
+) -> Optional[L2LRecipe]:
+    """Refuse a resume whose SOURCE checkpoint was trained under another L2L recipe.
+
+    ``checkpoint`` is the path handed to ``resume_from_checkpoint``; it may sit in another run
+    directory than this launch's output, so its own recipe is the one that counts. ``recipe`` is
+    this launch's, or None when ``training.l2l`` is off. Returns the recipe to write for this
+    run (None when ``training.l2l`` is off): ``recipe`` with ``start_step`` set to where this
+    run begins, which is the covering recipe's ``start_step`` when there is one and the
+    checkpoint's own step for a checkpoint without L2L provenance.
+
+    - A source recipe that differs in ``effective_k``, ``activation_codec`` or an expert setting
+      is refused.
+    - A source with a recipe resumed with ``training.l2l`` off is refused.
+    - A source without a recipe is accepted with either setting: it is a run without L2L (or
+      from before the recipe existed), and the optimizer-step boundaries come from
+      ``gradient_accumulation_steps`` in both modes, because ``l2l_auto_k`` is refused.
+    """
+    saved = _source_recipe(checkpoint)
     if saved is None:
         if recipe is None:
             return None
-        if step is None:
-            step = checkpoint_step(path)
-        return replace(recipe, start_step=step or 0)
+        return replace(recipe, start_step=checkpoint_step(checkpoint) or 0)
     if recipe is None:
         raise ValueError(
-            "cannot resume: the checkpoint was trained with training.l2l "
+            f"cannot resume: the checkpoint was trained with training.l2l "
             f"(effective_k={saved.effective_k!r}, activation_codec={saved.activation_codec!r}), "
-            "but this run has training.l2l off. Set training.l2l to true with the same settings."
+            "but this run has training.l2l off. Set training.l2l to true with the same "
+            "settings."
         )
-    _validate_recipe_match(saved, recipe)
+    for name in _RESUME_FIELDS:
+        before, now = getattr(saved, name), getattr(recipe, name)
+        if before != now:
+            raise ValueError(
+                f"cannot resume: the checkpoint was trained with {name}={before!r}, but this "
+                f"run has {name}={now!r}. Restore the old value in the config."
+            )
     return replace(recipe, start_step=saved.start_step)
-
-
-def build_l2l_recipe_callback(output_dir: str, recipe: L2LRecipe | None) -> Any:
-    """Preserve the training mode and recipe beside each saved checkpoint."""
-    from transformers import TrainerCallback
-
-    class L2LRecipeCallback(TrainerCallback):
-        def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> None:
-            if args.should_save:
-                checkpoint = Path(args.output_dir or output_dir) / f"checkpoint-{state.global_step}"
-                write_recipe(checkpoint, recipe)
-
-    return L2LRecipeCallback()
