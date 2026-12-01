@@ -517,6 +517,32 @@ class TestExportCheckCLI:
         assert result.exit_code == EXIT_USAGE_ERROR
         assert isinstance(result.exception, SystemExit)
 
+    @pytest.mark.parametrize(
+        "config",
+        [b"[]", b'{"base_model_name_or_path": 17}', b'{"base_model_name_or_path": "  "}', b"\xff"],
+        ids=["non-object", "non-string-base", "blank-base", "invalid-utf8"],
+    )
+    def test_cli_refuses_bad_inferred_base_before_loading(self, tmp_path, monkeypatch, config):
+        monkeypatch.chdir(tmp_path)
+        adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        (adapter_dir / "adapter_config.json").write_bytes(config)
+        prompts = tmp_path / "prompts.txt"
+        prompts.write_text("prompt 1\n", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check",
+                "--adapter", str(adapter_dir),
+                "--exported", str(exported_dir),
+                "--prompts", str(prompts),
+                "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "Cannot detect base model. Supply --base" in _clean_output(result.output)
+        loader.assert_not_called()
+
     def test_cli_load_error_exits_runtime_error_without_stub(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         adapter_dir, exported_dir = self._setup_dirs(tmp_path)
@@ -555,9 +581,16 @@ class TestExportCheckCLI:
         ])
         assert result.exit_code == EXIT_GATE_FAILED
 
-    def test_cli_with_mocked_intact_generators_passes(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("use_override", [False, True], ids=["inferred", "explicit"])
+    def test_cli_with_mocked_intact_generators_passes(self, tmp_path, monkeypatch, use_override):
         monkeypatch.chdir(tmp_path)
         adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        extra = []
+        expected_base = "mock-base"
+        if use_override:
+            (adapter_dir / "adapter_config.json").write_text("[]", encoding="utf-8")
+            expected_base = "explicit-base"
+            extra = ["--base", expected_base]
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
@@ -575,8 +608,11 @@ class TestExportCheckCLI:
                 "--exported", str(exported_dir),
                 "--prompts", str(prompts),
                 "--format", "json",
+                *extra,
             ])
-            assert result.exit_code == EXIT_OK
+            assert result.exit_code == EXIT_OK, result.output
+            assert mock_hf_eval.call_args_list[0].args == (expected_base,)
+            assert mock_ref_eval.call_args.args == (str(adapter_dir), expected_base)
             data = json.loads(result.output)
             assert data["passed"] is True
             assert data["delta_lost"] is False
