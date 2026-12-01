@@ -482,47 +482,70 @@ class TestQwen35SmallGrpoRecipes:
         assert model in (tmp_path / "soup.yaml").read_text(encoding="utf-8")
 
 
-class TestIssue280Glm51DpoRecipe:
-    """Regression coverage for the glm-5.1-dpo recipe."""
-
-    def test_recipe_loads_with_expected_dpo_moe_shape(self) -> None:
+@pytest.mark.parametrize(("name", "model"), [
+    ("glm-5-dpo", "zai-org/GLM-5"),
+    ("glm-5.1-dpo", "zai-org/GLM-5.1"),
+])
+class TestGlmDpoRecipes:
+    def test_recipe_loads_with_expected_dpo_moe_shape(
+        self, name: str, model: str,
+    ) -> None:
         from soup_cli.config.loader import load_config_from_string
         from soup_cli.recipes.catalog import get_recipe
 
-        recipe = get_recipe("glm-5.1-dpo")
+        recipe = get_recipe(name)
         assert recipe is not None
-        assert recipe.model == "zai-org/GLM-5.1"
+        assert recipe.model == model
         assert recipe.task == "dpo"
 
         config = load_config_from_string(recipe.yaml_str)
-        assert config.base == "zai-org/GLM-5.1"
+        assert config.base == model
         assert config.task == "dpo"
         assert config.data.format == "dpo"
         assert config.training.dpo_beta == 0.1
         assert config.training.batch_size == 1
         assert config.training.gradient_accumulation_steps == 16
         assert config.training.lora.r == 32
+        assert config.training.lora.alpha == 64
+        assert config.training.lora.dropout == 0.0
         assert config.training.moe_lora is True
         assert config.training.gradient_checkpointing is True
 
     def test_show_and_use_recipe(
         self,
+        name: str,
+        model: str,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        show_result = runner.invoke(app, ["recipes", "show", "glm-5.1-dpo"])
-        assert show_result.exit_code == 0
-        assert "zai-org/GLM-5.1" in show_result.output
+        from soup_cli.config.loader import load_config
 
         monkeypatch.chdir(tmp_path)
-        use_result = runner.invoke(
-            app,
-            ["recipes", "use", "glm-5.1-dpo", "--yes"],
-        )
-        assert use_result.exit_code == 0
-        assert "zai-org/GLM-5.1" in (tmp_path / "soup.yaml").read_text(
-            encoding="utf-8"
-        )
+        shown = runner.invoke(app, ["recipes", "show", name])
+        assert shown.exit_code == 0, shown.output
+        assert model in strip_ansi(shown.output).split()
+
+        used = runner.invoke(app, ["recipes", "use", name, "--yes"])
+        assert used.exit_code == 0, used.output
+        config = load_config(tmp_path / "soup.yaml")
+        assert config.base == model
+        assert config.task == "dpo"
+
+
+def test_glm5_dpo_inherits_glm51_settings_without_explicit_aux_loss() -> None:
+    import yaml
+
+    from soup_cli.config.loader import load_config_from_string
+    from soup_cli.recipes.catalog import RECIPES
+
+    recipe = RECIPES["glm-5-dpo"]
+    assert recipe.size == "744B"
+    original = recipe.yaml_str
+    config = load_config_from_string(original)
+    reference = load_config_from_string(RECIPES["glm-5.1-dpo"].yaml_str)
+    assert config.data == reference.data
+    assert config.training == reference.training
+    assert "moe_aux_loss_coeff" not in yaml.safe_load(original)["training"]
 
 
 class TestGlm51GrpoRecipe:
