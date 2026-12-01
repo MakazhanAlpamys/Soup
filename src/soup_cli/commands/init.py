@@ -171,11 +171,17 @@ def init(
     if template == "chat":
         import yaml
 
+        from soup_cli.utils.yaml_limits import (
+            MAX_CONFIG_BYTES,
+            YamlLimitError,
+            load_yaml_limited,
+        )
+
         try:
-            parsed = yaml.safe_load(config_text)
+            parsed = load_yaml_limited(config_text, "soup.yaml", max_bytes=MAX_CONFIG_BYTES)
             if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
                 train_path = parsed["data"].get("train")
-        except yaml.YAMLError:
+        except (yaml.YAMLError, YamlLimitError):
             pass
 
     if isinstance(train_path, str) and not Path(train_path).exists():
