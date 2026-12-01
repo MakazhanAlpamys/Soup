@@ -145,7 +145,11 @@ def _read_last_verdict() -> Optional[Verdict]:
         return None
     if not isinstance(payload, dict):
         return None
-    roi_data = payload.get("roi") or {}
+    roi_data = payload.get("roi")
+    if roi_data is None:
+        roi_data = {}
+    elif not isinstance(roi_data, dict):
+        return None
     try:
         roi = ROIEstimate(
             prompt_eng_delta=roi_data.get("prompt_eng_delta"),
