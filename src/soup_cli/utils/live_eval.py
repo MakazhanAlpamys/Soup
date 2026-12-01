@@ -305,8 +305,11 @@ def load_model_and_tokenizer(
     """
     from pathlib import Path
 
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
     from soup_cli.utils.mlx_reward import refuse_reward_artifact
 
+    refuse_embedding_artifact(model_id)
+    refuse_embedding_artifact(adapter)
     for reward_path in (model_id, adapter):
         if isinstance(reward_path, (str, Path)):
             refuse_reward_artifact(reward_path)
