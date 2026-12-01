@@ -258,3 +258,84 @@ def test_l2l_and_expert_reads_without_a_placement_load_as_before(settings):
     payload = _payload()
     payload["training"].update(settings)
     assert SoupConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "settings",
+    [
+        {"optimizer": "adafactor"},
+        {"stream_recompute": "auto"},
+        {"activation_offloading": "cpu"},
+    ],
+)
+def test_the_residency_gates_do_not_touch_a_run_without_resident_layers(settings):
+    payload = _payload(0)
+    payload["training"].update(settings)
+    config = SoupConfig.model_validate(payload)
+    assert config.training.stream_resident_layers == 0
+    payload["training"]["stream_resident_layers"] = 1
+    with pytest.raises(ValidationError, match="training.stream_resident_layers"):
+        SoupConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_the_ready_line_names_persistent_layers_only_when_there_are_any(
+    tmp_path, monkeypatch, resident
+):
+    import io
+
+    from rich.console import Console
+
+    from soup_cli.trainer import stream_setup
+    from soup_cli.utils.layer_stream_runtime import StreamRuntime
+    from tests.test_v07200 import TestStreamingEndToEndSetup
+
+    wrapper, dataset = TestStreamingEndToEndSetup()._wrapper(tmp_path, monkeypatch)
+    real = StreamRuntime.stats
+
+    def stats(self):
+        found = real(self)
+        if resident:
+            found.update(resident_layer_bytes=2_000_000, resident_layer_indices=(0, 1))
+        return found
+
+    out = io.StringIO()
+    monkeypatch.setattr(StreamRuntime, "stats", stats)
+    monkeypatch.setattr(stream_setup, "console", Console(file=out, width=400))
+    wrapper.setup(dataset)
+    text = " ".join(out.getvalue().split())
+    assert "Layer streaming ready:" in text
+    assert ("2 persistent decoder layers (2 MB)" in text) is resident
+    assert ("persistent decoder layers" in text) is resident
+
+
+@pytest.mark.parametrize("experts", [0, 1, 2])
+def test_resident_layers_are_refused_on_a_routed_base(monkeypatch, experts):
+    from types import SimpleNamespace
+
+    from soup_cli.trainer.stream_setup import StreamingSetupMixin
+    from soup_cli.utils import stream_residency
+
+    planned = []
+    wrapper = StreamingSetupMixin()
+    monkeypatch.setattr(
+        stream_residency, "configure_stream_residency",
+        lambda *_args, **_kwargs: planned.append(1),
+    )
+    monkeypatch.setattr(wrapper, "_stream_total_experts", lambda _config: experts, raising=False)
+    monkeypatch.setattr(wrapper, "_stream_step_shape", lambda *_args: (1, 2, 3), raising=False)
+
+    def run():
+        wrapper._configure_stream_residency(
+            None, None, None, SimpleNamespace(stream_resident_layers=1), model_config=None
+        )
+
+    if experts > 1:
+        with pytest.raises(
+            ValueError, match="training.stream_resident_layers supports dense decoders only"
+        ):
+            run()
+        assert planned == []
+    else:
+        run()
+        assert planned == [1]

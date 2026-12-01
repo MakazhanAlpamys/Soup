@@ -352,3 +352,51 @@ def test_cuda_async_native_residency_preserves_complete_updates(indices):
     torch.cuda.synchronize()
     assert all(torch.equal(first, second) for first, second in zip(actual, expected))
     assert not set(indices).intersection(runtime.source.calls[len(indices) :])
+
+
+def test_a_pool_changed_outside_is_not_reserved():
+    from tests.stream_residency_fixture import fixture
+
+    for name in ("buffers", "owner"):
+        _model, runtime = fixture()
+        pool = runtime.pool
+        getattr(pool, name).append(None)
+        with pytest.raises(ValueError, match="externally modified pool"):
+            pool.reserve_layers([2], runtime.source)
+
+
+@pytest.mark.parametrize(("known", "stored"), [(6, 99), (1, 6)])
+def test_a_layer_outside_the_source_is_refused(known, stored):
+    """A pool with one key list per layer knows its count; one shared list asks the source."""
+    from tests.stream_residency_fixture import fixture
+
+    _model, runtime = fixture()
+    pool = runtime.pool
+    pool.active_keys_by_layer = [pool.active_keys_by_layer[0]] * known
+    runtime.source.store = [None] * stored
+    with pytest.raises(ValueError, match="resident layer index outside the source"):
+        pool.reserve_layers([6], runtime.source)
+    assert runtime.source.calls == []
+
+
+def test_an_empty_selection_publishes_nothing():
+    from tests.stream_residency_fixture import fixture
+
+    _model, runtime = fixture()
+    pool = runtime.pool
+    state = pool.reserve_layers([], runtime.source)
+    assert state == {"indices": [], "bytes": 0, "resident_bytes": 0}
+    assert pool.resident_slots == {}
+
+
+@pytest.mark.timeout(60)
+def test_clearing_views_visits_a_cycle_once_and_adds_no_attribute():
+    import torch
+
+    from soup_cli.utils.layer_stream_runtime import clear_stream_substitution_cache
+
+    cyclic = torch.nn.Linear(2, 2)
+    cyclic._modules["self"] = cyclic
+    clear_stream_substitution_cache(cyclic)
+    assert "_cached_substitution_buffers" not in vars(cyclic)
+    assert "_cached_substitution_weights" not in vars(cyclic)
