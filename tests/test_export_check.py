@@ -173,6 +173,16 @@ class TestLoadPromptsFile:
         p_file.write_text('"Hello world"\n"Second prompt"\n', encoding="utf-8")
         assert load_prompts_file(str(p_file)) == ["Hello world", "Second prompt"]
 
+    def test_chatml_reference_answer_is_not_part_of_the_prompt(self, tmp_path):
+        path = tmp_path / "prompts.jsonl"
+        messages = [
+            {"role": "system", "content": "Answer briefly."},
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": "Four."},
+        ]
+        path.write_text(json.dumps({"messages": messages}) + "\n", encoding="utf-8")
+        assert load_prompts_file(str(path)) == ["Answer briefly.\n\nWhat is two plus two?"]
+
     def test_load_preserves_nonblank_jsonl_prompt_whitespace(self, tmp_path):
         p_file = tmp_path / "prompts.jsonl"
         p_file.write_text('{"prompt":"  padded  "}\n', encoding="utf-8")
@@ -344,6 +354,28 @@ class TestRunExportCheck:
         assert result.overall_agreement == 1.0
         assert result.exact_match_rate == 1.0
         assert result.active_prompt_count == 1
+
+    def test_token_only_delta_from_callable_counts_as_evidence(self):
+        result = run_export_check(
+            base_gen=lambda _: GenerationOutput("same text", [101, 102]),
+            ref_gen=lambda _: GenerationOutput("same text", [101, 103]),
+            exported_gen=lambda _: GenerationOutput("same text", [101, 103]),
+            prompts=["question"],
+        )
+        assert result.active_prompt_count == 1
+        assert result.rows[0].adapter_active
+        assert result.passed
+        assert result.verdict == "PASS"
+
+    def test_callable_token_divergence_uses_token_ids_instead_of_text_bytes(self):
+        result = run_export_check(
+            base_gen=lambda _: GenerationOutput("hello", [5, 6]),
+            ref_gen=lambda _: GenerationOutput("Tokyo", [7, 123, 9]),
+            exported_gen=lambda _: GenerationOutput("Tokio", [7, 456, 9]),
+            prompts=["question"],
+        )
+        assert result.rows[0].first_divergent_token == 1
+        assert result.rows[0].first_divergent_char == 3
 
     def test_divergent_token_index(self):
         assert _first_divergent_token([1, 2, 3], [1, 2, 3]) is None
@@ -643,6 +675,24 @@ class TestExportCheckCLI:
 
         assert result.exit_code == EXIT_USAGE_ERROR, result.output
         assert "prompts.jsonl:2: prompt must not be blank" in _clean_output(result.output)
+        loader.assert_not_called()
+
+    def test_cli_refuses_chatml_with_only_an_answer_before_loading(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        adapter, exported = self._setup_dirs(tmp_path)
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text(
+            '{"prompt":"valid"}\n{"messages":[{"role":"assistant","content":"Four."}]}\n',
+            encoding="utf-8",
+        )
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", adapter.name, "--exported", exported.name,
+                "--prompts", prompts.name, "--allow-stub",
+            ])
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "prompts.jsonl:2:" in _clean_output(result.output)
         loader.assert_not_called()
 
     def test_cli_load_error_exits_runtime_error_without_stub(self, tmp_path, monkeypatch):
