@@ -257,3 +257,62 @@ def test_segmented_mbr_preserves_native_shapes_and_cpu_bits(
             assert runtime.expert_pool.groups_loaded > 0
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize("sizes", [[6], [2, 4]])
+def test_an_expert_reached_by_one_micro_batch_also_uses_the_direct_vjp(
+    tmp_path, monkeypatch, sizes
+):
+    pytest.importorskip("torch")
+    from soup_cli.utils import direct_expert_backward
+    from tests.test_streamed_experts_pool import _experts, _inputs, _store, _streamed
+
+    module = _experts()
+    reader, pool = _store(tmp_path, module)
+    try:
+        experts = _streamed(
+            module, reader, pool, two_reads=True, grouped_expert_routes=True, expert_gemm=MODE,
+        )
+        hidden, indices, weights, grad = _inputs(tokens=6, spread=1, top_k=1)
+        hidden.requires_grad_(True)
+        original = direct_expert_backward.expert_vjp
+        vjp_rows = []
+
+        def record(rows, *args, **kwargs):
+            vjp_rows.append(len(rows))
+            return original(rows, *args, **kwargs)
+
+        monkeypatch.setattr(direct_expert_backward, "expert_vjp", record)
+        experts(hidden, indices, weights, group_sizes=sizes).backward(grad)
+        assert vjp_rows == sizes
+    finally:
+        pool.close()
+        reader.close()
+
+
+@pytest.mark.parametrize(("backend", "refused"), [("triton", True), ("grouped", False)])
+def test_segmented_experts_check_the_backend_of_their_pool(tmp_path, backend, refused):
+    from types import SimpleNamespace
+
+    pytest.importorskip("torch")
+    from tests.test_streamed_experts_pool import _experts, _store, _streamed
+
+    module = _experts()
+    reader, pool = _store(tmp_path, module)
+    pool.group_compute = SimpleNamespace(options=SimpleNamespace(backend=backend))
+
+    def build():
+        return _streamed(
+            module, reader, pool, two_reads=True, grouped_expert_routes=True, expert_gemm=MODE,
+        )
+
+    try:
+        if refused:
+            with pytest.raises(ValueError, match="backend='sequential' or CPU 'grouped'"):
+                build()
+        else:
+            assert build().expert_gemm == MODE
+    finally:
+        pool.group_compute = None
+        pool.close()
+        reader.close()
