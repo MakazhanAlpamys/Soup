@@ -13,7 +13,7 @@ def _kernel() -> Any:
     @triton.jit
     def forward(
         hidden_ptr, output_ptr, inverse_ptr,
-        epsilon: tl.constexpr, lanes: tl.constexpr, approximate: tl.constexpr,
+        epsilon: tl.constexpr, lanes: tl.constexpr,
         warp_folds: tl.constexpr,
     ):
         row = tl.program_id(0)
@@ -43,10 +43,7 @@ def _kernel() -> Any:
             combined = combined + other
         total = tl.sum(tl.where(lane < 32, combined, 0), 0)
         mean = total / 4096
-        if approximate:
-            inverse = tl.rsqrt(mean + epsilon)
-        else:
-            inverse = libdevice.rsqrt(mean + epsilon)
+        inverse = libdevice.rsqrt(mean + epsilon)
         columns = tl.arange(0, 4096)
         values = tl.load(hidden_ptr + row * 4096 + columns)
         tl.store(output_ptr + row * 4096 + columns, values * inverse)
@@ -55,9 +52,7 @@ def _kernel() -> Any:
     return forward
 
 
-def normalized_forward(
-    hidden: Any, epsilon: float, *, approximate: bool = False,
-) -> tuple[Any, Any, Any]:
+def normalized_forward(hidden: Any, epsilon: float) -> tuple[Any, Any, Any]:
     """Return normalized values, contiguous FP32 input, and inverse RMS."""
     import torch
 
@@ -69,7 +64,7 @@ def normalized_forward(
     output = torch.empty_like(flat)
     inverse = torch.empty(rows, device=flat.device, dtype=torch.float32)
     _kernel()[(rows,)](
-        flat, output, inverse, epsilon, lanes, approximate, max(0, lanes.bit_length() - 6),
+        flat, output, inverse, epsilon, lanes, max(0, lanes.bit_length() - 6),
         num_warps=4, enable_fp_fusion=False,
     )
     return output.reshape(hidden.shape), flat, inverse
