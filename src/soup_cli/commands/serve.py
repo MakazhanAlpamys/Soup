@@ -1332,6 +1332,22 @@ def serve(
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
+def _recorded_serve_base_revision(model_path: Path, base_model: str) -> str | None:
+    from soup_cli.utils.run_provenance import recorded_adapter_base, recorded_base_kwargs
+
+    adapter = str(model_path)
+    if recorded_adapter_base(adapter) != base_model:
+        return None
+    return recorded_base_kwargs(adapter, base_model).get("revision")
+
+
+def _report_serve_base_revision(revision: str | None) -> None:
+    if revision is None:
+        console.print("[dim]Base revision: unknown (legacy, local source or base override)[/]")
+    else:
+        console.print(f"[dim]Base revision: {revision} (recorded run)[/]")
+
+
 def _serve_vllm(
     model_path: Path,
     base_model: Optional[str],
@@ -1356,20 +1372,13 @@ def _serve_vllm(
 
     base_revision = None
     if is_adapter and base_model:
-        from soup_cli.utils.run_provenance import recorded_adapter_base, recorded_base_kwargs
-
-        adapter = str(model_path)
-        if recorded_adapter_base(adapter) == base_model:
-            base_revision = recorded_base_kwargs(adapter, base_model).get("revision")
+        base_revision = _recorded_serve_base_revision(model_path, base_model)
         if base_revision is not None:
             from vllm import envs
 
             if envs.VLLM_USE_MODELSCOPE:
                 base_revision = None
-        if base_revision is not None:
-            console.print(f"[dim]Base revision: {base_revision} (recorded run)[/]")
-        else:
-            console.print("[dim]Base revision: unknown (legacy, local source or base override)[/]")
+        _report_serve_base_revision(base_revision)
 
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(
@@ -1620,6 +1629,14 @@ def _serve_sglang(
     """
     from soup_cli.utils.sglang import create_sglang_app, create_sglang_runtime
 
+    base_revision = None
+    if is_adapter and base_model:
+        # Cover ModelScope settings recognized by the old loader and the newer server args.
+        use_modelscope = os.getenv("SGLANG_USE_MODELSCOPE", "").lower() in ("true", "1", "yes", "y")
+        if not use_modelscope:
+            base_revision = _recorded_serve_base_revision(model_path, base_model)
+        _report_serve_base_revision(base_revision)
+
     if trust_remote_code:
         console.print(
             Panel(
@@ -1651,6 +1668,7 @@ def _serve_sglang(
         tensor_parallel_size=tensor_parallel,
         mem_fraction_static=gpu_memory_utilization,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     console.print("[bold green]SGLang runtime ready![/]")
 
@@ -1665,6 +1683,7 @@ def _serve_sglang(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
 
     # A failure here is announced, never silent -- the same three-branch

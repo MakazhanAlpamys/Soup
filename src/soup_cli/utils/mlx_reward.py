@@ -22,18 +22,14 @@ def refuse_reward_artifact(path: str | Path) -> None:
     or resolve remote models. This is bounded metadata inspection, not loading;
     malformed LM metadata remains the existing consumer's responsibility.
     """
-    from soup_cli.utils.mlx_reward_bundle import read_json
+    from soup_cli.utils.mlx_reward_bundle import is_reward_bundle_directory, read_json
 
     def recognized(root: Path) -> bool:
         if os.path.lexists(root / "reward_model.json") or os.path.lexists(
             root / "reward.safetensors"
         ):
             return True
-        try:
-            manifest = read_json(root / "manifest.json")
-        except (OSError, ValueError):
-            return False
-        return manifest.get("artifact_type") == "mlx_reward_model"
+        return is_reward_bundle_directory(root)
 
     root = Path(path)
     if recognized(root):

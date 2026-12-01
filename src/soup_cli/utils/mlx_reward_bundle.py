@@ -122,6 +122,20 @@ def read_json(path: Path) -> dict:
         raise bad(path.name, "unreadable or invalid bounded JSON") from exc
 
 
+def is_reward_bundle_directory(root: Path) -> bool:
+    """Identify a scoring bundle using the metadata in this directory."""
+    for name in ("reward_model.json", "manifest.json"):
+        metadata = root / name
+        if not os.path.lexists(metadata):
+            continue
+        try:
+            if read_json(metadata).get("artifact_type") == ARTIFACT:
+                return True
+        except (OSError, ValueError):
+            continue
+    return False
+
+
 def digest(stream: Any) -> str:
     result = hashlib.sha256()
     for chunk in iter(lambda: stream.read(1024 * 1024), b""):

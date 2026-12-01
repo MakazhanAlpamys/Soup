@@ -598,8 +598,8 @@ def test_native_option_refusal_names_only_the_option_that_failed(options, said, 
 @pytest.mark.parametrize(
     "function_name, argument, first_work_line, list_input",
     [
-        ("read_native_adapter", "path", 'config_path = path / "adapter_config.json"', False),
-        ("read_native_adapter", "base", 'config_path = path / "adapter_config.json"', False),
+        ("read_native_adapter", "path", "config, _ = _read_native_adapter_details(", False),
+        ("read_native_adapter", "base", "config, _ = _read_native_adapter_details(", False),
         ("load_native_model", "model_path", "path = Path(model_path)", False),
         ("load_native_model", "base_model", "path = Path(model_path)", False),
     ],
@@ -649,8 +649,8 @@ def test_reward_resolved_native_base_refused_before_trust(tmp_path, monkeypatch)
     root = tmp_path / 'reward'
     root.mkdir()
     (root / 'reward_model.json').write_text('broken')
-    monkeypatch.setattr(mlx_generation, 'read_native_adapter',
-                        lambda *_: {'model': str(root)})
+    monkeypatch.setattr(mlx_generation, "_read_native_adapter_details",
+                        lambda *_args, **_kwargs: ({"model": str(root)}, None))
     assert_reward_guard(
         mlx_generation.load_native_model, {'model_path': 'ordinary-base'},
         'trust_remote_code = resolve_trust_remote_code(',

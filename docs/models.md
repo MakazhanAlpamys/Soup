@@ -187,6 +187,12 @@ for text preference rows with `prompt`, `chosen` and `rejected` in
 `./data/preference_train.jsonl`. It inherits the `qwen3.5-27b-dpo` starting settings,
 including the 4096-token limit, 4-bit base quantization and LoRA rank 16 / alpha 32.
 
+`soup recipes use qwen3.8-27b-grpo` selects the same language decoder for
+`./data/reasoning_train.jsonl`, where the `accuracy` reward reads the reference
+answer from an `answer` column or the final assistant message. It inherits the
+`qwen3.5-27b-grpo` starting settings, including four generations per prompt,
+a 4096-token limit and gradient checkpointing.
+
 `soup recipes use qwen3.5-122b-a10b-dpo` selects the 122B-A10B language decoder
 for `prompt`, `chosen` and `rejected` text preferences in
 `./data/preference_train.jsonl`. It inherits the 122B SFT recipe's one epoch,

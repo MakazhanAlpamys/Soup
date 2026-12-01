@@ -50,7 +50,7 @@ def merge_native_adapter(
     if dtype not in ("float16", "bfloat16", "float32"):
         raise ValueError("MLX merge dtype must be float16, bfloat16 or float32")
     # load_native_model reads again; announce a legacy resolution only once there.
-    metadata = read_native_adapter(Path(adapter), base, announce=False)
+    metadata = read_native_adapter(Path(adapter), base, announce=False, allow_vocab_expansion=True)
     if metadata is None:
         raise ValueError("MLX merge requires a native MLX adapter, not a base-only model")
     destination = Path(output)
@@ -70,6 +70,7 @@ def merge_native_adapter(
 
     model, tokenizer, config = load_native_model(
         adapter, base, trust_remote_code=trust_remote_code, return_config=True,
+        allow_vocab_expansion=True,
     )
     # Loading has already populated the cache for a Hub identity. Pass the local
     # snapshot to save(), which otherwise downloads a README via ModelCard.load.

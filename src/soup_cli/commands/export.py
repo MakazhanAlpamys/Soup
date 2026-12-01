@@ -1016,6 +1016,9 @@ def _export_onnx(
         if validation_prompts is not None:
             from soup_cli.eval.onnx_check import validate_onnx_export
 
+            failed_output = (
+                f"ONNX output remains at {strip_control(output_path)}. Validation did not pass."
+            )
             try:
                 result = validate_onnx_export(
                     source_path, output_path, validation_prompts,
@@ -1024,7 +1027,8 @@ def _export_onnx(
             except Exception as exc:
                 console.print(Text(
                     f"ONNX validation could not run: {strip_control(exc)}\n"
-                    'Check the graph, inputs and dependencies: pip install "soup-cli[onnx]".',
+                    'Check the graph, inputs and dependencies: pip install "soup-cli[onnx]".\n'
+                    f"{failed_output}",
                     style="red",
                 ))
                 raise typer.Exit(3) from exc
@@ -1038,6 +1042,7 @@ def _export_onnx(
                 title="ONNX Logits Validation",
             ))
             if not result.passed:
+                console.print(Text(failed_output, style="red"))
                 raise typer.Exit(2)
     finally:
         _remove_merge_dir(merge_dir)

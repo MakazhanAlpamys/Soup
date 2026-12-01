@@ -23,16 +23,12 @@ def _find_adapters(directory: Path, max_depth: int = 6) -> list[Path]:
 
     Limited to max_depth levels and 200 results to prevent runaway scans.
     """
-    import os
-
-    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+    from soup_cli.utils.mlx_reward_bundle import is_reward_bundle_directory
 
     adapters = []
     for parent, dirs, files in os.walk(directory, followlinks=False):
         path = Path(parent)
-        try:
-            refuse_reward_artifact(path)
-        except ValueError:
+        if is_reward_bundle_directory(path):
             dirs[:] = []
             continue
         depth = len(path.relative_to(directory).parts)

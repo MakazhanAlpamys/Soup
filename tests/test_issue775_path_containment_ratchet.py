@@ -71,7 +71,7 @@ _CATCHES_VALUE_ERROR = frozenset({"ValueError", "Exception", "BaseException"})
 #: verified live by ``test_the_allowlist_has_no_dead_entries`` — a moved or
 #: deleted site fails there rather than rotting into a silent hole.
 ALLOWLIST: dict[tuple[str, int], str] = {
-    ("commands/adapters.py", 108): (
+    ("commands/adapters.py", 104): (
         "display-only shortening. On ValueError it falls back to the full "
         "`adapter_path` and still renders the row — the value reaches "
         "`table.add_row` and nothing else, so a short-name mismatch costs a "

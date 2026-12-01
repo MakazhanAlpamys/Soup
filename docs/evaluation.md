@@ -513,12 +513,12 @@ terminal panel prints a `Base adapter:` line, and `--noise-floor` repeats run on
 #### `--gate loop-v2`: did the new version learn the corrections?
 
 `--gate loop-v2` is the verdict for a continual-learning loop, where a person corrects answers and
-the next version must have learned them without losing the edits kept aside. It is a live run: the
+the next version must have learned them without losing the edits kept aside. In a live run, the
 old version is the base (or `base + --base-adapter`, the version in production) and the new
 version is the candidate. Without `--gate` nothing changes. `soup ship` refuses, with exit code 3
-and a message naming both flags, `--corrections` or `--held-out` without the gate, any other
-`--gate` value, and the gate together with `--evidence`, `--emit-evidence` or
-`--require-provenance` (evidence holds scores only and would replay as the plain verdict).
+and a message naming the conflict, `--corrections` or `--held-out` without the gate (or on an
+offline `--evidence` replay), any other `--gate` value, replaying gated evidence without
+`--gate loop-v2`, and replaying ungated evidence with `--gate loop-v2`.
 
 | Option | File (JSONL, one object per line) |
 |---|---|
@@ -575,8 +575,13 @@ this verdict says nothing about them`, or `checked on few edits` below 10; null 
 ran on enough edits) and `canary_decides`, which is
 `true` only for `no_corrections` when nothing else is wrong, so the canary's ratings, not this
 gate, settle the rollout. Known limits: the stop list is English only (a Russian answer's "в"
-counts as a content word); the gate emits no extra `--progress jsonl` phases, but it prints a console line at least every 5 answers, and one when the last answer is in (`Gate loop-v2: 35/140 answers asked (12 min 4 s elapsed)`; counts and a clock reading only); an answer that takes longer than 30 s prints when it returns, not while it runs (a line is only printed when an answer comes back), so a gate of tens of minutes can be told from a hang; `--emit-evidence` is
-refused because the evidence cannot carry the two checks.
+counts as a content word); the gate emits no extra `--progress jsonl` phases, but it prints a console line at least every 5 answers, and one when the last answer is in (`Gate loop-v2: 35/140 answers asked (12 min 4 s elapsed)`; counts and a clock reading only); an answer that takes longer than 30 s prints when it returns, not while it runs (a line is only printed when an answer comes back), so a gate of tens of minutes can be told from a hang; `--emit-evidence` writes `gate` (`"loop-v2"`), `canary_decides`, `corrections` (with
+per-edit `old_hits`, `new_hits`, and `n_paraphrases` in `edits`), and `held_out` (with per-edit
+`old_recall` and `new_recall` in `edits`, plus `style` when recorded) as `schema_version` 2
+fields. Replaying that file with `--evidence <file> --gate loop-v2` rebuilds both checks from
+their stored per-edit inputs and re-runs `decide_loop_gate` to match the live verdict without
+loading a model; `--require-provenance` binds `policy.gate` and `loop_gate_sha256` so hand-edited
+counts are refused (exit 3).
 
 ```bash
 soup ship --base <base> --base-adapter ./adapters/v1 --adapter ./adapters/v2 \
@@ -931,8 +936,9 @@ config, so the whole loop runs in CI (see [commands.md](commands.md)).
 `config_sha`. It records the local adapter manifest Merkle root (the existing
 adapter-signing manifest), exact task-eval file SHA-256, actual suite names plus
 Soup/scorer versions, and the effective verdict policy with a canonical SHA-256.
-The policy includes threshold, task mode, suites, judge endpoint identity and
-noise-floor repeat count. Judge URLs are hashed so endpoint paths, query values
+The policy includes threshold, task mode, suites, judge endpoint identity,
+noise-floor repeat count, and (under `--gate loop-v2`) the gate name alongside `loop_gate_sha256`
+over the gated evidence fields. Judge URLs are hashed so endpoint paths, query values
 and credentials are not written into this descriptor.
 
 For an offline gate, opt in with the comparison inputs available locally:
@@ -1013,7 +1019,16 @@ a key, keep the intended entry or regenerate the file before running the gate.
 `--write-baseline` refuses an output resolving to the suite, custom-task file,
 or judge-prompts file before model construction (exit 3), preserving those inputs.
 Fresh output paths and intentional refreshes of an existing baseline remain allowed.
+
 Final-component symlinks and directory outputs still refuse with exit 1, now before model loading.
+
+A benchmark task with no successful generations fails the gate and supplies
+no baseline score. If either baseline reference already covers that task,
+the gate refuses to write a partial baseline. Otherwise a fresh file can
+record the other scored tasks. If no task was scored, no baseline is written
+and any existing file stays intact. A completed wrong answer or empty string
+still counts as a measured zero, and partly failed benchmarks retain the full
+denominator.
 
 Historical note: v0.73.2 changed three suite scorers (`mini_mmlu`,
 `mini_common_sense`, `mini_tool_call`) with measured jumps on an unchanged
@@ -1155,8 +1170,10 @@ warning stays a warning and decides nothing until there is one.
 
 **Evidence schema version 2.** `--emit-evidence` writes `"schema_version": 2` whenever it has
 version-2 content to write: `task.rows`, `task.truncated` (the counts, without `warning`: it is
-recomputed on every read), `task.generation_failures` and `judged`, and `task_rows` (the name of the
-per-row file, see below) when one was written next to it by `--output`. A replay prints the same lines
+recomputed on every read), `task.generation_failures`, `judged`, `task_rows` (the name of the
+per-row file, see below) when one was written next to it by `--output`, and (under
+`--gate loop-v2`) `gate`, `canary_decides`, `corrections` (including per-edit `edits`), and
+`held_out` (including per-edit `edits`). A replay prints the same lines
 and the same warning. A file with none of it (a replayed version-1 file) stays a version-1 file:
 the stamp says what the file carries, it is not a property of the command. This is a deliberate
 reading, confirmed by a downstream application that consumes the file; stamping version 2 on every
@@ -1547,7 +1564,8 @@ Every field is validated on read: an unknown key, a wrong type or a score outsid
 [0, 1] (including an integer too large for a float) is refused with a message naming
 the key and the type found. The ledger, control files and `--output` must stay under
 the working directory and not be symlinks, the ledger is capped at 4 MiB, 1000 tasks and
-1000 versions, and `--output` may not be the ledger or a control file.
+1000 versions, and `--output` may not alias the ledger, a control file, the
+`--config` file or a local `--adapter` file.
 
 **Two runs at once.** A run takes minutes. Right before `--record` writes, the ledger
 is read again; if it changed since this run read it (another run recorded a version),
@@ -1911,7 +1929,10 @@ allocator-reserved bytes. CPU/MPS memory is reported as `null` in JSON and
 `N/A` in tables, rather than a zero-byte footprint.
 
 The optional JSON `performance` object includes the raw per-task latency/token
-samples and the mean suite latency for each repeat. The report labels overlap
+samples and the mean suite latency for each repeat. Both model entries include
+their configured `max_new_tokens` cap, or `null` if a custom generator does
+not report it. The shared `performance.max_new_tokens` is the cap when both
+models report the same value, and `null` otherwise. The report labels overlap
 between the two observed repeat ranges; small differences inside that spread
 may be noise. This is a descriptive within-model repeat check, not a confidence
 interval or a comparison of independent model-loading runs. With one repeat,

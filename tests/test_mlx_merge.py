@@ -233,8 +233,15 @@ def test_native_merge_forwards_remote_code_choice(tmp_path, monkeypatch, trusted
 def test_native_merge_missing_dependency_has_install_hint(tmp_path, monkeypatch):
     import sys
 
+    from soup_cli.utils import mlx_generation
+
     monkeypatch.chdir(tmp_path)
     adapter, _ = _adapter(tmp_path)
+
+    def unexpected_load(*_args, **_kwargs):
+        pytest.fail("merge tried to load the base without its required MLX libraries")
+
+    monkeypatch.setattr(mlx_generation, "load_native_model", unexpected_load)
     for name in ('mlx', 'mlx.core', 'mlx_lm'):
         monkeypatch.setitem(sys.modules, name, None)
     result = runner.invoke(app, ['merge', '--backend', 'mlx', '--adapter', str(adapter)])

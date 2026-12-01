@@ -362,7 +362,12 @@ def _run(
             raise rl.LedgerError(f"--add-task names {duplicate[0]!r} twice")
         if output is not None:
             check_report_output_path(output, "--output")
-            ensure_distinct_paths([("--ledger", ledger_path)], [("--output", output)])
+            inputs = [("--ledger", ledger_path)]
+            if config is not None:
+                inputs.append(("--config", config))
+            if adapter is not None and Path(adapter).is_file():
+                inputs.append(("--adapter", adapter))
+            ensure_distinct_paths(inputs, [("--output", output)])
     except (rl.LedgerError, ValueError, TypeError) as exc:
         _fail(console, str(exc), EXIT_USAGE_ERROR)
     quantization, template = _parse_load_flags(config, chat_template_kwargs)

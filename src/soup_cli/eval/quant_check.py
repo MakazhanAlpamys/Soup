@@ -100,6 +100,12 @@ def run_quant_check(
         raise ValueError("No eval tasks to score")
     before = _score_eval_tasks(tasks, before_gen)
     after = _score_eval_tasks(tasks, after_gen)
+    return _quality_result(before, after, task_name=task_name, stub=stub)
+
+
+def _quality_result(
+    before: float, after: float, *, task_name: str = "default", stub: bool = False,
+) -> QuantCheckResult:
     delta = after - before
     verdict = classify_delta(delta)
     return QuantCheckResult(
@@ -284,6 +290,7 @@ def make_model_generator(
 
     _generate.close = _close
     _generate.last_generated_tokens = None
+    _generate.max_new_tokens = max_new_tokens
     _generate.device = device or str(getattr(model, "device", "cpu"))
     _generate.dtype = str(getattr(model, "dtype", "unknown"))
     return _generate
