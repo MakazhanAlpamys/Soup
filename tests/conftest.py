@@ -4,6 +4,7 @@ import functools
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -18,6 +19,12 @@ from tests import _source_scan
 # variable once, at its first matmul, so it is set here, before any test runs one;
 # an explicit MLX_ENABLE_TF32=1 is left alone.
 os.environ.setdefault("MLX_ENABLE_TF32", "0")
+
+# Hosted macOS can stall when a Gloo process group looks for an interface by host name,
+# until the group timeout (test_multipack_distributed on 2026-11-30, see #3539). Workers are
+# spawned from here and inherit the loopback interface; an explicit value is left alone.
+if sys.platform == "darwin":
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
 
 #: The skip message for a ``gpu``-marked test on a machine without CUDA (#833).
 GPU_SKIP_REASON = "needs a CUDA device (run the GPU subset with: pytest -m gpu --no-cov)"
