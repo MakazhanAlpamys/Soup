@@ -1,4 +1,4 @@
-"""Tunability diagnostics and report paths keep literal user text."""
+"""Tunability CLI validation, diagnostics, and report paths."""
 
 import json
 from pathlib import Path
@@ -25,6 +25,43 @@ def environment(monkeypatch, tmp_path):
 
 def plain(result):
     return " ".join(strip_ansi(result.output).split())
+
+
+@pytest.mark.parametrize(
+    "option,value,diagnostic",
+    [
+        ("--probe-steps", "5", "probe_steps must be in [10, 10000], got 5"),
+        ("--probe-steps", "10001", "probe_steps must be in [10, 10000], got 10001"),
+        ("--holdout-size", "5", "holdout_size must be in [10, 100000], got 5"),
+        ("--holdout-size", "100001", "holdout_size must be in [10, 100000], got 100001"),
+    ],
+)
+@pytest.mark.parametrize("mode", [(), ("--plan-only",)], ids=["run", "plan-only"])
+def test_tunability_refuses_out_of_range_bounds(option, value, diagnostic, mode):
+    result = runner.invoke(app, [
+        "--no-audit-log", "--no-telemetry", "tunability", "--dataset", "input.jsonl",
+        "--output", "report.json", option, value, *mode,
+    ])
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert plain(result) == diagnostic
+    assert not Path("report.json").exists()
+
+
+@pytest.mark.parametrize(
+    "steps,holdout", [("10", "10"), ("10000", "100000")], ids=["minima", "maxima"],
+)
+def test_tunability_plan_accepts_bounds_without_probing(steps, holdout):
+    result = runner.invoke(app, [
+        "--no-audit-log", "--no-telemetry", "tunability", "--dataset", "not-yet-present.jsonl",
+        "--plan-only", "--live", "--candidates", "qwen3-0.6b",
+        "--probe-steps", steps, "--holdout-size", holdout, "--output", "report.json",
+    ])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "Plan-only." in plain(result)
+    assert f"x {steps} steps on holdout={holdout}." in plain(result)
+    assert not Path("report.json").exists()
 
 
 @pytest.mark.parametrize("value", VALUES)
