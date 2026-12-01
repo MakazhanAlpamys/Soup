@@ -25,7 +25,7 @@ For the phase profile, the synchronous arm used direct expert reads and instrume
 | Profiled phase | Seconds | Share of 18.68 s step |
 |---|---:|---:|
 | Direct expert reads | 8.57 | 45.9% |
-| Host-to-GPU copy and associated work | 2.39 | 12.8% |
+| Host-to-GPU copy and associated work | 2.38 | 12.8% |
 | Backward autograd excluding expert compute | 1.91 | 10.2% |
 | Attention, router and shared experts | 2.32 | 12.4% |
 | Expert GEMM, forward and backward | 1.44 | 7.7% |

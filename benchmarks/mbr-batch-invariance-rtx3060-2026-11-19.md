@@ -35,6 +35,8 @@ The gradient series compared loss and raw-gradient digests. After exploratory re
 | Native per-microbatch L2L | −62.2% | −92.5 | Faster with matching gradient bits |
 | Native grouped MBR | +43.1% | 28.8 | Exceeded the 10% overhead allowance |
 
+The percentages and t statistics come from the paired timing series (`l2l-vs-segmented-report.json` and `grouped-vs-segmented-report.json`), which are not published, so they cannot be rechecked from this repository. The published JSON files belong to the gradient-digest series: one process per arm, two timed steps each, run with the same 12 GiB host cache. Their step times (21.65 s, 5.62 s and 11.57 s for native L2L, native grouped and segmented on the first step) give other ratios, about −46.6% and +106%. Segmented steps took about 9.0 s in the first timing block against 11.6 s in the digest series; the cause of that difference was not established.
+
 **Verdict — mixed.** Segmented MBR preserved native L2L bits on this window and missed the overhead allowance against native grouped MBR.
 
 ## Limitations and superseded runs
