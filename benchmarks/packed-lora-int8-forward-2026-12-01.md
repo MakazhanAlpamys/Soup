@@ -9,8 +9,8 @@ The rule was written before the full runs: for every seed, tokens per second at 
 those of `auto` (raised to 1.08 for a pull request before the runs started), torch peak allocated
 memory at most 2 % higher, held-out loss within **0.1 %**.
 
-**Result: the rule holds for all three seeds on Qwen2.5-7B**, 1.115 to 1.127 times the tokens per
-second, held-out loss within 0.036 %. On a narrower model the gain is smaller, and on the narrowest
+**Result: the rule holds on the pull request's own code (one seed, 1.117 times) and for all three seeds
+of the prototype on Qwen2.5-7B**, 1.115 to 1.127 times the tokens per second, held-out loss within 0.036 %. On a narrower model the gain is smaller, and on the narrowest
 one measured the mode is slower.
 
 Seconds and loss of every step: [`evidence/packed-lora-int8-forward-2026-12-01.json`](evidence/packed-lora-int8-forward-2026-12-01.json).
@@ -29,11 +29,26 @@ clocks were not locked**; the median SM clock of each run (sampled every 20 s) i
 the 7B pairs the two medians are within 2.2 % of each other, and the faster arm was not clocked higher
 in two of the three.
 
-The runs in the first two tables used a prototype of this change (the same kernels and formulas, with
-an environment variable in place of the mode). The pull request's own code was then run for 30 steps on
-the 7B: 1,529.3 against 1,395.8 tok/s (1.096 times), one run each.
+The table below is the pull request's own code. The prototype seeds and the narrower models used a
+prototype of it (the same kernels and formulas, an environment variable in place of the mode, no
+start-up check).
 
-## Qwen2.5-7B-Instruct (hidden size 3584), `gpu_budget_mib: 7000`
+## The pull request's own code (hidden size 3584, seed 3407, 200 steps, held-out 400 rows)
+
+Head `9de0235de`, the code the pull request carries. Bar written before: at least 1.08 times the tokens
+per second, held-out within 0.1 %, torch peak allocated and reserved within +2 %.
+
+| arm | tok/s | held-out loss | torch peak allocated / reserved MiB | median SM clock |
+|---|---:|---:|---:|---:|
+| `auto` | 1,367.7 | 1.068396 | 6,649.6 / 7,088.0 | 2,460 |
+| `auto_forward` | 1,527.3 (1.117 times) | 1.068328 (-0.006 %, bar 0.1 %) | 6,656.9 / 7,066.0 | 2,422 |
+
+An earlier pair on `89c9c146e` (the same step code) gave 1,532.5 against 1,339.6 tok/s (1.144 times) and the
+same held-out losses, but reserved 7,868 against 7,088 MiB: the start-up kernel check left fp32 copies of
+one gate weight in the cache for the whole run. `9de0235de` fixes that, with a GPU test. `auto` in the two
+pairs differs by 2.1 %, so read the ratios as about 1.12 to 1.14.
+
+## Prototype seeds: Qwen2.5-7B-Instruct (hidden size 3584), `gpu_budget_mib: 7000`
 
 | seed | `auto` tok/s | `auto_forward` tok/s | ratio | held-out `auto` | held-out `auto_forward` | delta (bar 0.1 %) | torch peak MiB | median SM clock, `auto` / `auto_forward` |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -77,6 +92,7 @@ Fake-quantised stock forward of a trained 7B adapter, held-out loss against the 
 
 ## What this does not show
 
+- The pull request's own code was run for one seed on the 7B only.
 - One card per row; 7B, 1.7B and 0.6B only. 1.5B and 4B were not trained.
 - Full 512-token rows.
 - 200 steps; longer runs may drift further.
