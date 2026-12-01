@@ -57,7 +57,6 @@ from soup_cli.utils.l2l_step import (
     LossHead,
     ReferencePass,
     as_passes,
-    refuse_moe_l2l,
     sft_chunked_head,
     sft_head,
 )
@@ -120,22 +119,38 @@ MAX_CACHED_SHAPES = 64
 
 
 def refuse_unsupported_l2l(
-    model_config: Any, *, n_gpu: int, fp16: bool = False, expert_layout: str = "fused"
+    model_config: Any,
+    *,
+    n_gpu: int,
+    fp16: bool = False,
+    expert_layout: str = "fused",
+    task: Optional[str] = "sft",
+    stream_loss_chunk: Optional[int] = None,
 ) -> None:
     """Refuse unsupported models, expert layouts and GPU counts at launch.
 
-    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``.
+    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``
+    and ``task`` sft: no other window loss has been checked on an MoE model.
+    A per-expert model refuses ``stream_loss_chunk``: the chunked head is untested there.
     Dense models can use fp16 with Accelerate's GradScaler. The per-expert
     path still refuses fp16 because it has not been validated under loss scaling.
     """
     arch = str(getattr(model_config, "model_type", ""))
-    refuse_moe_l2l(arch)
     if arch in PER_EXPERT_ARCHS:
         if expert_layout != EXPERT_LAYOUT_PER_EXPERT:
             raise ValueError(
                 f"training.l2l with model_type {arch!r} requires "
                 f"training.stream_expert_layout={EXPERT_LAYOUT_PER_EXPERT!r}; "
                 f"got {expert_layout!r}."
+            )
+        if task != "sft":
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} supports task 'sft' only; got {task!r}."
+            )
+        if stream_loss_chunk is not None:
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} does not support "
+                f"training.stream_loss_chunk; got {stream_loss_chunk!r}. Set it to null."
             )
         if fp16:
             raise ValueError(
