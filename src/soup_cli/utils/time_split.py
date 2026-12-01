@@ -14,10 +14,11 @@ from typing import Any, NamedTuple
 _SECONDS_PER_DAY = 86400.0
 #: Numbers below this are refused: years and compact dates (20260102) look like them.
 _SECOND_FLOOR = 1e8
-#: Numbers from here on are milliseconds: as seconds it is the year 5138.
-_MILLISECOND_FLOOR = 1e11
-#: Numbers from here on (microseconds, nanoseconds) are refused.
-_MILLISECOND_CEILING = 1e14
+#: Seconds end here: the year 5138.
+_SECOND_CEILING = 1e11
+#: Milliseconds, 1979 to 2286. Compact date-times (202601021200, 20260102120000) fall outside.
+_MILLISECOND_FLOOR = 3e11
+_MILLISECOND_CEILING = 1e13
 
 
 class _Dated(NamedTuple):
@@ -38,8 +39,9 @@ class TimeSplit:
 def parse_timestamp(value: Any) -> float:
     """``value`` as UTC epoch seconds.
 
-    Accepts ISO 8601 text (no offset = UTC) and epoch seconds (1e8 to 1e11) or milliseconds (1e11
-    to 1e14), as a number or text. Raises ``ValueError`` for anything else.
+    Accepts ISO 8601 text (no offset = UTC) and epoch seconds (1e8 to 1e11) or milliseconds (3e11
+    to 1e13), as a number or text. Raises ``ValueError`` for anything else. A ten-digit
+    ``YYYYMMDDHH`` is a valid number of seconds and is read as one.
     """
     number: float | None = None
     try:
@@ -60,11 +62,15 @@ def parse_timestamp(value: Any) -> float:
                 return moment.timestamp()
     except (ValueError, OverflowError):
         number = None
-    if number is None or not _SECOND_FLOOR <= abs(number) < _MILLISECOND_CEILING:
-        raise ValueError(
-            "not a timestamp (use ISO 8601, or epoch seconds/milliseconds between 1e8 and 1e14)"
-        )
-    return number / 1000.0 if abs(number) >= _MILLISECOND_FLOOR else number
+    if number is not None:
+        if _SECOND_FLOOR <= abs(number) < _SECOND_CEILING:
+            return number
+        if _MILLISECOND_FLOOR <= abs(number) < _MILLISECOND_CEILING:
+            return number / 1000.0
+    raise ValueError(
+        "not a timestamp (use ISO 8601, epoch seconds from 1e8 to 1e11 or milliseconds from "
+        "3e11 to 1e13)"
+    )
 
 
 def _start_of_tie(dated: list[_Dated], index: int) -> int:
