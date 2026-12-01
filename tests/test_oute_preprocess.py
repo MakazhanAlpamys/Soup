@@ -261,20 +261,23 @@ def test_oute_import_shim_restores_previous_modules(tmp_path, monkeypatch):
     assert not any(name.startswith("outetts.") for name in sys.modules)
 
 
-def test_validate_audio_path_rejects_non_regular_and_symlink(tmp_path, monkeypatch):
-    import os
-
+def test_validate_audio_path_rejects_non_regular_file(tmp_path):
     from soup_cli.utils.tts_codec import validate_audio_path
 
     with pytest.raises(ValueError, match="regular file"):
         validate_audio_path(tmp_path)
+
+
+@pytest.mark.requires_symlink
+def test_validate_audio_path_rejects_symlink(tmp_path):
+    import os
+
+    from soup_cli.utils.tts_codec import validate_audio_path
+
     target = tmp_path / "target.wav"
     target.write_bytes(b"not decoded")
     link = tmp_path / "link.wav"
-    try:
-        os.symlink(target, link)
-    except (OSError, NotImplementedError):
-        pytest.skip("symlink creation is unavailable")
+    os.symlink(target, link)
     with pytest.raises(ValueError, match="symlink"):
         validate_audio_path(link)
 
