@@ -1293,6 +1293,16 @@ L2L using the same GEMM on the same GPU and software stack. Set
 `CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting the process and enable
 `torch.use_deterministic_algorithms(True)` for the rest of the model.
 
+For CPU validation, callers of `L2LStep.run` can opt in with `mbr_decoupled_subwindow=True`.
+This backward mode leases each routed expert once per MBR group and preserves per-micro-batch
+expert math shapes. `mbr_recompute_subwindow` bounds the number of live attention, router and
+shared-expert graphs and defaults to one micro-batch. Detached activations are held for one
+expert group. Before backpropagating through a rebuilt subwindow, the step checks that its expert
+inputs, route IDs and gate weights match those used to compute the expert gradients.
+The mode requires the native pooled expert path and refuses batch-invariant GEMM,
+grouped expert compute, fused expert nodes, split or ordered backward, and deferred decoder
+forward hooks. This experimental mode is exposed through the step API pending GPU review.
+
 - **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
 - **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
