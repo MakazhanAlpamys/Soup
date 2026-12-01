@@ -568,6 +568,8 @@ def test_refusal_recommends_targets_that_train_in_streamed_setup(
     monkeypatch.setattr(stream_setup, "refuse_if_data_parallel", lambda device: None)
     monkeypatch.setattr(layer_stream, "resolve_stream_dtype", lambda device: "float32")
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda device: (120000, 120000))
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda device: 0)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda device: 0)
     monkeypatch.setattr(AutoTokenizer, "from_pretrained", Mock(return_value=SimpleNamespace(
         pad_token="pad", eos_token="eos",
     )))

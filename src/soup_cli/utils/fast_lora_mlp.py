@@ -101,12 +101,12 @@ def _amp_backward(
             grad_as[i], grad_bs[i], adapter_dx[i] = _amp_adapter_backward(
                 x, a, b, hidden, grad, scale, dtype, ctx.needs_input_grad[0]
             )
-    grad_x = None
+    grad_x: Any = None
     if ctx.needs_input_grad[0]:
         for i, grad, weight, meta, qparts in (
             (1, grad_u, wu, metas[1], parts[1]), (0, grad_g, wg, metas[0], parts[0]),
         ):
-            terms = []
+            terms: list[Any] = []
             if adapter_dx[i] is not None:
                 terms.append(adapter_dx[i])
             terms.append(_amp_base_backward(x, weight, grad, dtype, meta, qparts))

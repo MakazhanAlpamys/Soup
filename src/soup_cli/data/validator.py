@@ -114,7 +114,8 @@ def validate_and_stats(
 
     empty_count = 0
     short_count = 0
-    seen_rows: set[tuple] = set()
+    seen_flat: set[tuple] = set()
+    seen_typed: set[tuple] = set()
     dup_count = 0
     total_length = 0
     min_length = float("inf")
@@ -126,40 +127,29 @@ def validate_and_stats(
     empty_answer_rows = empty_answer_turns = 0
     empty_answer_examples: list[int] = []
 
-    # Probe whether the dataset values are all strings/None (flat rows).
-    # Real JSONL datasets are homogeneous — if row 0 is flat, all rows are.
-    # The fast path avoids the _to_hashable type-tagging overhead entirely.
-    # Guard with try/except for heterogeneous datasets (mixed formats).
-    _flat_values = all(
-        isinstance(v, str) or v is None for v in data[0].values()
-    )
-
     for idx, row in enumerate(data):
-        # 1. Duplicate detection — fast path for flat rows (3x faster),
-        # type-tagged fallback for rows with non-string values (nested
-        # dicts/lists, ints, bools) where Python equality conflates types
-        # (e.g. 1 == True, 1 == 1.0).
-        if _flat_values:
-            try:
-                sig = tuple(sorted(row.items()))
-                if sig in seen_rows:
-                    dup_count += 1
-                else:
-                    seen_rows.add(sig)
-            except TypeError:
-                # Heterogeneous dataset: this row has unhashable values
-                # even though row 0 didn't. Fall back for this row.
-                sig = _row_signature(row)
-                if sig in seen_rows:
-                    dup_count += 1
-                else:
-                    seen_rows.add(sig)
-        else:
-            sig = _row_signature(row)
-            if sig in seen_rows:
+        # 1. Duplicate detection - fast path for flat rows (str keys with
+        # str/None values), type-tagged fallback for rows with any other value
+        # type (ints, floats, bools, nested containers) where Python equality
+        # conflates types (e.g. 1 == True == 1.0). Checked per row so a flat
+        # row 0 cannot route later typed rows through the untyped path, and
+        # kept in separate sets so flat tuples and _row_signature tuples never
+        # collide.
+        if all(
+            isinstance(k, str) and (isinstance(v, str) or v is None)
+            for k, v in row.items()
+        ):
+            sig = tuple(sorted(row.items()))
+            if sig in seen_flat:
                 dup_count += 1
             else:
-                seen_rows.add(sig)
+                seen_flat.add(sig)
+        else:
+            sig = _row_signature(row)
+            if sig in seen_typed:
+                dup_count += 1
+            else:
+                seen_typed.add(sig)
 
         # 2. Format validation using real converter path (#712).
         # Inlined from format_to_messages_with_reason: we already validated

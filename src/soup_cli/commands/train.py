@@ -1783,11 +1783,11 @@ def train(
         console.print(f"[red]Invalid distributed launch:[/] {markup_escape(message)}")
         raise typer.Exit(1) from exc
 
-    from soup_cli.utils.terminal import for_terminal
+    from soup_cli.utils.terminal import for_terminal, terminal_text
 
     config_path = Path(config)
     if not config_path.exists():
-        console.print(f"[red]Config not found: {for_terminal(config_path)}[/]")
+        console.print(terminal_text(f"Config not found: {config_path}", "red"))
         console.print("Run [bold]soup init[/] to create one.")
         if receipt is not None:
             receipt.refuse("soup.config.missing")
@@ -1849,7 +1849,7 @@ def train(
     code_revision = capture_code_revision() if not dry_run else CodeRevision()
 
     # Load & validate config
-    console.print(f"[dim]Loading config from {for_terminal(config_path)}...[/]")
+    console.print(terminal_text(f"Loading config from {config_path}...", "dim"))
     try:
         cfg = load_config(
             config_path,

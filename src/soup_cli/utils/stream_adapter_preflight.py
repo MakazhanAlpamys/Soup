@@ -163,6 +163,7 @@ def check_stream_adapter_budget(
 
     budget = plan.budget
     total = budget.total
+    optimizer: Any = budget.optimizer  # set whenever total is
     if total is None:
         # Only storage is unconditional when an unverified optimizer may change trainability.
         needed = budget.weights.cuda_bytes
@@ -175,7 +176,7 @@ def check_stream_adapter_budget(
         needed = total.cuda_bytes
         detail = (
             f"weights={budget.weights.cuda_bytes}, gradients={budget.gradients.cuda_bytes}, "
-            f"optimizer={budget.optimizer.cuda_bytes} CUDA bytes; "
+            f"optimizer={optimizer.cuda_bytes} CUDA bytes; "
             f"CPU tensors={total.cpu_bytes} bytes"
         )
     if needed > available_cuda_bytes:
@@ -250,6 +251,7 @@ def recommend_stream_adapter_targets(
             continue
         budget = candidate.budget
         total = budget.total
+        optimizer: Any = budget.optimizer
         if (
             total is None
             or total.cuda_bytes > available_cuda_bytes
@@ -259,7 +261,7 @@ def recommend_stream_adapter_targets(
         messages.append(
             f"\n{label}: {budget.stored_parameters:,} adapter parameters; "
             f"weights={budget.weights.cuda_bytes}, gradients={budget.gradients.cuda_bytes}, "
-            f"optimizer={budget.optimizer.cuda_bytes}, total={total.cuda_bytes} CUDA bytes; "
+            f"optimizer={optimizer.cuda_bytes}, total={total.cuda_bytes} CUDA bytes; "
             f"CPU tensors={total.cpu_bytes} bytes.\n"
             "Set training.moe_lora: false and training.lora.target_modules: "
             f"{json.dumps(targets)}; keep other settings unchanged."
