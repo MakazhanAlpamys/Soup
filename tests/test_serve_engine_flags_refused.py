@@ -11,8 +11,10 @@ client relying on the schema got unconstrained output.
 They are now refused with exit 2 before any engine is built, naming the first
 flag given (in the refusal order) and the backend. ``--structured-output`` is
 compared stripped and lowered, so ``off``, ``OFF`` and `` Off `` all mean "no
-constraint" and are not refused. (``--backend mlx`` refuses the same flags
-earlier, in ``validate_serve_options``, with its own message.)
+constraint" and are not refused — but only the comparison is normalised: the
+value itself is passed on untouched and still goes through ``validate_mode``.
+(``--backend mlx`` refuses the same flags earlier, in ``validate_serve_options``,
+with its own message.)
 """
 
 from __future__ import annotations
@@ -101,3 +103,14 @@ def test_control_structured_output_off_spellings_are_not_refused(model_dir, spel
     # " Off " must not slip past as a non-off mode.
     result = _serve(model_dir, "vllm", "--structured-output", spelling)
     assert "requires --backend transformers" not in _plain(result.output)
+
+
+def test_control_the_raw_mode_still_reaches_validate_mode(model_dir):
+    # Only the refusal comparison normalises the mode: the value passed on
+    # is untouched, so validate_mode sees ' Bogus ' — with its spaces and
+    # case — and refuses it naming that raw spelling. Had serve normalised
+    # the value first, the message would show 'bogus'.
+    result = _serve(model_dir, "transformers", "--structured-output", " Bogus ")
+    out = _plain(result.output)
+    assert result.exit_code == 1, (result.exit_code, out)
+    assert "Unknown structured-output mode: ' Bogus '" in out
