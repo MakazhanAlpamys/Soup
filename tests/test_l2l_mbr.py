@@ -759,3 +759,63 @@ def test_decoupled_backward_bounds_live_attention_graphs_with_spill(
     assert active == 0
     assert peak == (subwindow or 1)
     assert len(reads) == 3 * 5
+
+
+def test_the_route_check_has_an_inclusive_budget_and_compares_shapes() -> None:
+    import torch
+
+    from soup_cli.utils.l2l_step import _check_mbr_routes
+
+    ids = torch.zeros(3, 2, dtype=torch.long)
+    size = ids.numel() * ids.element_size()
+    _check_mbr_routes(ids, ids.clone(), 1, 0, (0, size))
+    _check_mbr_routes(ids, ids.clone(), 1, 0, None)
+    with pytest.raises(ValueError, match="exceeds the resolved routing comparison budget"):
+        _check_mbr_routes(ids, ids.clone(), 1, 0, (0, size - 1))
+    with pytest.raises(
+        RuntimeError, match=r"route shape changed at layer 1, micro-batch 4: \(3, 2\) -> \(2, 3\)"
+    ):
+        _check_mbr_routes(ids, ids.reshape(2, 3), 1, 4, None)
+
+
+def test_decoupled_backward_expects_one_expert_call_per_micro_batch(window, monkeypatch) -> None:
+    from soup_cli.utils.l2l_step import L2LStep
+
+    decoupled = L2LStep._decoupled_mbr_layer_backward
+
+    def skip_the_layer(self: Any, *args: Any, **kwargs: Any) -> Any:
+        with monkeypatch.context() as patch:
+            patch.setattr(self, "_layer", lambda *_args, **_kwargs: None)
+            return decoupled(self, *args, **kwargs)
+
+    monkeypatch.setattr(L2LStep, "_decoupled_mbr_layer_backward", skip_the_layer)
+    with pytest.raises(RuntimeError, match="captured 0 for 1 micro-batch"):
+        _run(window, route_preserving_mbr=True, mbr_decoupled_subwindow=True)
+
+
+def test_decoupled_backward_refuses_a_hook_added_during_its_layer_call(window, monkeypatch) -> None:
+    from soup_cli.utils.l2l_step import L2LStep
+
+    decoupled = L2LStep._decoupled_mbr_layer_backward
+    handles = []
+
+    def hook_the_layer(self: Any, idx: int, layer: Any, *args: Any, **kwargs: Any) -> Any:
+        call = self._layer
+
+        def call_and_hook(target: Any, *a: Any, **k: Any) -> Any:
+            output = call(target, *a, **k)
+            handles.append(layer.register_forward_hook(lambda *_args: None))
+            return output
+
+        with monkeypatch.context() as patch:
+            patch.setattr(self, "_layer", call_and_hook)
+            return decoupled(self, idx, layer, *args, **kwargs)
+
+    monkeypatch.setattr(L2LStep, "_decoupled_mbr_layer_backward", hook_the_layer)
+    try:
+        with pytest.raises(RuntimeError, match="adding decoder forward hooks during a grouped"):
+            _run(window, route_preserving_mbr=True, mbr_decoupled_subwindow=True)
+        assert len(handles) == 1
+    finally:
+        for handle in handles:
+            handle.remove()
