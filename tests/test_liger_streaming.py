@@ -359,13 +359,21 @@ def test_soup_liger_streaming_training_and_adapter_round_trip(
     import torch
     from peft import PeftModel
     from safetensors.torch import load_file
-    from transformers import AutoModelForCausalLM, TrainerCallback
+    from transformers import AutoModelForCausalLM, TrainerCallback, TrainingArguments
 
     from soup_cli.trainer.sft import SFTTrainerWrapper
     from soup_cli.utils import layer_shard, layer_stream
 
     device = "cuda" if precision else "cpu"
     if precision is None:
+        # Without this the HF Trainer takes a visible GPU while the streamed base stays on CPU.
+        prepare = TrainingArguments.__post_init__
+
+        def on_cpu(arguments):
+            arguments.use_cpu = True
+            prepare(arguments)
+
+        monkeypatch.setattr(TrainingArguments, "__post_init__", on_cpu)
         _install_cpu_substitutes(monkeypatch)
     else:
         # The GPU arm runs the real Liger kernels: the optional extra must be installed.
