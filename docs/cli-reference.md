@@ -2259,7 +2259,7 @@ Usage: `soup eval export-check [OPTIONS]`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `--adapter` | text |  | yes | Path to the LoRA adapter directory used as the reference. Its base model is auto-detected from adapter_config.json unless --base is supplied. |
-| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge'). Standalone GGUF, ONNX, and MLX fused directories are refused with a diagnostic. |
+| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge') or a standalone .gguf file (run through llama-cli). Standalone ONNX and MLX fused directories are refused with a diagnostic. |
 | `--base` | text |  |  | Base model path or HuggingFace Hub id. Auto-detected from adapter_config.json when absent. |
 | `--prompts` | text |  |  | Path to prompts file (JSONL or plain text, one per line). Must be provided: give --prompts to specify representative evaluation prompts. |
 | `--min-agreement` | float, 0.0 to 1.0 | `0.8` |  | Minimum required average character-overlap agreement between the exported model and adapter reference on prompts where the adapter changes behavior. Range \[0.0, 1.0]. Default 0.80. |
@@ -2437,7 +2437,7 @@ Usage: `soup export [OPTIONS]`
 | `--base`, `-b` | text |  |  | Base model ID (for LoRA adapters). Auto-detected if not set. |
 | `--llama-cpp` | text |  |  | Path to llama.cpp directory. Auto-detected or cloned to \~/.soup/llama.cpp |
 | `--onnx-task` | text | `text-generation` |  | ONNX export task: text-generation (causal LM) or feature-extraction (embedding) |
-| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. |
+| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. Validation loads the source model on CPU in float32 (about 4 bytes per parameter for weights alone). |
 | `--prompts` | text |  |  | Explicit text/JSONL prompts for --validate-onnx (at most 32). |
 | `--atol` | float |  |  | Absolute logits tolerance for --validate-onnx. Default 1e-4 (FP32 smoke check, not a quality threshold). |
 | `--deploy` | text |  |  | Auto-deploy after export. Currently supported: ollama |

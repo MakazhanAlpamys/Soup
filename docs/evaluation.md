@@ -2274,7 +2274,7 @@ and names its file and row before any model is loaded.
 
 ### Supported Formats & Refusals
 
-Only Hugging Face safetensors (`.safetensors` or `.bin`) directories are supported for direct live inference. Standalone GGUF files, ONNX files, and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
+Only Hugging Face safetensors (`.safetensors` or `.bin`) directories and standalone GGUF files are supported for direct live inference. A GGUF file is run through the pinned llama.cpp `llama-cli` binary (the same toolchain `soup export` pins for conversion); llama-cli has no prompt-text NLL path, so the exported NLL is absent and the verdict for a GGUF export rests on greedy-output agreement alone, while the base and reference NLLs are still computed and shown. ONNX files and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
 
 ### Exit Codes
 

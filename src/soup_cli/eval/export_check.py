@@ -29,20 +29,27 @@ Verdict taxonomy (matching the Soup gate taxonomy):
   NO_EVIDENCE   — no live prompts exposed an adapter change, or only stubs
                   ran, so fidelity cannot be verified; exit 2.
 
-Only HuggingFace safetensors directories are supported for live
-generation.  Standalone GGUF files, MLX-fused directories, and other
-formats are refused with exit 3 and a diagnostic naming the limitation.
+Only HuggingFace safetensors directories and standalone GGUF files are
+supported for live generation. A GGUF file is run through the pinned
+llama.cpp ``llama-cli`` binary (the same toolchain ``soup export`` pins
+for conversion); its verdict rests on greedy-output agreement alone,
+because llama.cpp's perplexity tool is not wired through the llama proxy
+allowlist and the logprobs of a generated continuation are not the
+prompt-text NLL the HuggingFace stages report. ONNX, TensorRT, and
+MLX-fused artifacts are refused with exit 3 and a diagnostic naming the
+limitation.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import subprocess  # noqa: S404 — list-args invocation only, never a shell
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Union
 
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, strip_control
 
 if TYPE_CHECKING:
     from rich.table import Table
@@ -53,8 +60,9 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 #: Suffixes that belong to formats we cannot run live generation against.
+#: (GGUF is handled separately above — it runs through llama-cli.)
 _REFUSED_SUFFIXES: frozenset[str] = frozenset({
-    ".gguf", ".onnx", ".plan", ".engine", ".trt",
+    ".onnx", ".plan", ".engine", ".trt",
 })
 
 #: Weight filenames that indicate an MLX-fused directory.
@@ -67,9 +75,10 @@ def classify_artifact(path: Path) -> str:
     """Return a short format label or raise ValueError for unsupported formats.
 
     Returns ``'hf'`` for directories that look like HuggingFace
-    safetensors models (or merged LoRA outputs).
+    safetensors models (or merged LoRA outputs) and ``'gguf'`` for
+    standalone GGUF files, which are run through ``llama-cli``.
 
-    Raises ``ValueError`` with a human-readable message for GGUF, ONNX,
+    Raises ``ValueError`` with a human-readable message for ONNX,
     TensorRT, and MLX-fused artifacts so the CLI can exit with
     EXIT_USAGE_ERROR (3) and a clear diagnostic.
     """
@@ -80,17 +89,13 @@ def classify_artifact(path: Path) -> str:
     if path.is_file():
         suffix = path.suffix.lower()
         if suffix == ".gguf":
-            raise ValueError(
-                f"'{path}' is a standalone GGUF file. "
-                "export-check does not support standalone GGUF files; "
-                "run 'soup llama cli' or use llama-cli directly to "
-                "validate GGUF generation."
-            )
+            return "gguf"
         if suffix in _REFUSED_SUFFIXES:
             raise ValueError(
                 f"'{path}' has suffix '{suffix}'. "
                 "export-check only supports HuggingFace merged-model directories "
-                f"(safetensors). Unsupported format: '{suffix}'."
+                f"(safetensors) and standalone GGUF files. "
+                f"Unsupported format: '{suffix}'."
             )
         raise ValueError(
             f"'{path}' is a file with an unrecognised suffix '{path.suffix}'. "
@@ -188,6 +193,12 @@ class GenerationOutput:
 class ModelEvaluator(Protocol):
     """Protocol for model evaluation in export-check."""
 
+    #: False when this evaluator cannot report prompt-text NLL (the GGUF
+    #: evaluator runs through llama-cli, which has no prompt-NLL path).
+    #: The run functions then skip NLL for that stage and the verdict rests
+    #: on greedy-output agreement alone.
+    supports_nll: bool
+
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
         """Run greedy decoding on prompt and return text and generated token IDs."""
         ...
@@ -199,6 +210,8 @@ class ModelEvaluator(Protocol):
 
 class FunctionModelEvaluator:
     """Adapts a text or token-aware callable into a ModelEvaluator."""
+
+    supports_nll = True
 
     def __init__(
         self,
@@ -669,7 +682,7 @@ def run_export_check_from_factories(
     base_eval = base_factory()
     base_outputs = [base_eval.generate(p) for p in effective_prompts]
     base_nll_val: Optional[float] = None
-    if compute_nll and not stub:
+    if compute_nll and not stub and getattr(base_eval, "supports_nll", True):
         base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
     del base_eval
     gc.collect()
@@ -678,7 +691,7 @@ def run_export_check_from_factories(
     ref_eval = ref_factory()
     ref_outputs = [ref_eval.generate(p) for p in effective_prompts]
     ref_nll_val: Optional[float] = None
-    if compute_nll and not stub:
+    if compute_nll and not stub and getattr(ref_eval, "supports_nll", True):
         ref_nll_val = _validate_finite_nll("reference", ref_eval.compute_nll(effective_prompts))
     del ref_eval
     gc.collect()
@@ -687,7 +700,7 @@ def run_export_check_from_factories(
     exp_eval = exported_factory()
     exp_outputs = [exp_eval.generate(p) for p in effective_prompts]
     exp_nll_val: Optional[float] = None
-    if compute_nll and not stub:
+    if compute_nll and not stub and getattr(exp_eval, "supports_nll", True):
         exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
     del exp_eval
     gc.collect()
@@ -755,14 +768,20 @@ def run_export_check(
     ref_outputs = [ref_eval.generate(p) for p in effective_prompts]
     exp_outputs = [exp_eval.generate(p) for p in effective_prompts]
 
-    # NLL over the --prompts texts (all three evaluators are still in scope here)
+    # NLL over the --prompts texts (all three evaluators are still in scope here).
+    # A stage whose evaluator cannot report NLL (supports_nll False, e.g. the
+    # GGUF evaluator) keeps None; the aggregate then skips the NLL
+    # closer-to-base check and the verdict rests on generation agreement.
     base_nll_val: Optional[float] = None
     ref_nll_val: Optional[float] = None
     exp_nll_val: Optional[float] = None
     if compute_nll and not stub:
-        base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
-        ref_nll_val = _validate_finite_nll("reference", ref_eval.compute_nll(effective_prompts))
-        exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
+        if getattr(base_eval, "supports_nll", True):
+            base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
+        if getattr(ref_eval, "supports_nll", True):
+            ref_nll_val = _validate_finite_nll("reference", ref_eval.compute_nll(effective_prompts))
+        if getattr(exp_eval, "supports_nll", True):
+            exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
 
     return _aggregate_rows_and_nll(
         prompts=effective_prompts,
@@ -783,6 +802,8 @@ def run_export_check(
 
 class HFCausalLMEvaluator:
     """Evaluates a causal LM: greedy text generation and masked NLL computation."""
+
+    supports_nll = True
 
     def __init__(self, model: Any, tokenizer: Any) -> None:
         self.model = model
@@ -922,6 +943,231 @@ def make_hf_adapter_generator(
         return evaluator.generate(prompt, max_new_tokens=max_new_tokens).text
 
     return _generate
+
+
+# ---------------------------------------------------------------------------
+# GGUF evaluation through llama.cpp (#2048, GGUF slice)
+# ---------------------------------------------------------------------------
+
+#: Default per-prompt wall-clock budget for one llama-cli run, in seconds.
+#: A tiny CPU model answers in seconds; 120 s bounds a hung binary without
+#: failing a slow cold start, and the whole GGUF stage stays bounded by
+#: prompts x timeout.
+_DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS = 120
+
+#: Maximum stderr tail kept in a llama-cli failure message, in characters.
+#: The binary prints model-load lines on failure; the tail is where the
+#: cause is, and the cap keeps the diagnostic readable.
+_LLAMA_CLI_STDERR_TAIL_CHARS = 500
+
+#: Jinja chat template passed to llama-cli so it feeds the prompt through
+#: untouched. llama-cli wraps ``-p`` in a chat template — the model's own,
+#: or its ChatML default when the GGUF carries none — so without this the
+#: model sees ``<|im_start|>user ... <|im_end|>`` around the prompt and
+#: generates template echo instead of a continuation. This template renders
+#: only the message content, which is exactly the raw prompt the HF stages
+#: run. Verified on b12423: with it, llama-cli's greedy output matches the
+#: HF greedy output byte-for-byte on real GPT-2 and on the tiny trained
+#: models; without it, the same runs diverge (the GGUF answered
+#: ``<|im_end|>`` on real GPT-2).
+_LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH = (
+    "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
+)
+
+
+def find_llama_cli(*, explicit: Optional[str] = None) -> str:
+    """Return the absolute path of the llama-cli binary export-check runs.
+
+    Search order (first hit wins):
+    1. ``explicit`` — a path passed by the caller (e.g. ``--llama-cli``).
+    2. ``$LLAMA_CPP_HOME/bin`` and ``$LLAMA_CPP_HOME/build/bin``.
+    3. ``~/.soup/llama.cpp/build/bin`` — the pinned build ``soup export``
+       creates when it converts a model.
+    4. The directories on PATH — the same lookup ``soup llama cli`` uses.
+
+    The pinned build wins over PATH on purpose: the completion parser is
+    written against llama.cpp b12423, the tag ``soup export`` pins, and a
+    newer binary may print its output differently.
+
+    Raises FileNotFoundError naming every place searched when nothing is found.
+    """
+    from soup_cli.utils.llama_proxy import resolve as _resolve_llama_cli
+
+    if explicit:
+        candidate = Path(explicit)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return os.path.realpath(candidate)
+        raise FileNotFoundError(
+            f"llama-cli not found at '{explicit}': not an executable file."
+        )
+
+    search_entries: list[str] = []
+    llama_home = os.environ.get("LLAMA_CPP_HOME")
+    if llama_home:
+        search_entries.append(os.path.join(llama_home, "bin"))
+        search_entries.append(os.path.join(llama_home, "build", "bin"))
+    from soup_cli.utils.constants import SOUP_DIR
+
+    search_entries.append(str(Path.home() / SOUP_DIR / "llama.cpp" / "build" / "bin"))
+    search_entries.append(os.environ.get("PATH", os.defpath))
+    search_path = os.pathsep.join(entry for entry in search_entries if entry)
+    try:
+        return _resolve_llama_cli("cli", [], binary_search_path=search_path).binary_path
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "llama-cli not found. Install llama.cpp (the pinned b12423 build "
+            "from 'soup export' lands in ~/.soup/llama.cpp), put llama-cli on "
+            "PATH, or set LLAMA_CPP_HOME to the llama.cpp checkout. Searched: "
+            f"{search_path}"
+        ) from exc
+
+
+def _extract_completion(stdout: str, prompt: str) -> str:
+    """Return the generated completion from llama-cli stdout.
+
+    The pinned binary always enters its REPL after the first generation, so
+    stdout holds the banner, the ``> {prompt}`` echo, the completion, and a
+    ``[ Prompt: ... | Generation: ... ]`` stats line. The completion is the
+    text between the echo and the stats line. Raises RuntimeError when the
+    echo is absent, so a format change fails loudly instead of comparing
+    banner text.
+    """
+    marker = f"> {prompt}\n"
+    start = stdout.find(marker)
+    if start < 0:
+        raise RuntimeError(
+            "llama-cli output did not contain the expected prompt echo; "
+            "the binary's output format may have changed."
+        )
+    rest = stdout[start + len(marker):]
+    end = rest.find("\n[ Prompt:")
+    if end < 0:
+        end = rest.find("\n> \n")
+    if end >= 0:
+        rest = rest[:end]
+    return rest.rstrip("\n")
+
+
+class LlamaCppGGUFBackendEvaluator:
+    """Runs a GGUF file through the pinned llama.cpp ``llama-cli`` binary.
+
+    Greedy generation only (``--temp 0``), one subprocess per prompt. The
+    binary is resolved once in :meth:`__init__`; the same argv shape is
+    reused for every prompt.
+
+    The flags are the pinned b12423 set, verified against that binary's
+    ``--help``: ``--temp 0`` for greedy decoding, ``--no-display-prompt``
+    and ``--log-disable`` to keep the run log out of stdout, ``--simple-io``
+    for plain subprocess capture, and ``--chat-template`` with a
+    passthrough template (see :data:`_LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH`)
+    so the prompt reaches the model raw instead of wrapped in ChatML.
+
+    Two behaviours of the binary are handled explicitly. It enters its REPL
+    after the first generation and waits on stdin, so stdin is
+    ``DEVNULL``: end-of-file there makes it exit after one generation
+    instead of waiting forever. And its stdout still carries the banner,
+    the prompt echo and a stats line, so :func:`_extract_completion` cuts
+    the completion out of those instead of comparing the whole stream.
+
+    NLL is not supported (``supports_nll = False``): llama.cpp's
+    perplexity tool is not wired through the llama proxy allowlist, and the
+    logprobs of a generated continuation are not the prompt-text NLL the
+    HuggingFace stages report, so the verdict for a GGUF export rests on
+    greedy-output agreement alone. The base/reference NLLs are still
+    computed and shown.
+
+    Token IDs are the UTF-8 bytes of the completion, the same approximation
+    :class:`FunctionModelEvaluator` uses for generators without a tokenizer:
+    llama-cli prints text, not token IDs, so the first-divergent-token index
+    is a first-divergent-byte index for GGUF runs.
+    """
+
+    supports_nll = False
+
+    def __init__(
+        self,
+        gguf_path: str,
+        *,
+        llama_cli: Optional[str] = None,
+        timeout_seconds: int = _DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS,
+    ) -> None:
+        if timeout_seconds < 1:
+            raise ValueError("timeout_seconds must be at least 1")
+        self._gguf_path = gguf_path
+        self._llama_cli = find_llama_cli(explicit=llama_cli)
+        self._timeout_seconds = timeout_seconds
+        from soup_cli.utils.llama_proxy import LLAMA_ENV_ALLOWLIST
+        from soup_cli.utils.tool_paths import filtered_environment
+
+        self._env = filtered_environment(LLAMA_ENV_ALLOWLIST, os.environ)
+
+    def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
+        if not prompt:
+            return GenerationOutput(text="", token_ids=[])
+        argv = [
+            self._llama_cli,
+            "-m", self._gguf_path,
+            "-p", prompt,
+            "-n", str(max_new_tokens),
+            "--temp", "0",
+            "--no-display-prompt",
+            "--log-disable",
+            "--simple-io",
+            "--chat-template", _LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH,
+        ]
+        try:
+            proc = subprocess.run(  # noqa: S603 — list args, no shell
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=self._timeout_seconds,
+                env=self._env,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RuntimeError(
+                f"llama-cli timed out after {self._timeout_seconds}s on a prompt "
+                f"starting {prompt[:40]!r}; the GGUF run is stuck or far slower "
+                "than a tiny CPU model should be."
+            ) from exc
+        except OSError as exc:
+            raise RuntimeError(f"failed to launch llama-cli: {exc}") from exc
+        if proc.returncode != 0:
+            tail = strip_control(proc.stderr[-_LLAMA_CLI_STDERR_TAIL_CHARS:])
+            raise RuntimeError(
+                f"llama-cli exited {proc.returncode} for '{self._gguf_path}'"
+                + (f": {tail}" if tail else "")
+            )
+        text = _extract_completion(strip_control(proc.stdout), prompt)
+        return GenerationOutput(text=text, token_ids=list(text.encode("utf-8")))
+
+    def compute_nll(self, texts: list[str]) -> float:  # noqa: ARG002
+        raise NotImplementedError(
+            "llama-cli has no prompt-text NLL path; the GGUF verdict uses "
+            "greedy-output agreement only (supports_nll is False)."
+        )
+
+
+def make_gguf_evaluator(
+    gguf_path: str,
+    *,
+    llama_cli: Optional[str] = None,
+    max_new_tokens: int = 128,
+    timeout_seconds: int = _DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS,
+) -> LlamaCppGGUFBackendEvaluator:
+    """Return a llama-cli evaluator for the GGUF file at *gguf_path*.
+
+    Raises ``FileNotFoundError`` when no llama-cli binary can be resolved,
+    or ``ValueError`` on an out-of-range ``max_new_tokens``.
+    """
+    if max_new_tokens < 1 or max_new_tokens > 4096:
+        raise ValueError("max_new_tokens must be in [1, 4096]")
+    return LlamaCppGGUFBackendEvaluator(
+        gguf_path,
+        llama_cli=llama_cli,
+        timeout_seconds=timeout_seconds,
+    )
 
 
 def stub_generator(label: str) -> Callable[[str], str]:
