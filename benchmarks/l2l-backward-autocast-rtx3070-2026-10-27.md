@@ -50,4 +50,4 @@ The CUDA repeat recorded 165.2 tok/s for GA and 153.0 tok/s for layer-major exec
 
 Evidence: benchmarks/evidence/l2l-backward-autocast-rtx3070-2026-10-27/
 
-12 of the 17 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+12 of the 17 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -51,4 +51,4 @@ Dropout was zero and optimization was outside the benchmark. Only the final outp
 
 Evidence: benchmarks/evidence/fast-lora-dense-timing-rtx3090-2026-10-13/
 
-2 of the 53 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+2 of the 53 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

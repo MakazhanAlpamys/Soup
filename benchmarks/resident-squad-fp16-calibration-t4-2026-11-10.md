@@ -46,4 +46,4 @@ No measured arm was superseded. The two hardware requests both yielded T4s, so t
 
 Evidence: benchmarks/evidence/resident-squad-fp16-calibration-t4-2026-11-10/
 
-5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -43,4 +43,4 @@ The BF16 floor changes the attention backend within GA and leaves the projection
 
 Evidence: benchmarks/evidence/l2l-nf4-arithmetic-rtx3060-2026-10-24/
 
-19 of the 20 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+19 of the 20 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

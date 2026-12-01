@@ -49,4 +49,4 @@ The effect applies to zero-dropout capture. Bucket padding was dropped after the
 
 Evidence: benchmarks/evidence/l2l-layer-call-capture-rtx3090-2026-10-27/
 
-18 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+18 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

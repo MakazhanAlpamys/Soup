@@ -55,4 +55,4 @@ The repeat rule requested a fifth block on every host. The four observed blocks 
 
 Evidence: benchmarks/evidence/l2l-accumulation-host-spread-rtx3090-2026-10-27/
 
-20 of the 28 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+20 of the 28 source files listed in its `SOURCES.md` are published there. About half of the per-host step breakdown table is in no published file. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

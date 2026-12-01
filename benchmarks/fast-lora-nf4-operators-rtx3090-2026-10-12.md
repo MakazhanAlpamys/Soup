@@ -55,4 +55,4 @@ All 240 raw timing arms per dtype in the corrected run failed the peer-process g
 
 Evidence: benchmarks/evidence/fast-lora-nf4-operators-rtx3090-2026-10-12/
 
-5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+5 of the 8 source files listed in its `SOURCES.md` are published there. The replay-count table cannot be rechecked from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
