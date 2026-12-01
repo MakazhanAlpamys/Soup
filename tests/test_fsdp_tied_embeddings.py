@@ -118,7 +118,7 @@ def _prepare_two_cpu_ranks(rank, rendezvous, ram_efficient, precision):
             device=torch.device("cpu"), fp8_backend=None, _models=[],
             torch_device_mesh=init_device_mesh("cpu", (2,), mesh_dim_names=("fsdp",)),
             parallelism_config=SimpleNamespace(fsdp_dim_names=("fsdp",)),
-            mixed_precision=precision, is_main_process=rank == 0,
+            mixed_precision=precision, is_main_process=rank == 0, is_fsdp2=True,
         )
         # Leave unrelated object/device preparation out of this CPU fixture;
         # the FSDP2 caller, full-state loader and optimizer remapping are real.
@@ -379,7 +379,7 @@ def test_deferred_hook_shards_only_for_its_own_plugin(monkeypatch):
     assert calls == [(other, model), (accelerator.state.fsdp_plugin, model)]
 
 
-def test_a_second_preparation_leaves_the_installed_hook_alone(monkeypatch):
+def test_a_second_preparation_leaves_the_installed_hook_alone(monkeypatch, capsys):
     from soup_cli.utils.fsdp import prepare_fsdp2_tied_embeddings
 
     caller, _, _, _ = _upstream_caller(monkeypatch)
@@ -390,6 +390,7 @@ def test_a_second_preparation_leaves_the_installed_hook_alone(monkeypatch):
     installed = accelerator._prepare_fsdp2
     assert prepare_fsdp2_tied_embeddings(trainer) is False
     assert accelerator._prepare_fsdp2 is installed
+    assert capsys.readouterr().out == ""
 
 
 def test_ram_efficient_loading_installs_nothing_for_an_untied_model(monkeypatch):
