@@ -1370,9 +1370,6 @@ class ExpertStreamConfig(BaseModel):
     call_budget_bytes: int = Field(
         default=64 * 2**20, ge=1, strict=True, description="Projection call ceiling in bytes.",
     )
-    cublas_library: Optional[str] = Field(
-        default=None, description="Absolute Linux cuBLAS library for CUDA grouped compute.",
-    )
     native_rows_max: Literal[16, 128] = Field(
         default=128, description="Native GEMM cutoff for small OLMoE row buckets.",
     )
