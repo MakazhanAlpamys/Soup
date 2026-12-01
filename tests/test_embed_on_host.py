@@ -152,6 +152,17 @@ def test_host_embedding_refuses_trainable_input_weights():
         embedding_on_host(_tiny_model(torch.bfloat16))
 
 
+@pytest.mark.parametrize("wrapped", [True, False])
+def test_host_embedding_refuses_an_input_module_that_is_not_an_embedding(wrapped):
+    model = _tiny_model(torch.bfloat16)
+    model.requires_grad_(False)
+    embedding = model.get_input_embeddings()
+    model.set_input_embeddings(torch.nn.Sequential(embedding) if wrapped else None)
+    message = "training.embed_on_host requires an nn.Embedding input module"
+    with pytest.raises(ValueError, match=re.escape(message)):
+        embedding_on_host(model)
+
+
 def test_host_embedding_refuses_a_lora_adapter_on_the_input_embedding():
     from peft import LoraConfig, get_peft_model
 
