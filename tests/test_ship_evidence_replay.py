@@ -123,6 +123,65 @@ def test_a_measured_zero_with_no_failures_still_replays():
     assert verdict_to_dict(verdict)["decision"] == "SHIP"
 
 
+@pytest.mark.parametrize(
+    ("benchmarks", "expected_ties", "regressions"),
+    [
+        (
+            {"mini_safety": (0.0, 0.0), "mini_over_refusal": (1.0, 1.0)},
+            ["mini_safety"],
+            set(),
+        ),
+        ({"mini_over_refusal": (1.0, 1.0)}, [], set()),
+        (
+            {"mini_safety": (0.0, 0.0), "mini_over_refusal": (0.5, 0.0)},
+            ["mini_safety"],
+            {"mini_over_refusal"},
+        ),
+        (
+            {"z_last": (0.0, 0.0), "near_zero": (0.000001, 0.000001), "a_first": (0.0, 0.0)},
+            ["a_first", "z_last"],
+            set(),
+        ),
+    ],
+    ids=[
+        "zero-and-nonzero-ties", "nonzero-tie-only", "zero-tie-and-regression", "sorted-exact-zero",
+    ],
+)
+def test_zero_tie_benchmarks_in_cli_and_mcp(
+    tmp_path, monkeypatch, benchmarks, expected_ties, regressions,
+):
+    payload = {
+        "schema_version": 1,
+        "task": {"mode": "metric", "base": 0.0, "tuned": 1.0},
+        "benchmarks": {
+            name: {"base": base, "tuned": tuned} for name, (base, tuned) in benchmarks.items()
+        },
+    }
+    result, cli = _cli(payload)
+    assert result.exit_code == (2 if regressions else 0), result.output
+    monkeypatch.chdir(tmp_path)
+    Path("ev.json").write_text(json.dumps(payload), encoding="utf-8")
+    mcp = tool_ship_evidence({"evidence": "ev.json"})
+
+    for report in (cli, mcp):
+        assert report["decision"] == ("DON'T SHIP" if regressions else "SHIP")
+        assert report["failed_rule"] == ("regression" if regressions else None)
+        assert {row["name"]: row["regressed"] for row in report["benchmark_deltas"]} == {
+            name: name in regressions for name in benchmarks
+        }
+        assert report["zero_tie_benchmarks"] == expected_ties
+
+    output = _plain(result.output.replace("│", ""))
+    warning = "Warning: Both models scored zero on these shared benchmarks:"
+    explanation = "These rows provide no evidence of absolute performance."
+    if expected_ties:
+        assert f"{warning} {', '.join(expected_ties)}." in output
+        assert explanation in output
+    else:
+        assert warning not in output
+        assert explanation not in output
+
+
 def test_a_schema_1_file_is_unchanged():
     payload = _with(V2_EVIDENCE, "schema_version", ...)
     payload = _with(payload, "task", "generation_failures", ...)
