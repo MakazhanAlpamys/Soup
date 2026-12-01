@@ -175,3 +175,133 @@ def test_resume_accepts_the_same_recipe(tmp_path, monkeypatch):
     recipe = resolve_l2l_recipe(_tcfg())
     write_recipe(tmp_path, recipe)
     validate_resume(tmp_path, recipe)
+
+
+def test_resume_source_reads_the_recipe_of_the_checkpoint_run_not_the_output(
+    tmp_path, monkeypatch
+):
+    from soup_cli.utils.l2l_recipe import validate_resume_source
+
+    monkeypatch.chdir(tmp_path)
+    run = tmp_path / "runA"
+    (run / "checkpoint-3").mkdir(parents=True)
+    write_recipe(run, resolve_l2l_recipe(_tcfg(gradient_accumulation_steps=4)))
+    with pytest.raises(ValueError, match=r"cannot resume: .*effective_k=4.*effective_k=8"):
+        validate_resume_source(run / "checkpoint-3", resolve_l2l_recipe(_tcfg()))
+    validate_resume_source(
+        run / "checkpoint-3", resolve_l2l_recipe(_tcfg(gradient_accumulation_steps=4))
+    )
+
+
+def test_resume_source_prefers_a_recipe_inside_the_checkpoint(tmp_path, monkeypatch):
+    from soup_cli.utils.l2l_recipe import validate_resume_source
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "run" / "checkpoint-1").mkdir(parents=True)
+    write_recipe(tmp_path / "run", resolve_l2l_recipe(_tcfg(gradient_accumulation_steps=4)))
+    write_recipe(
+        tmp_path / "run" / "checkpoint-1",
+        resolve_l2l_recipe(_tcfg(gradient_accumulation_steps=8)),
+    )
+    validate_resume_source(tmp_path / "run" / "checkpoint-1", resolve_l2l_recipe(_tcfg()))
+
+
+def test_resume_source_refuses_an_l2l_checkpoint_when_l2l_is_off(tmp_path, monkeypatch):
+    from soup_cli.utils.l2l_recipe import validate_resume_source
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "run" / "checkpoint-1").mkdir(parents=True)
+    write_recipe(tmp_path / "run", resolve_l2l_recipe(_tcfg()))
+    with pytest.raises(ValueError, match=r"cannot resume: .*training\.l2l off"):
+        validate_resume_source(tmp_path / "run" / "checkpoint-1", None)
+
+
+def test_resume_source_accepts_a_checkpoint_without_a_recipe(tmp_path):
+    from soup_cli.utils.l2l_recipe import validate_resume_source
+
+    (tmp_path / "run" / "checkpoint-1").mkdir(parents=True)
+    validate_resume_source(tmp_path / "run" / "checkpoint-1", None)
+    validate_resume_source(tmp_path / "run" / "checkpoint-1", resolve_l2l_recipe(_tcfg()))
+
+
+def test_resume_source_scopes_a_parent_recipe_by_start_step(tmp_path, monkeypatch):
+    import dataclasses
+
+    from soup_cli.utils.l2l_recipe import load_recipe, validate_resume_source
+
+    monkeypatch.chdir(tmp_path)
+    run = tmp_path / "run"
+    for step in (2, 4, 6):
+        (run / f"checkpoint-{step}").mkdir(parents=True)
+    recipe = resolve_l2l_recipe(_tcfg())
+    # a recipe written when checkpoint-4 was resumed: 2 and 4 predate it, 6 follows it
+    write_recipe(run, dataclasses.replace(recipe, start_step=4))
+    assert validate_resume_source(run / "checkpoint-2", None) is None
+    assert validate_resume_source(run / "checkpoint-4", None) is None
+    with pytest.raises(ValueError, match=r"training\.l2l off"):
+        validate_resume_source(run / "checkpoint-6", None)
+    # resuming 6 with l2l on carries the run's start; resuming 2 starts a new one at 2
+    assert validate_resume_source(run / "checkpoint-6", recipe).start_step == 4
+    assert validate_resume_source(run / "checkpoint-2", recipe).start_step == 2
+    # a recipe without the field counts as start_step 0
+    (run / "l2l_recipe.json").write_text(
+        '{"activation_codec": "none", "auto_k": false, "effective_k": 8, "requested_k": 8}',
+        encoding="utf-8",
+    )
+    assert load_recipe(run).start_step == 0
+    with pytest.raises(ValueError, match=r"training\.l2l off"):
+        validate_resume_source(run / "checkpoint-2", None)
+
+
+def test_resume_source_reads_the_step_from_trainer_state(tmp_path, monkeypatch):
+    import dataclasses
+
+    from soup_cli.utils.l2l_recipe import checkpoint_step, validate_resume_source
+
+    monkeypatch.chdir(tmp_path)
+    run = tmp_path / "run"
+    (run / "last").mkdir(parents=True)
+    (run / "last" / "trainer_state.json").write_text('{"global_step": 4}', encoding="utf-8")
+    assert checkpoint_step(run / "last") == 4
+    write_recipe(run, dataclasses.replace(resolve_l2l_recipe(_tcfg()), start_step=4))
+    assert validate_resume_source(run / "last", None) is None
+
+
+@pytest.mark.requires_symlink
+def test_publishing_a_recipe_does_not_write_through_a_checkpoint_link(tmp_path, monkeypatch):
+    from soup_cli.utils.l2l_recipe import write_run_recipe
+
+    monkeypatch.chdir(tmp_path)
+    run, other = tmp_path / "run", tmp_path / "other" / "checkpoint-3"
+    (run / "checkpoint-4").mkdir(parents=True)
+    other.mkdir(parents=True)
+    (run / "checkpoint-3").symlink_to(other, target_is_directory=True)
+    write_recipe(run, resolve_l2l_recipe(_tcfg(gradient_accumulation_steps=4)))
+
+    write_run_recipe(run, resolve_l2l_recipe(_tcfg()))
+
+    assert load_recipe(run / "checkpoint-4").effective_k == 4
+    assert list(other.iterdir()) == []
+    assert load_recipe(run).effective_k == 8
+
+
+@pytest.mark.parametrize("should_save", [True, False])
+def test_only_the_saving_process_records_a_checkpoint(tmp_path, monkeypatch, should_save):
+    pytest.importorskip("transformers")
+    from soup_cli.utils.l2l_recipe import checkpoint_recipe_context
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "run" / "checkpoint-2").mkdir(parents=True)
+    callbacks = []
+    trainer = SimpleNamespace(
+        add_callback=callbacks.append, remove_callback=callbacks.remove
+    )
+    recipe = resolve_l2l_recipe(_tcfg())
+    with checkpoint_recipe_context(trainer, str(tmp_path / "run"), recipe):
+        callbacks[0].on_save(
+            SimpleNamespace(should_save=should_save, output_dir=str(tmp_path / "run")),
+            SimpleNamespace(global_step=2),
+            None,
+        )
+    assert callbacks == []
+    assert (tmp_path / "run" / "checkpoint-2" / RECIPE_NAME).is_file() is should_save

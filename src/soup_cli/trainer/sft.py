@@ -2736,6 +2736,21 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             # rejected resume must not overwrite the root artifact's previous
             # route declaration during setup.
             write_metadata(self._output_dir, self._quest_metadata)
+
+        from soup_cli.utils.l2l_recipe import (
+            checkpoint_recipe_context,
+            validate_resume_source,
+            write_run_recipe,
+        )
+
+        l2l_recipe = getattr(self, "_l2l_recipe", None)
+        if resume_from_checkpoint is not None:
+            # Same order as the QuEST metadata: a rejected resume must not overwrite the
+            # recipe the checkpoint was trained with. The source checkpoint's recipe counts,
+            # which may sit in another run directory, and with training.l2l off as well.
+            l2l_recipe = validate_resume_source(resume_from_checkpoint, l2l_recipe)
+        if l2l_recipe is not None:
+            write_run_recipe(self._output_dir, l2l_recipe)
         offload_save_dir: Optional[str] = None
         if tcfg.activation_offloading == "disk":
             candidate = str(Path(self._output_dir) / "_activation_offload")
@@ -2758,22 +2773,6 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             train_ctx.callback(self._remove_stream_loss_chunk_hook)
             # training.packed_lora: the hook comes off and the pinned memory goes back.
             train_ctx.callback(self._close_packed_lora)
-            l2l_recipe = getattr(self, "_l2l_recipe", None)
-            if resume_from_checkpoint is not None:
-                from soup_cli.utils.l2l_recipe import validate_resume_source
-
-                l2l_recipe = validate_resume_source(resume_from_checkpoint, l2l_recipe)
-            if l2l_recipe is not None:
-                from soup_cli.utils.l2l_recipe import write_recipe
-
-                write_recipe(self._output_dir, l2l_recipe)
-            from soup_cli.utils.l2l_recipe import RECIPE_NAME, build_l2l_recipe_callback
-
-            # In an output with L2L history, ordinary saves also need checkpoint metadata.
-            if l2l_recipe is not None or (Path(self._output_dir) / RECIPE_NAME).is_file():
-                recipe_callback = build_l2l_recipe_callback(self._output_dir, l2l_recipe)
-                self.trainer.add_callback(recipe_callback)
-                train_ctx.callback(self.trainer.remove_callback, recipe_callback)
             # LongLoRA S² shifted-sparse attention (v0.49.0 schema). The override
             # monkeypatches attention.forward for the duration of training and
             # was previously never installed (use_longlora validated but shipped
@@ -2802,7 +2801,10 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             )
             if resume_from_checkpoint is not None:
                 keep_trainable_dtype_on_resume(self.trainer)
-            with manual_save_context(self.trainer):
+            with (
+                checkpoint_recipe_context(self.trainer, self._output_dir, l2l_recipe),
+                manual_save_context(self.trainer),
+            ):
                 self.trainer.train(resume_from_checkpoint=resume_from_checkpoint)
         duration = time.time() - start
         self._report_rewind()
