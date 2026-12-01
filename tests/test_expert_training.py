@@ -73,7 +73,6 @@ def test_reservations_take_the_ceiling_on_cuda_and_the_plan_on_cpu(
     monkeypatch.setattr(expert_stream, "plan_grouped_expert_buffer", plan)
     options = _options(
         backend=backend, weight_budget_bytes=1000, activation_budget_bytes=20, call_budget_bytes=3,
-        cublas_library="/opt/libcublas.so.12" if backend in ("grouped", "triton") else None,
     )
     total, staging = expert_training.expert_training_reservations(
         object(), options, dtype="bfloat16", device=device
@@ -100,8 +99,8 @@ def test_reservations_refuse_an_arena_above_the_weight_ceiling(monkeypatch):
     assert reserve(101)[1] == 0
 
 
-def _validate(backend, *, device="cuda:0", dtype="bfloat16", library=None):
-    options = SimpleNamespace(backend=backend, cublas_library=library)
+def _validate(backend, *, device="cuda:0", dtype="bfloat16"):
+    options = SimpleNamespace(backend=backend)
     expert_training.validate_expert_training(options, device=device, dtype=dtype)
 
 
@@ -152,35 +151,28 @@ def test_grouped_cuda_backends_require_capability_eight(capability):
         _validate("fused_nf4")
 
 
+@pytest.mark.parametrize("backend", ["sequential", "grouped", "triton", "fused_nf4"])
+def test_cublas_backends_look_for_the_loaded_library(capability, monkeypatch, backend):
+    from soup_cli.utils import expert_group_gemm
+
+    looked = []
+    monkeypatch.setattr(expert_group_gemm, "loaded_cublas", lambda: looked.append(1))
+    _validate(backend)
+    assert looked == ([1] if backend in ("grouped", "triton") else [])
+
+
 @pytest.mark.parametrize("backend", ["grouped", "triton"])
-@pytest.mark.parametrize("name", ["libcublas.so.12", "libcublas.so.13"])
-def test_cublas_backends_accept_an_absolute_linux_library(
-    capability, monkeypatch, tmp_path, backend, name
+def test_cublas_backends_are_refused_without_a_loaded_library(
+    capability, monkeypatch, tmp_path, backend
 ):
-    monkeypatch.setattr(expert_training.sys, "platform", "linux")
-    (tmp_path / name).write_bytes(b"")
-    _validate(backend, library=str(tmp_path / name))
+    from soup_cli.utils import expert_group_gemm
 
-
-@pytest.mark.parametrize("case", ["unset", "relative", "missing", "directory", "name", "platform"])
-def test_cublas_backends_refuse_any_other_library(capability, monkeypatch, tmp_path, case):
-    monkeypatch.setattr(
-        expert_training.sys, "platform", "win32" if case == "platform" else "linux"
-    )
-    monkeypatch.chdir(tmp_path)
-    (tmp_path / "libcublas.so.12").write_bytes(b"")
-    (tmp_path / "libcublas.so.11").write_bytes(b"")
-    (tmp_path / "libcublas.so.13").mkdir()
-    library = {
-        "unset": None,
-        "relative": "libcublas.so.12",
-        "missing": str(tmp_path / "none" / "libcublas.so.12"),
-        "directory": str(tmp_path / "libcublas.so.13"),
-        "name": str(tmp_path / "libcublas.so.11"),
-        "platform": str(tmp_path / "libcublas.so.12"),
-    }[case]
-    with pytest.raises(ValueError, match="must name an absolute Linux cuBLAS 12/13 library"):
-        _validate("grouped", library=library)
+    maps = tmp_path / "maps"
+    maps.write_text("", encoding="utf-8")
+    monkeypatch.setattr(expert_group_gemm, "_MAPS", maps)
+    monkeypatch.setattr(expert_group_gemm.sys, "platform", "linux")
+    with pytest.raises(ValueError, match="one cuBLAS 12/13 library loaded by PyTorch; found 0"):
+        _validate(backend)
 
 
 def _compute(backend="sequential", *, device="cpu", shapes=SHAPES, specs=None, **options):
@@ -264,15 +256,16 @@ def test_backends_that_compile_kernels_name_triton_when_it_is_absent(
     monkeypatch.setattr(
         expert_training, "_math_policy", lambda stack: pytest.fail("policy was changed")
     )
-    library = tmp_path / "libcublas.so.12"
-    library.write_bytes(b"")
+    from soup_cli.utils import expert_group_gemm
+
+    monkeypatch.setattr(expert_group_gemm, "loaded_cublas", lambda: None)
     small = {"gate_up": (64, 32), "down": (32, 32)}
     with pytest.raises(ValueError, match="backend='fused_nf4' requires Triton"):
         _compute("fused_nf4", device="cuda:0", shapes=small)
     for backend, specs in (("triton", None), ("grouped", {"down": _spec(nested=False)})):
         with pytest.raises(ValueError, match="needs Triton for CUDA NF4 restore or activation"):
             _compute(
-                backend, device="cuda:0", shapes=small, specs=specs, cublas_library=str(library)
+                backend, device="cuda:0", shapes=small, specs=specs
             )
 
 
@@ -292,10 +285,9 @@ def test_a_failed_setup_restores_the_process_policy(capability, monkeypatch, tmp
         raise ValueError("library refused")
 
     monkeypatch.setattr(expert_group_gemm, "GroupedGemm", refuse)
-    library = tmp_path / "libcublas.so.12"
-    library.write_bytes(b"")
+    monkeypatch.setattr(expert_group_gemm, "loaded_cublas", lambda: None)
     with pytest.raises(ValueError, match="library refused"):
-        _compute("grouped", device="cuda:0", cublas_library=str(library))
+        _compute("grouped", device="cuda:0")
     assert restored == [1]
 
 
@@ -314,19 +306,18 @@ def test_the_policy_needs_the_split_k_control_and_restores_the_lock(monkeypatch)
 @pytest.mark.parametrize("backend", ["grouped", "triton"])
 def test_cuda_grouped_backend_equals_native_linear_and_restores_the_policy(backend):
     import sys
-    from pathlib import Path
 
     import torch
+
+    from soup_cli.utils.expert_group_gemm import loaded_cublas
 
     if backend == "triton":
         pytest.importorskip("triton")
     # The gpu marker gates CUDA presence; this only checks for native BF16.
     if torch.cuda.get_device_capability()[0] < 8 or sys.platform != "linux":
         pytest.skip("the grouped backend needs Linux and native CUDA BF16")
-    packages = Path(torch.__file__).parents[1] / "nvidia"
-    found = [p for p in packages.glob("**/libcublas.so.1[23]") if p.is_file()]
-    if not found:
-        pytest.skip("no cuBLAS 12/13 library beside torch")
+    library = loaded_cublas()
+    assert library.is_file() and library.name.startswith("libcublas.so.1")
     cuda = torch.backends.cuda
 
     def policy():
@@ -340,14 +331,14 @@ def test_cuda_grouped_backend_equals_native_linear_and_restores_the_policy(backe
     device = f"cuda:{torch.cuda.current_device()}"
     shapes = {"gate_up": (64, 32), "down": (32, 32)}
     compute = _compute(
-        backend, device=device, shapes=shapes, cublas_library=str(found[0].absolute()),
+        backend, device=device, shapes=shapes,
     )
     try:
         assert compute.reference_policy
         compute.check_reference_policy()
         assert policy()[1:] == (False, (False, False))
         with pytest.raises(RuntimeError, match="another expert runtime owns"):
-            _compute("grouped", device=device, shapes=shapes, cublas_library=str(found[0]))
+            _compute("grouped", device=device, shapes=shapes)
         torch.manual_seed(9)
 
         def values(*size):

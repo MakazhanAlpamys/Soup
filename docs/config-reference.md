@@ -420,7 +420,6 @@ Sections:
 | `training.stream_experts.weight_budget_bytes` | `int` | `67108864` | `>= 1` | Expert weight arena ceiling in bytes. |
 | `training.stream_experts.activation_budget_bytes` | `int` | `268435456` | `>= 1` | Live expert activations in bytes. |
 | `training.stream_experts.call_budget_bytes` | `int` | `67108864` | `>= 1` | Projection call ceiling in bytes. |
-| `training.stream_experts.cublas_library` | `str \| null` | `null` |  | Absolute Linux cuBLAS library for CUDA grouped compute. |
 | `training.stream_experts.native_rows_max` | `int` | `128` | one of `16`, `128` | Native GEMM cutoff for small OLMoE row buckets. |
 | `training.stream_experts.native_rows_from` | `int \| null` | `481` | `>= 129`, `< 2147483648` | First large OLMoE row bucket using native GEMM. Null disables that fallback. |
 

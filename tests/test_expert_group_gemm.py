@@ -113,14 +113,26 @@ def test_a_problem_needs_nonempty_32_bit_dimensions(dims):
         column_major_problem(*dims)
 
 
+def _write_maps(path, *libraries):
+    """A process map: one code and one data row per library, and rows without a file."""
+    rows = ["7f00-7f01 rw-p 00000000 00:00 0", "7f02-7f03 rw-p 00000000 00:00 0 [heap]"]
+    for library in libraries:
+        name = library.as_posix()
+        rows += [f"7f10-7f11 {mode} 00000000 08:01 42   {name}" for mode in ("r-xp", "rw-p")]
+    path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+
 @pytest.fixture
 def host(monkeypatch, tmp_path):
     """A Linux CUDA host that satisfies every check before the library is opened."""
     import torch
 
-    library = tmp_path / "libcublas.so.12"
+    library = (tmp_path / "libcublas.so.12").resolve()
     library.write_bytes(b"")
-    state = SimpleNamespace(library=library, capability=(8, 0), bf16=True, opened=[])
+    maps = tmp_path / "maps"
+    _write_maps(maps, library)
+    monkeypatch.setattr(expert_group_gemm, "_MAPS", maps)
+    state = SimpleNamespace(library=library, maps=maps, capability=(8, 0), bf16=True, opened=[])
     _policy(monkeypatch)
     monkeypatch.setattr(expert_group_gemm.sys, "platform", "linux")
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -137,13 +149,13 @@ def host(monkeypatch, tmp_path):
 
 def _refused(host, message, *, budget=1024, **kwargs):
     with pytest.raises(ValueError, match=message):
-        GroupedGemm(host.library, call_budget_bytes=budget, **kwargs)
+        GroupedGemm(call_budget_bytes=budget, **kwargs)
     assert host.opened == []
 
 
 def test_a_valid_setup_reaches_the_library(host):
     with pytest.raises(OSError, match="opened"):
-        GroupedGemm(host.library, call_budget_bytes=1024)
+        GroupedGemm(call_budget_bytes=1024)
     assert host.opened == [str(host.library)]
 
 
@@ -157,19 +169,51 @@ def test_the_process_policy_is_checked_before_the_library(host, monkeypatch):
     _refused(host, "requires caller-selected cuBLASLt")
 
 
-@pytest.mark.parametrize("case", ["platform", "relative", "missing", "name"])
-def test_the_library_is_an_absolute_linux_cublas_file(host, monkeypatch, tmp_path, case):
-    if case == "platform":
-        monkeypatch.setattr(expert_group_gemm.sys, "platform", "win32")
-    elif case == "relative":
-        monkeypatch.chdir(tmp_path)
-        host.library = type(host.library)("libcublas.so.12")
-    elif case == "missing":
-        host.library = tmp_path / "none" / "libcublas.so.12"
-    else:
-        host.library = tmp_path / "libcublas.so.11"
-        host.library.write_bytes(b"")
-    _refused(host, "absolute Linux cuBLAS 12/13 shared library required")
+@pytest.mark.parametrize("name", [
+    "libcublas.so.12", "libcublas.so.13", "libcublas.so.12.1.105", "lib cublas/libcublas.so.13",
+])
+def test_the_library_is_the_one_the_process_maps(host, tmp_path, name):
+    library = (tmp_path / "torch" / name).resolve()
+    library.parent.mkdir(parents=True)
+    library.write_bytes(b"")
+    _write_maps(host.maps, library)
+    assert expert_group_gemm.loaded_cublas() == library
+
+
+@pytest.mark.parametrize("name", [
+    "libcublas.so.11", "libcublas.so.14", "libcublas.so", "libcublasLt.so.13",
+    "xlibcublas.so.13", "libcublas.so.13.bak", "libcublas.so.13 (deleted)", "libcublasXso.13",
+])
+def test_another_mapped_file_is_not_the_library(host, tmp_path, name):
+    _write_maps(host.maps, tmp_path / name)
+    _refused(host, "one cuBLAS 12/13 library loaded by PyTorch; found 0")
+
+
+def test_a_library_that_is_only_on_disk_is_never_loaded(host):
+    assert host.library.is_file()
+    _write_maps(host.maps)
+    _refused(host, "one cuBLAS 12/13 library loaded by PyTorch; found 0")
+
+
+def test_two_mapped_libraries_are_ambiguous(host, tmp_path):
+    _write_maps(host.maps, host.library, tmp_path / "other" / "libcublas.so.13")
+    _refused(host, "one cuBLAS 12/13 library loaded by PyTorch; found 2")
+
+
+def test_the_grouped_gemm_is_linux_only(host, monkeypatch):
+    monkeypatch.setattr(expert_group_gemm.sys, "platform", "win32")
+    _refused(host, "grouped GEMM needs Linux")
+
+
+def test_no_setting_names_the_library(host, monkeypatch):
+    from soup_cli.config.schema import ExpertStreamConfig
+
+    assert not [name for name in ExpertStreamConfig.model_fields if "librar" in name]
+    with pytest.raises(ValueError, match="cublas_library"):
+        ExpertStreamConfig(cublas_library=str(host.library))
+    with pytest.raises(TypeError):
+        GroupedGemm(host.library, call_budget_bytes=1024)
+    assert host.opened == []
 
 
 @pytest.mark.parametrize("change", [{"bf16": False}, {"capability": (7, 5)}])
