@@ -420,13 +420,14 @@ def load_prompts_file(path: str) -> list[str]:
                             f"{path}:{lineno}: 'messages' field must be a list, "
                             f"got {type(msgs).__name__}"
                         )
-                    content_parts = []
-                    for m in msgs:
-                        if isinstance(m, dict) and "content" in m and isinstance(m["content"], str):
-                            content_parts.append(m["content"])
+                    content_parts = [
+                        m["content"] for m in msgs
+                        if isinstance(m, dict) and m.get("role") in ("user", "system")
+                        and isinstance(m.get("content"), str)
+                    ]
                     if not content_parts:
                         raise ValueError(
-                            f"{path}:{lineno}: 'messages' list contained no text content"
+                            f"{path}:{lineno}: 'messages' needs text from a user or system turn"
                         )
                     prompt = "\n\n".join(content_parts)
                 else:

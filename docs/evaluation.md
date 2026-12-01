@@ -2230,7 +2230,10 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - Plain text: One prompt per non-empty line.
 - JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
 - Alpaca format: `{"instruction": "...", "input": "..."}`
-- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
+- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`.
+  The reader joins text from user and system turns in order. To evaluate a prompt
+  that deliberately includes assistant history or tool output, put that text in
+  the JSONL `"prompt"` field.
 - JSON strings: `"What is 7 * 8?"`
 
 A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`
