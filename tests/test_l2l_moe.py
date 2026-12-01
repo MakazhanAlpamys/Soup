@@ -28,7 +28,10 @@ EXPERT_LEVERS = ("l2l_two_read_experts", "l2l_grouped_expert_routes")
 
 
 def _yaml(
-    *, base: str = "hf-internal-testing/tiny-random-LlamaForCausalLM", **training: Any
+    *,
+    base: str = "hf-internal-testing/tiny-random-LlamaForCausalLM",
+    task: str = "sft",
+    **training: Any,
 ) -> str:
     fields = {
         "batch_size": 1,
@@ -41,7 +44,7 @@ def _yaml(
     return yaml.safe_dump(
         {
             "base": base,
-            "task": "sft",
+            "task": task,
             "data": {"train": "data.jsonl"},
             "training": fields,
         }
@@ -127,6 +130,16 @@ def test_the_launch_still_refuses_an_unlisted_architecture_and_many_gpus():
         refuse_unsupported_l2l(_model_config("qwen3_moe"), n_gpu=1, expert_layout="per_expert")
     with pytest.raises(ValueError, match="single-GPU"):
         refuse_unsupported_l2l(_model_config("deepseek_v3"), n_gpu=2, expert_layout="per_expert")
+
+
+def test_the_launch_refuses_a_moe_model_with_another_task_naming_the_task():
+    from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+    with pytest.raises(ValueError, match="'deepseek_v3' supports task 'sft' only; got 'dpo'"):
+        refuse_unsupported_l2l(
+            _model_config("deepseek_v3"), n_gpu=1, expert_layout="per_expert", task="dpo"
+        )
+    refuse_unsupported_l2l(_model_config("llama"), n_gpu=1, task="dpo")
 
 
 def test_the_moe_refusal_of_the_earlier_version_is_gone():
@@ -520,6 +533,13 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
         wrapper._setup_streaming_transformers(cfg, cfg.training)
 
     return setup, builder
+
+
+def test_streaming_setup_refuses_dpo_on_a_moe_model_before_the_runtime_is_built(expert_setup):
+    setup, builder = expert_setup
+    with pytest.raises(ValueError, match="supports task 'sft' only; got 'dpo'"):
+        setup(task="dpo", l2l=True)
+    builder.assert_not_called()
 
 
 @pytest.mark.parametrize(

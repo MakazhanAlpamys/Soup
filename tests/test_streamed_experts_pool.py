@@ -408,6 +408,8 @@ def _call(streamed: Any, args: Tuple, **edits: Any) -> Any:
          "routing indices must be int64 and weights must be floating point"),
         (lambda a: dict(hidden=a[0].to(torch.bfloat16)),
          "hidden dtype must match the expert pool compute dtype"),
+        (lambda a: dict(weights=a[2].to("meta")),
+         "hidden and routing tensors must be on the expert pool device"),
         (lambda a: dict(hidden=torch.ones(a[0].shape[0], HIDDEN + 1)),
          "hidden dimension does not match the expert pool"),
         (lambda a: dict(weights=torch.full_like(a[2], float("nan"))),
