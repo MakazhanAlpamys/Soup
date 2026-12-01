@@ -23,12 +23,31 @@ provides the operation and its harness cells.
 
 from __future__ import annotations
 
-import torch
-import triton
-import triton.language as tl
-from triton.language.extra import libdevice
+from types import SimpleNamespace
 
-from soup_cli.kernels.packed_lora.nf4_layout import BLOCK_K, validate_supported
+import torch
+
+try:
+    import triton
+    import triton.language as tl
+    from triton.language.extra import libdevice
+except ImportError:  # CPU-only hosts: the layout, input and saved-state tests
+    # stub both launches and never execute the Triton bodies (#3455 review).
+    triton = SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b)
+    tl = SimpleNamespace(constexpr=object())
+    libdevice = None
+
+    def _jit(fn):
+        return fn
+
+else:
+    _jit = triton.jit
+
+from soup_cli.kernels.packed_lora.nf4_layout import (
+    BLOCK_K,
+    validate_input,
+    validate_supported,
+)
 
 BLOCK_M = 32
 BLOCK_N = 64
@@ -36,7 +55,7 @@ BLOCK_N = 64
 # no atomics or split-K.
 
 
-@triton.jit
+@_jit
 def _decode_tile(packed_ptr, qscale_ptr, scale2_ptr, offset_ptr, code2_ptr, nf4_ptr,
                  row, k0, K_HALF: tl.constexpr, GROUP: tl.constexpr,
                  BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
@@ -63,7 +82,7 @@ def _decode_tile(packed_ptr, qscale_ptr, scale2_ptr, offset_ptr, code2_ptr, nf4_
     return tl.join(high, low).reshape(BLOCK_N, BLOCK_K)
 
 
-@triton.jit
+@_jit
 def _nf4_forward_kernel(X, Packed, QScale, Scale2, Offset, Code2, NF4, Out,
                         M, N, K, K_HALF: tl.constexpr, GROUP: tl.constexpr,
                         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
@@ -82,7 +101,7 @@ def _nf4_forward_kernel(X, Packed, QScale, Scale2, Offset, Code2, NF4, Out,
              mask=(rm[:, None] < M) & (rn[None, :] < N))
 
 
-@triton.jit
+@_jit
 def _nf4_grad_x_kernel(GY, Packed, QScale, Scale2, Offset, Code2, NF4, Out,
                        M, N, K, K_HALF: tl.constexpr, GROUP: tl.constexpr,
                        BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr):
@@ -118,6 +137,7 @@ def fused_nf4_linear(x, packed, quant_state) -> torch.Tensor:
     """Out = x @ dequant(packed)^T without materialising the dense weight."""
     validate_supported(packed, quant_state)
     n, k = quant_state.shape
+    validate_input(x, k, "fused NF4 forward input")
     m = x.shape[0]
     absmax, state2_absmax, state2_code, offset = _state_tensors(quant_state)
     out = torch.empty((m, n), device=x.device, dtype=x.dtype)
@@ -133,6 +153,7 @@ def fused_nf4_grad_x(grad_out, packed, quant_state) -> torch.Tensor:
     """grad_x = grad_out @ dequant(packed), same reduction order as forward."""
     validate_supported(packed, quant_state)
     n, k = quant_state.shape
+    validate_input(grad_out, n, "fused NF4 grad_x input")
     m = grad_out.shape[0]
     absmax, state2_absmax, state2_code, offset = _state_tensors(quant_state)
     out = torch.empty((m, k), device=grad_out.device, dtype=grad_out.dtype)
@@ -145,19 +166,55 @@ def fused_nf4_grad_x(grad_out, packed, quant_state) -> torch.Tensor:
 
 
 class FusedNF4Linear(torch.autograd.Function):
-    """Checkpoint-visible fused NF4 forward/backward for the #842 kernel."""
+    """Checkpoint-visible fused NF4 forward/backward for the #842 kernel.
+
+    Every tensor the backward reads goes through ``save_for_backward``: the
+    packed bytes, both levels of scales, both codebooks and the offset. The
+    quant_state itself is NOT kept on ctx — with non-reentrant checkpointing a
+    slot refill can leave it describing a different layer, while the saved
+    tensors are restored with the checkpoint (#842, #3455 review). ``x`` is
+    not saved: grad_x does not read it.
+    """
 
     @staticmethod
     def forward(ctx, x, packed, quant_state):
-        ctx.save_for_backward(x, packed, quant_state.absmax)
-        ctx.quant_state = quant_state
+        absmax, state2_absmax, state2_code, offset = _state_tensors(quant_state)
+        ctx.save_for_backward(
+            packed,
+            absmax,
+            state2_absmax,
+            state2_code,
+            offset,
+            quant_state.code,
+        )
+        ctx.shape = tuple(int(dim) for dim in quant_state.shape)
+        ctx.weight_dtype = quant_state.dtype
+        ctx.blocksize = int(quant_state.blocksize)
+        ctx.quant_type = str(quant_state.quant_type)
+        ctx.nested = bool(quant_state.nested)
+        ctx.state2_blocksize = int(quant_state.state2.blocksize)
         return fused_nf4_linear(x, packed, quant_state)
 
     @staticmethod
     def backward(ctx, grad_out):
-        x, packed, absmax = ctx.saved_tensors
-        del x, absmax
-        return fused_nf4_grad_x(grad_out, packed, ctx.quant_state), None, None
+        packed, absmax, state2_absmax, state2_code, offset, code = ctx.saved_tensors
+        state2 = SimpleNamespace(
+            absmax=state2_absmax,
+            code=state2_code,
+            blocksize=ctx.state2_blocksize,
+        )
+        saved_state = SimpleNamespace(
+            shape=ctx.shape,
+            dtype=ctx.weight_dtype,
+            blocksize=ctx.blocksize,
+            quant_type=ctx.quant_type,
+            nested=ctx.nested,
+            state2=state2,
+            absmax=absmax,
+            offset=offset,
+            code=code,
+        )
+        return fused_nf4_grad_x(grad_out, packed, saved_state), None, None
 
 
 def fused_nf4_apply(x, packed, quant_state):

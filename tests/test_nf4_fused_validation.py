@@ -13,7 +13,10 @@ import pytest
 
 torch = pytest.importorskip("torch")
 
-from soup_cli.kernels.packed_lora.nf4_layout import validate_supported  # noqa: E402
+from soup_cli.kernels.packed_lora.nf4_layout import (  # noqa: E402
+    validate_input,
+    validate_supported,
+)
 
 
 def _state(n: int = 256, k: int = 256):
@@ -26,6 +29,7 @@ def _state(n: int = 256, k: int = 256):
     return SimpleNamespace(
         shape=(n, k),
         blocksize=64,
+        dtype=torch.float16,
         quant_type="nf4",
         nested=True,
         state2=state2,
@@ -110,3 +114,120 @@ def test_a_non_scalar_offset_is_refused():
     state.offset = torch.zeros(2)
     with pytest.raises(ValueError, match="scalar offset"):
         validate_supported(_packed(), state)
+
+
+def test_a_partial_state2_group_is_required():
+    """320 blocks need two state2 values: the kernel reads group == block//256.
+
+    Rounding the group count down would refuse the correct two-value state and
+    accept a one-value state that the kernel reads past the end of (#3455).
+    """
+    n, k = 64, 320  # 320 absmax codes -> ceil(320/256) == 2 groups
+    state = _state(n, k)
+    assert state.absmax.numel() == 320
+    state.state2.absmax = torch.zeros(1)
+    with pytest.raises(ValueError, match="ceil"):
+        validate_supported(_packed(n, k), state)
+    state.state2.absmax = torch.zeros(2)
+    validate_supported(_packed(n, k), state)
+
+
+@pytest.mark.parametrize("shape", [(1, 2, 256), (3, 256, 1)])
+def test_a_three_dimensional_input_is_refused(shape):
+    with pytest.raises(ValueError, match="2-D"):
+        validate_input(torch.zeros(shape), 256, "forward input")
+
+
+def test_a_transposed_input_is_refused():
+    with pytest.raises(ValueError, match="contiguous"):
+        validate_input(torch.zeros(256, 3).t(), 256, "forward input")
+
+
+def test_a_wrong_input_width_is_refused():
+    with pytest.raises(ValueError, match="width must be 256"):
+        validate_input(torch.zeros(3, 128), 256, "forward input")
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.uint8, torch.bool])
+def test_a_non_floating_input_is_refused(dtype):
+    with pytest.raises(ValueError, match="dtype must be"):
+        validate_input(torch.zeros(3, 256, dtype=dtype), 256, "grad_x input")
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_a_floating_input_is_accepted(dtype):
+    validate_input(torch.zeros(3, 256, dtype=dtype), 256, "forward input")
+
+
+class _StubLaunch:
+    """Replacement for a Triton launch: records the kernel arguments on CPU."""
+
+    def __init__(self, calls):
+        self.calls = calls
+
+    def __getitem__(self, grid):
+        def launch(*args, **kwargs):
+            self.calls.append(args)
+
+        return launch
+
+
+def test_backward_uses_the_saved_state_not_the_live_quant_state(monkeypatch):
+    """A refilled quant_state after the forward cannot change the backward.
+
+    Both launches are stubbed, so this runs on a CPU-only host: the packed
+    bytes, both scale levels, both codebooks and the offset must come from
+    save_for_backward, and ``x`` must not be saved at all.
+    """
+    from soup_cli.kernels.packed_lora.triton import nf4_fused
+
+    state, packed = _state(), _packed()
+    forward_calls: list = []
+    backward_calls: list = []
+    monkeypatch.setattr(
+        nf4_fused, "_nf4_forward_kernel", _StubLaunch(forward_calls)
+    )
+    monkeypatch.setattr(
+        nf4_fused, "_nf4_grad_x_kernel", _StubLaunch(backward_calls)
+    )
+    x = torch.zeros(3, 256, requires_grad=True)
+
+    original = (
+        state.absmax,
+        state.state2.absmax,
+        state.state2.code,
+        state.offset,
+        state.code,
+    )
+    out = nf4_fused.FusedNF4Linear.apply(x, packed, state)
+    saved = tuple(out.grad_fn.saved_tensors)
+    assert len(saved) == 6
+    assert saved[0] is packed
+    for index, tensor in enumerate(original, start=1):
+        assert saved[index] is tensor
+    assert all(tensor is not x for tensor in saved)  # grad_x does not read x
+
+    # Simulate a streaming slot refill: the live quant_state now describes a
+    # different layer. The backward must still use the tensors saved above.
+    state.absmax = torch.ones_like(state.absmax)
+    state.state2.absmax = torch.ones_like(state.state2.absmax)
+    state.state2.code = torch.ones_like(state.state2.code)
+    state.offset = torch.ones_like(state.offset)
+    state.code = torch.ones_like(state.code)
+    out.backward(torch.ones_like(out))
+
+    assert len(forward_calls) == len(backward_calls) == 1
+    # launch args: grad_out, packed, absmax, state2_absmax, offset,
+    # state2_code, code, out, m, n, k, ...
+    got = backward_calls[0]
+    # launch order is absmax, state2_absmax, OFFSET, state2_code, code.
+    expected = {
+        2: original[0],  # absmax
+        3: original[1],  # state2.absmax
+        4: original[3],  # offset
+        5: original[2],  # state2.code
+        6: original[4],  # code
+    }
+    for index, tensor in expected.items():
+        assert got[index] is tensor
+    assert got[1] is packed

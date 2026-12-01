@@ -175,6 +175,11 @@ python benchmarks/harness/nf4_stream_bench.py --fused --json fused.json
 python benchmarks/harness/nf4_stream_bench.py --aliasing --alias-width 9000 --alias-absent --json alias9000.json
 ```
 
+The timing rows below were captured at head `a6c805fa` (the fused-candidate
+commit). Later heads on this branch changed only provenance wording, the
+Triton-free layout guard, the statistic labels and the checkpoint-visible saved
+state — not the kernel arithmetic or the harness timing path.
+
 | N x K | M | native forward dispatch | A fused (ms, median) | B dequant+linear (ms, median) | median of per-process reductions | B/A (ratio of medians) | max abs A vs native fwd / bwd |
 |---|---:|---|---:|---:|---:|---:|---|
 | 4096 x 4096 | 3 | fused `gemm_4bit` | 7.205 | 4.250 | **40.2%** (0.402622) | 0.590 | 0.001953125 / 0.0000305176 |
@@ -195,10 +200,12 @@ dispatch, so it is published as measured and not adopted. No timing advantage
 over the shipped arithmetic was found on this card.
 
 Aliasing control at width 9000: 40,500,000 packed bytes per layer (38.6 MiB)
-and 154.5 MiB dense, four layers, two slots, 8 tokens. The harness's
-above-threshold pass criterion does **not** apply at this size on sm_75: the
-resident arm took bnb's dense fallback (`fallback: 4`, no fused calls), so the
-recorded `pass` is false and the row is a control, not gate evidence. Raw arms:
+and 154.5 MiB dense, four layers, two slots, 8 tokens. With `--alias-absent`
+the harness does **not** gate on the dense fallback, so the resident arm taking
+bnb's fallback (`fallback: 4`, no fused calls) is accepted by that option. The
+recorded `pass` is false for a different reason: the `unsafe` arm's **backward
+is not exact even on the fallback path** — one layer's gradient differs there
+too, which is the more useful result. Raw arms:
 `unsafe` forward all exact, backward not exact (one layer's gradient differs);
 `bypass` forward and backward all exact; `repair` forward and backward all
 exact. This row does not replace the target-card aliasing gate.
