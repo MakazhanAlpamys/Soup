@@ -16,6 +16,27 @@ import sys
 import pytest
 
 
+def _escaped(directory: str) -> str:
+    """Resolve ``directory`` and escape it the way the per-run profile does.
+
+    ``_macos_sandbox_profile_for_dir`` stores ``os.path.realpath`` with
+    ``\\`` → ``\\\\`` and ``"`` → ``\\"``. On Windows ``realpath`` returns
+    a drive path full of backslashes, so tests must compare against this
+    escaped form, not the raw path — the raw spelling never appears in
+    the profile there.
+    """
+    return os.path.realpath(directory).replace("\\", "\\\\").replace('"', '\\"')
+
+
+def _escape_only(path: str) -> str:
+    """Escape ``\\`` and ``"`` without resolving ``path``.
+
+    Used for negative assertions: the unresolved spelling (e.g. a symlink)
+    must not appear in the profile, in its escaped form.
+    """
+    return path.replace("\\", "\\\\").replace('"', '\\"')
+
+
 def test_per_run_profile_names_the_resolved_run_directory():
     """The per-run profile allows writes in exactly the run's directory."""
     from soup_cli.trainer.rewards import (
@@ -26,7 +47,7 @@ def test_per_run_profile_names_the_resolved_run_directory():
     run_dir = "/private/var/folders/xx/soup-sandbox-abc123"
     profile = _macos_sandbox_profile_for_dir(run_dir)
 
-    assert f'(subpath "{run_dir}")' in profile
+    assert f'(subpath "{_escaped(run_dir)}")' in profile
     # Everything else in the static profile is kept verbatim.
     assert "(deny default)" in profile
     assert "(deny network*)" in profile
@@ -48,8 +69,8 @@ def test_per_run_profile_resolves_symlinked_paths(monkeypatch, tmp_path):
 
     profile = _macos_sandbox_profile_for_dir(str(link))
 
-    assert f'(subpath "{real}")' in profile
-    assert f'(subpath "{link}")' not in profile
+    assert f'(subpath "{_escaped(str(real))}")' in profile
+    assert f'(subpath "{_escape_only(str(link))}")' not in profile
 
 
 def test_per_run_profile_escapes_quote_and_backslash_in_run_directory():
@@ -92,7 +113,7 @@ def test_sandboxed_subprocess_uses_per_run_profile_on_macos(monkeypatch):
     assert started[0]["argv"][0] == rewards._MACOS_SANDBOX_EXEC
     profile = started[0]["argv"][2]
     # The profile names the exact cwd the child was launched with.
-    assert f'(subpath "{os.path.realpath(started[0]["cwd"])}")' in profile
+    assert f'(subpath "{_escaped(started[0]["cwd"])}")' in profile
     assert '(subpath "/private/var/folders")' not in profile
 
 
