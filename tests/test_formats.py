@@ -198,6 +198,52 @@ def test_messages_to_alpaca_unknown_role_refused():
     assert messages_to_format(row, "alpaca") is None
 
 
+# --- messages_to_format: alpaca needs one whole exchange (#3491) ---
+
+@pytest.mark.parametrize(
+    "turns",
+    [
+        [("user", "Question")],
+        [("system", "Be brief.")],
+        [("system", "Be brief."), ("user", "Question")],
+        [("assistant", "Answer")],
+        [],
+        [("assistant", "Answer"), ("user", "Question")],
+        [("system", "Be brief."), ("assistant", "Answer"), ("user", "Question")],
+    ],
+    ids=[
+        "user-only",
+        "system-only",
+        "system-and-user",
+        "assistant-only",
+        "empty",
+        "assistant-first",
+        "system-then-assistant-first",
+    ],
+)
+def test_messages_to_alpaca_without_one_exchange_refused(turns):
+    """A row with no answer, no question or the answer first is not an alpaca row."""
+    row = {"messages": [{"role": role, "content": content} for role, content in turns]}
+    assert messages_to_format(row, "alpaca") is None
+
+
+def test_messages_to_alpaca_system_after_the_question_still_converts():
+    """Only the user/assistant order is checked; the system message may come anywhere."""
+    row = {
+        "messages": [
+            {"role": "user", "content": "Question"},
+            {"role": "system", "content": "Be brief."},
+            {"role": "assistant", "content": "Answer"},
+        ]
+    }
+    assert messages_to_format(row, "alpaca") == {
+        "instruction": "Question",
+        "input": "",
+        "output": "Answer",
+        "system": "Be brief.",
+    }
+
+
 # --- round-trip tests ---
 
 def test_roundtrip_alpaca():
