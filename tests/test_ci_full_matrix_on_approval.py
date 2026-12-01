@@ -49,6 +49,8 @@ evaluated by a small interpreter for exactly the operators they use.
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
 import os
 import re
@@ -160,10 +162,16 @@ CONSTRAINTS_OUTPUT = "needs.plan.outputs.constraints"
 # --- Reading the workflow ----------------------------------------------------
 
 
+@functools.lru_cache(maxsize=4)
+def _parsed_workflow(text: str) -> Any:
+    """Keyed by the text, so an edited or patched file is parsed again."""
+    return yaml.safe_load(text)
+
+
 def _workflow() -> dict[str, Any]:
-    data = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    data = _parsed_workflow(CI.read_text(encoding="utf-8"))
     assert isinstance(data, dict), "ci.yml did not parse to a mapping"
-    return data
+    return copy.deepcopy(data)  # a caller may change what it gets
 
 
 def _triggers() -> Any:
@@ -1949,3 +1957,42 @@ def test_contributing_tells_contributors_about_the_label():
 
 def test_contributing_says_a_draft_runs_no_ci():
     assert "A draft pull request runs no CI" in _contributing()
+
+
+class TestTheWorkflowIsParsedOncePerText:
+    """Parsing ci.yml takes a quarter of a second, and one test file asked for it 831 times."""
+
+    @pytest.fixture(autouse=True)
+    def counted(self, monkeypatch):
+        calls = []
+        real = yaml.safe_load
+        _parsed_workflow.cache_clear()
+        monkeypatch.setattr(yaml, "safe_load", lambda text: calls.append(1) or real(text))
+        yield calls
+        _parsed_workflow.cache_clear()
+
+    def test_the_same_text_is_parsed_once(self, counted):
+        first, second = _workflow(), _workflow()
+        assert first == second and len(counted) == 1
+
+    def test_changing_a_result_does_not_change_the_next_one(self):
+        changed = _workflow()
+        changed["jobs"]["test"]["steps"].clear()
+        changed["jobs"].pop("lint")
+        assert _workflow()["jobs"]["test"]["steps"] and "lint" in _workflow()["jobs"]
+
+    def test_another_text_is_parsed_again(self, counted, monkeypatch, tmp_path):
+        before = _workflow()
+        other = tmp_path / "ci.yml"
+        other.write_text("jobs: {}\n", encoding="utf-8")
+        monkeypatch.setattr(sys.modules[__name__], "CI", other)
+        assert _workflow() == {"jobs": {}} != before and len(counted) == 2
+        other.write_text("jobs: {lint: {}}\n", encoding="utf-8")
+        assert _workflow() == {"jobs": {"lint": {}}} and len(counted) == 3
+
+    def test_a_text_that_is_not_a_mapping_is_refused(self, monkeypatch, tmp_path):
+        other = tmp_path / "ci.yml"
+        other.write_text("- a\n", encoding="utf-8")
+        monkeypatch.setattr(sys.modules[__name__], "CI", other)
+        with pytest.raises(AssertionError, match="did not parse to a mapping"):
+            _workflow()

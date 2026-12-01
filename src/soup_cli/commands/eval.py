@@ -1002,6 +1002,9 @@ def leaderboard(
     ),
 ):
     """Show local leaderboard across all evaluated models."""
+    if fmt not in ("table", "json", "csv"):
+        raise typer.BadParameter("Choose table, json, or csv.", param_hint="--format")
+
     from soup_cli.eval.leaderboard import (
         _average,
         build_leaderboard_from_tracker,

@@ -1130,6 +1130,8 @@ soup serve --model ./output --structured-output regex --regex-pattern '\d{3}-\d{
 
 The `validate_json_schema` helper caps serialised size at 64KB and requires a top-level `type` field so malformed schemas fail fast at server startup, not per-request.
 
+Structured output, `--reasoning-parser`, `--trace-log` and `--record-thumbs` are applied on `--backend transformers` only. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused with exit 2, naming the flag, instead of serving unconstrained, unparsed, untraced responses (#1811).
+
 ### Continuous-Batching Dashboard + `/metrics`
 
 Track live server health:
@@ -1313,7 +1315,7 @@ curl http://localhost:8000/v1/feedback -H "Content-Type: application/json" -d '{
 - **Ids:** the id is checked against the ids this process issued, not against the trace log (which is not read per request), so it works with or without `--trace-log`. The loop's own internal check (`X-Soup-Internal`) issues no id.
 - `POST /v1/thumbs` and `--record-thumbs` are unchanged.
 
-`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang` or `mii` they are refused at startup (exit 2, naming the flag) instead of being ignored.
+`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused at startup (exit 2, naming the flag) instead of being ignored.
 
 
 ## Internal Calls (`X-Soup-Internal`)
