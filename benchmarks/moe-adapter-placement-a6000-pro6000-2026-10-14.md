@@ -132,17 +132,14 @@ when paired by seed.
 
 ## 5. Reproduction and limits
 
-The harness and full run plans are not published with this record. The original
-record's reproduction sections document the dataset and split preparation,
-archived harness bytes, hot-set files, commands for each seed and control,
-confirmation and RAM-tier probes, and report regeneration. The following
-commands show one original and one confirmation run, with the dataset,
-counted split and output directory supplied as `$data`, `$split` and `$out`.
+The harness and full run plans are not published with this record, so the commands
+below are for reference only: they need the unpublished harness. They show one original
+and one confirmation run, with the dataset, counted split and output directory supplied
+as `$data`, `$split` and `$out`.
 
 ```bash
-r=benchmarks/results/probe-moe-adapter-placement
+r=benchmarks/evidence/moe-adapter-placement-a6000-pro6000-2026-10-14
 export PYTHONPATH="$PWD/src" TOKENIZERS_PARALLELISM=false
-cp "$r/<archived-harness>.py.txt" benchmarks/harness/e1-harness.py
 python benchmarks/harness/e1-harness.py run --model olmoe --arm A --lr 2e-4 --seed 0 \
   --data "$data" --split "$split" --out "$out/run-olmoe-A-lr2e-4-s0.json"
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
@@ -181,4 +178,4 @@ Measured by @Batyrkhantzy111
 
 Evidence: benchmarks/evidence/moe-adapter-placement-a6000-pro6000-2026-10-14/
 
-7 of the 18 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+7 of the 18 source files listed in its `SOURCES.md` are published there. They hold the splits, hot sets, parity data and package lists, not the results: the loss, gap, suite, memory and step-time tables above cannot be rechecked from this repository. The measurement code is not published with this record.

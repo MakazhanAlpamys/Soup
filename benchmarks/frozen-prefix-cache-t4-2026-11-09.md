@@ -95,7 +95,7 @@ runner reproduced seed 42's validation CE bit for bit.
 | Trainable top layers after freeze | Mean CE gap | CE gap by seed, % (42 / 901 / 1234) | Mean MMLU-mini delta | Mean tool-call delta | Decision |
 |---:|---:|---|---:|---:|---|
 | 24 | -0.09% | -0.21 / -0.08 / +0.02 | +0.01 | +0.05 | Within margin |
-| 16 | -0.05% | -0.22 / +0.01 / +0.08 | -0.01 | +0.03 | Within margin |
+| 16 | -0.05% | -0.22 / +0.00 / +0.08 | -0.01 | +0.03 | Within margin |
 | 8 | +0.00% | -0.21 / +0.03 / +0.18 | -0.04 | +0.03 | Within margin |
 
 The hybrid rule required mean CE gap at most +0.5%, each seed's gap
@@ -168,7 +168,7 @@ python "$scripts/olmoe_compare_quality_v2.py" --baseline "$out/baseline/report.j
 The Mistral notebooks carry the complete arm order and configuration.
 The first dispatches the recipe training and gate runners. The later
 notebooks use the hybrid runner, with the cache directory supplied
-only for the cached timing arms.
+only for the cached timing arms. The notebooks are not published:
 
 ```text
 benchmarks/e2/recipe_check/e2_recipe_check.ipynb
@@ -177,14 +177,13 @@ benchmarks/e2/hybrid_seeds/e2_hybrid_seeds.ipynb
 benchmarks/e2/hybrid_cache/e2_hybrid_cache.ipynb
 ```
 
-The published tables and parity summaries are retained at these paths.
+The summaries below are published with this record.
 
 ```text
-benchmarks/e2/moe/olmoe_research/reports/olmoe_v2_full_matrix_summary.json
-benchmarks/e2/moe/olmoe_research/reports/olmoe_v2_full_k{4,8,12}_parity.json
-benchmarks/e2/recipe_check/reports/20261104/REPORT.md
-benchmarks/e2/hybrid_seeds/reports/20261106/REPORT.md
-benchmarks/e2/hybrid_cache/reports/20261109/REPORT.md
+benchmarks/evidence/frozen-prefix-cache-t4-2026-11-09/olmoe_v2_full_matrix_summary.json
+benchmarks/evidence/frozen-prefix-cache-t4-2026-11-09/olmoe_v2_full_k{4,8,12}_parity.json
+benchmarks/evidence/frozen-prefix-cache-t4-2026-11-09/mistral-recipe-analysis.json
+benchmarks/evidence/frozen-prefix-cache-t4-2026-11-09/mistral-hybrid-{one-seed,three-seed,timing}-analysis.json
 ```
 
 The two Mistral quality decisions use small gate suites, one dataset
