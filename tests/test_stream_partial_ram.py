@@ -714,3 +714,49 @@ def test_a_run_without_a_ram_placement_is_not_resized_by_the_cgroup(tmp_path, mo
     monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", build)
     with pytest.raises(BuiltError):
         wrapper.setup(dataset)
+
+
+@pytest.mark.parametrize(
+    ("total", "refused"), [(10_000_000, True), (64 * 2**30, False), (None, False)]
+)
+def test_the_physical_ram_caps_the_partial_ram_envelope(tmp_path, monkeypatch, total, refused):
+    from soup_cli.utils import layer_stream, layer_stream_runtime
+
+    class BuiltError(Exception):
+        pass
+
+    def build(*_args, **_kwargs):
+        raise BuiltError
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    _mock_host_memory(tmp_path, monkeypatch, available=32 * 2**30, cgroup_limit="max")
+    monkeypatch.setattr(layer_stream, "total_ram_bytes", lambda: total)
+    monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", build)
+    if refused:
+        with pytest.raises(ValueError, match="limit_bytes exceeds the current safe host RAM"):
+            wrapper.setup(dataset)
+    else:
+        with pytest.raises(BuiltError):
+            wrapper.setup(dataset)
+
+
+def test_a_ram_cache_on_the_ram_tier_is_reported_and_not_configured(tmp_path, monkeypatch):
+    import io
+
+    from rich.console import Console
+
+    from soup_cli.trainer import stream_setup
+    from soup_cli.utils.layer_stream_runtime import RamSource
+
+    wrapper, dataset = _partial_ram_trainer(tmp_path, monkeypatch)
+    wrapper.config.training.stream_partial_ram = None
+    wrapper.config.training.stream_source = "ram"
+    wrapper.config.training.stream_ram_cache_mb = 64
+    _mock_host_memory(tmp_path, monkeypatch, available=32 * 2**30, cgroup_limit="max")
+    configured = []
+    monkeypatch.setattr(RamSource, "configure_ram_cache", configured.append, raising=False)
+    out = io.StringIO()
+    monkeypatch.setattr(stream_setup, "console", Console(file=out, width=400))
+    wrapper.setup(dataset)
+    assert "RAM cache is unnecessary: the complete streamed store fits in RAM." in out.getvalue()
+    assert configured == []

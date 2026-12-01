@@ -353,3 +353,39 @@ def test_a_bad_host_budget_is_refused_before_staging(tmp_path, monkeypatch, budg
     )
     with pytest.raises(ValueError, match="host RAM budget must be non-negative integer bytes"):
         AsyncDiskSource(folder, 2, specs, pin=False, read_ahead=1, max_host_bytes=budget)
+
+
+def test_a_reader_error_during_the_preload_is_raised(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+    try:
+        with ours._ready:
+            ours._error = RuntimeError("reader failed sentinel")
+        with pytest.raises(RuntimeError, match="reader failed sentinel"):
+            ours._initialize_ram_cache(16384)
+        assert ours._cache == {}
+    finally:
+        ours.close()
+
+
+@pytest.mark.parametrize("pinned", [False, True])
+def test_only_a_pinned_cache_adds_to_the_pinned_bytes(tmp_path, monkeypatch, pinned):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+    allocate = ours._allocate_staging
+
+    def pageable(sizes):
+        ours.pinned = False
+        try:
+            return allocate(sizes)
+        finally:
+            ours.pinned = pinned
+
+    monkeypatch.setattr(ours, "_allocate_staging", pageable)
+    try:
+        ours.pinned = pinned
+        ours._initialize_ram_cache(4 * 2**20)
+        stats = ours.ram_cache_stats()
+        assert stats["allocated_bytes"] > 0
+        assert ours.pinned_bytes == (stats["allocated_bytes"] if pinned else 0)
+    finally:
+        ours.pinned = False
+        ours.close()
