@@ -125,8 +125,18 @@ def validate(
     result_json: Annotated[
         bool, typer.Option("--result-json", help="Emit a machine-readable result (preview)")
     ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Print one JSON validation report to stdout; messages go to stderr",
+        ),
+    ] = False,
 ):
     """Validate a dataset, returning exit 3 for input errors and 2 for unusable data."""
+    if as_json:
+        _validate_json_report(path, fmt, min_valid_fraction, result_json=result_json)
+        return
     if not result_json:
         outcome = _validate_data(path, fmt, min_valid_fraction, output=console, preview=False)
         if outcome.exit_code != EXIT_OK:
@@ -191,12 +201,33 @@ def validate(
         raise typer.Exit(outcome.exit_code)
 
 
+def _validate_json_report(
+    path: str, fmt: str, min_valid_fraction: float, *, result_json: bool,
+) -> None:
+    """``--json`` (#3194): one validation report on stdout, the same exit codes.
+
+    The human messages move to stderr so stdout holds the JSON object alone. The
+    report carries the totals the gate decided on, skipped rows included. Input
+    errors (exit 3) print no report, as ``soup data leakage --json`` does.
+    """
+    output = Console(stderr=True)
+    if result_json:
+        output.print("[red]--json and --result-json cannot be used together.[/]")
+        raise typer.Exit(EXIT_USAGE_ERROR)
+    outcome = _validate_data(path, fmt, min_valid_fraction, output=output, preview=False)
+    if outcome.report is not None:
+        typer.echo(json.dumps(outcome.report))
+    if outcome.exit_code != EXIT_OK:
+        raise typer.Exit(outcome.exit_code)
+
+
 @dataclass
 class _DataValidationOutcome:
     exit_code: int
     reason: ResultReason | None = None
     warnings: list[ResultReason] = field(default_factory=list)
     data: DataValidateResult | None = None
+    report: dict[str, Any] | None = None
 
 
 def _validate_data(
@@ -248,7 +279,9 @@ def _validate_data(
     row_numbers: list[int] = []
     try:
         data = load_raw_data(
-            file_path, issues=load_issues, diagnostics=output if preview else None,
+            file_path, issues=load_issues,
+            # The shared console unless the caller moved the messages (stderr).
+            diagnostics=None if output is console else output,
             row_numbers=row_numbers,
         )
     except (OSError, ValueError, ImportError, CsvError) as exc:
@@ -315,6 +348,9 @@ def _validate_data(
     total = result["total"] + skipped
     valid_fraction = valid / total if total else None
     output.print(f"\n[green]{valid}/{total} rows valid for {for_terminal(fmt)} format[/]")
+    # The --json report (#3194): the validator's statistics with the totals and
+    # the issue list used for the exit decision below.
+    report = {**result, "format": fmt, "total": total, "skipped_rows": skipped}
     payload = None
     if preview:
         payload = DataValidateResult(
@@ -328,7 +364,7 @@ def _validate_data(
             code="soup.data.no_usable_rows",
             message="No usable dataset rows remain.",
             fix="Supply usable rows in the selected format.",
-        ), warnings=warnings, data=payload)
+        ), warnings=warnings, data=payload, report=report)
 
     if valid_fraction is not None and valid_fraction < min_valid_fraction:
         output.print(
@@ -340,8 +376,8 @@ def _validate_data(
             message="The valid row fraction is below the requested minimum.",
             fix="Repair malformed rows and rerun validation.",
             details={"actual": valid_fraction, "minimum": min_valid_fraction},
-        ), warnings=warnings, data=payload)
-    return _DataValidationOutcome(EXIT_OK, warnings=warnings, data=payload)
+        ), warnings=warnings, data=payload, report=report)
+    return _DataValidationOutcome(EXIT_OK, warnings=warnings, data=payload, report=report)
 
 
 @app.command()
