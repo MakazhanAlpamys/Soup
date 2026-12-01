@@ -40,6 +40,9 @@ def test_mlx_cli_route_does_not_touch_transformers_training_stack(
     elif task == "kto":
         row = {"prompt": "Say hi", "completion": "Hi", "label": True}
         data_format = "kto"
+    elif task == "embedding":
+        row = {"anchor": "Say hi", "positive": "Hi"}
+        data_format = "embedding"
     else:
         row = {
             "messages": [
@@ -49,6 +52,7 @@ def test_mlx_cli_route_does_not_touch_transformers_training_stack(
         }
         data_format = "chatml"
     data_path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    embedding_training = "  rewind_log: false\n  embedding_loss: cosine\n"
     config_path = tmp_path / "soup.yaml"
     config_path.write_text(
         "base: mlx-community/tiny\n"
@@ -63,6 +67,7 @@ def test_mlx_cli_route_does_not_touch_transformers_training_stack(
         "  lr: 0.0002\n"
         f"  batch_size: {2 if task == 'kto' else 1}\n"
         "  quantization: none\n"
+        f"{embedding_training if task == 'embedding' else ''}"
         f"output: {json.dumps(str(tmp_path / 'out'))}\n",
         encoding="utf-8",
     )
