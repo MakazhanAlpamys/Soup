@@ -276,3 +276,34 @@ def test_the_residency_gates_do_not_touch_a_run_without_resident_layers(settings
     payload["training"]["stream_resident_layers"] = 1
     with pytest.raises(ValidationError, match="training.stream_resident_layers"):
         SoupConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize("resident", [False, True])
+def test_the_ready_line_names_persistent_layers_only_when_there_are_any(
+    tmp_path, monkeypatch, resident
+):
+    import io
+
+    from rich.console import Console
+
+    from soup_cli.trainer import stream_setup
+    from soup_cli.utils.layer_stream_runtime import StreamRuntime
+    from tests.test_v07200 import TestStreamingEndToEndSetup
+
+    wrapper, dataset = TestStreamingEndToEndSetup()._wrapper(tmp_path, monkeypatch)
+    real = StreamRuntime.stats
+
+    def stats(self):
+        found = real(self)
+        if resident:
+            found.update(resident_layer_bytes=2_000_000, resident_layer_indices=(0, 1))
+        return found
+
+    out = io.StringIO()
+    monkeypatch.setattr(StreamRuntime, "stats", stats)
+    monkeypatch.setattr(stream_setup, "console", Console(file=out, width=400))
+    wrapper.setup(dataset)
+    text = " ".join(out.getvalue().split())
+    assert "Layer streaming ready:" in text
+    assert ("2 persistent decoder layers (2 MB)" in text) is resident
+    assert ("persistent decoder layers" in text) is resident

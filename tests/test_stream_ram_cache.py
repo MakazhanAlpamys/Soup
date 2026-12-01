@@ -326,3 +326,19 @@ def test_pageable_staging_is_charged_one_sector_per_region(tmp_path, monkeypatch
         assert ours._staging_allocation_bytes([100, 5000]) == 5100 + 2 * SECTOR_BYTES
     finally:
         ours.close()
+
+
+def test_cached_layers_do_not_use_up_the_read_ahead_window(tmp_path, monkeypatch):
+    """A layer served from RAM needs no staging slot, so the window reaches past it."""
+    _folder, specs, ours = source(tmp_path, monkeypatch, budget=0)
+    try:
+        ours.get(0, next(iter(specs[0])))
+        span = ours._window_span(ours._group_of[0])
+        assert span < 4
+        assert ours._still_wanted(span - 1) and not ours._still_wanted(span)
+        with ours._ready:
+            ours._cache = {idx: {} for idx in range(1, span)}
+        assert ours._still_wanted(2 * span - 2)
+        assert not ours._still_wanted(2 * span)
+    finally:
+        ours.close()
