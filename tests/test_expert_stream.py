@@ -549,6 +549,22 @@ def _nf4_spec(shape, nested=False):
     )
 
 
+def test_the_buffer_plan_refuses_an_unsupported_nf4_blocksize():
+    import dataclasses
+    from types import SimpleNamespace
+
+    from soup_cli.utils.expert_stream import EXPERT_PARTS, _buffer_layout
+
+    shape = (8, 64)
+    spec = dataclasses.replace(_nf4_spec(shape), blocksize=48)
+    reader = SimpleNamespace(
+        shapes={part: shape for part in EXPERT_PARTS},
+        quant_specs={part: spec for part in EXPERT_PARTS},
+    )
+    with pytest.raises(ValueError, match="unsupported NF4 expert blocksize"):
+        _buffer_layout(reader, "bfloat16")
+
+
 def _nf4_file(path, *, packed_bytes, absmax_blocks):
     """A one-expert NF4 experts file with chosen sidecar sizes (no bitsandbytes)."""
     import torch
