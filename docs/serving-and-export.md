@@ -1195,7 +1195,7 @@ zero. An actually logged `0.0` remains a measured value and appears in the
 terminal panel.
 
 **Export to Ollama in Web UI:**
-The Web UI includes an Export & Deploy view to export fine-tuned models or LoRA adapters into GGUF format (`q4_k_m`, `q8_0`, `f16`), create a Modelfile, register the model with local Ollama, and verify registration with an optional first-reply test prompt. Model paths are constrained to the current working directory, and first-reply verification honors `OLLAMA_HOST` when configured.
+The Web UI includes an Export & Deploy view to export fine-tuned models or LoRA adapters into GGUF format (`q4_k_m`, `q8_0`, `f16`), create a Modelfile, register the model with local Ollama, and verify registration with an optional first-reply test prompt. Model paths are constrained to the current working directory, and first-reply verification honors `OLLAMA_HOST` when configured (defaulting port to `11434` and mapping wildcard binds to `127.0.0.1`). Note that export runs `soup export` without `--no-install-deps`, so clicking **Export & Deploy to Ollama** may install missing packages or fetch `llama.cpp` tools automatically.
 
 **Security:** The Web UI generates a random auth token at startup (printed to console). Every private endpoint — mutating (start/stop training, delete runs, inspect data, validate config) and reading (runs, metrics, system, recipes, SSE streams) — requires an `Authorization: Bearer <token>` header. `/` and `/api/health` stay open so the dashboard can load. CORS is restricted to the served origin. Data inspection is sandboxed to the working directory.
 

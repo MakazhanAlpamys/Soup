@@ -2,6 +2,8 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from tests.ui_helpers import ui_client
 
 
@@ -497,3 +499,28 @@ class TestUIExportOllamaDeploy:
             mock_client_instance.post.assert_called_once()
             call_url = mock_client_instance.post.call_args[0][0]
             assert call_url == "http://custom-ollama:11434/api/generate"
+
+    @pytest.mark.parametrize(
+        ("env_value", "expected_url"),
+        [
+            ("", "http://127.0.0.1:11434"),
+            ("127.0.0.1", "http://127.0.0.1:11434"),
+            ("0.0.0.0", "http://127.0.0.1:11434"),
+            ("0.0.0.0:11435", "http://127.0.0.1:11435"),
+            ("http://0.0.0.0:11434", "http://127.0.0.1:11434"),
+            ("[::]", "http://127.0.0.1:11434"),
+            ("::", "http://127.0.0.1:11434"),
+            ("custom-ollama", "http://custom-ollama:11434"),
+        ],
+    )
+    def test_get_ollama_url_defaults_port_and_wildcard_host(
+        self, monkeypatch, env_value, expected_url
+    ):
+        """get_ollama_url must default port to 11434 and map wildcard binds to 127.0.0.1."""
+        from soup_cli.utils.ollama import get_ollama_url
+
+        if env_value:
+            monkeypatch.setenv("OLLAMA_HOST", env_value)
+        else:
+            monkeypatch.delenv("OLLAMA_HOST", raising=False)
+        assert get_ollama_url() == expected_url
