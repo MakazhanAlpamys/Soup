@@ -481,6 +481,10 @@ Exit codes are CI-gateable: **0 = SHIP, 2 = DON'T SHIP, 3 = usage/flag error, 1 
 single regressed benchmark, or a missing baseline all yield DON'T SHIP (a missing baseline
 *refuses* rather than silently shipping).
 
+The verdict panel names shared benchmarks on which both models scored zero. These scores
+provide no evidence of absolute performance. The verdict JSON and MCP `ship_evidence`
+list their names in sorted order in `zero_tie_benchmarks` (an empty list when none qualify).
+
 An output may not replace one of the run's inputs: `--output` and `--emit-evidence` are refused
 (exit 3, before any model loads and before anything is read beyond the config and the gate's files) when either is the
 same file, by real path, as `--evidence`, `--task-eval`, `--config`, `--corrections`,
@@ -2230,7 +2234,10 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - Plain text: One prompt per non-empty line.
 - JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
 - Alpaca format: `{"instruction": "...", "input": "..."}`
-- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
+- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`.
+  The reader joins text from user and system turns in order. To evaluate a prompt
+  that deliberately includes assistant history or tool output, put that text in
+  the JSONL `"prompt"` field.
 - JSON strings: `"What is 7 * 8?"`
 
 A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`

@@ -124,8 +124,8 @@ def _accelerate_needs_joint_placement() -> bool:
 
 
 def _has_frozen_tied_embeddings(model: Any) -> bool:
-    embed = getattr(model, "get_input_embeddings", lambda: None)()
-    head = getattr(model, "get_output_embeddings", lambda: None)()
+    embed: Any = getattr(model, "get_input_embeddings", lambda: None)()
+    head: Any = getattr(model, "get_output_embeddings", lambda: None)()
     weight = getattr(embed, "weight", None)
     if weight is None or weight is not getattr(head, "weight", None):
         return False
@@ -139,6 +139,8 @@ def _shard_fsdp2_tied_embeddings(accelerator: Any, model: Any) -> bool:
     embed = model.get_input_embeddings()
     head = model.get_output_embeddings()
     plugin = accelerator.state.fsdp_plugin
+    # Accelerate also passes None here when CPU offload is off.
+    offload_policy: Any = getattr(plugin, "cpu_offload", None)
 
     from torch.distributed.fsdp import FSDPModule, MixedPrecisionPolicy, fully_shard
 
@@ -156,7 +158,7 @@ def _shard_fsdp2_tied_embeddings(accelerator: Any, model: Any) -> bool:
         [embed, head],
         mesh=mesh,
         mp_policy=getattr(plugin, "mixed_precision_policy", None) or MixedPrecisionPolicy(),
-        offload_policy=getattr(plugin, "cpu_offload", None),
+        offload_policy=offload_policy,
         reshard_after_forward=False,
     )
     return True
@@ -197,10 +199,12 @@ def _defer_fsdp2_tied_embeddings(accelerator: Any) -> None:
     ):
         raise _UnsupportedAccelerateError("unknown FSDP2 auto-wrap-policy boundary")
 
+    upstream_factory: Any = factory
+
     def prepare_policy(plugin: Any, model: Any) -> Any:
         if plugin is accelerator.state.fsdp_plugin:
             _shard_fsdp2_tied_embeddings(accelerator, model)
-        return factory(plugin, model)
+        return upstream_factory(plugin, model)
 
     local_prepare_model = _clone_with_globals(
         upstream, {"fsdp2_prepare_auto_wrap_policy": prepare_policy},
