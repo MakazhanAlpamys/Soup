@@ -527,7 +527,7 @@ def test_the_setup_checks_the_backend_before_the_runtime_is_built(expert_setup):
     setup, builder = expert_setup
     with pytest.raises(ValueError, match="backend='triton' requires CUDA BF16"):
         setup(l2l=True, stream_experts={
-            "backend": "triton", "cublas_library": "/opt/libcublas.so.12",
+            "backend": "triton",
         })
     builder.assert_not_called()
 

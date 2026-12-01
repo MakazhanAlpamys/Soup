@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 import threading
 from pathlib import Path
 from typing import Any
 
+_MAPS = Path("/proc/self/maps")
+_CUBLAS_NAME = re.compile(r"libcublas\.so\.(12|13)(\.\d+)*")
 SUPPORTED_SHAPES = {(32, 32), (16, 32), (2048, 2048), (1024, 2048)}
 
 
@@ -44,6 +47,28 @@ def plan_grouped_linear(
     return {"output_bytes": output, "pointer_bytes": metadata,
             "call_bytes": output + metadata, "grouped_matrices": grouped,
             "native_matrices": native}
+
+
+def loaded_cublas() -> Path:
+    """The cuBLAS 12/13 file that PyTorch loaded into this process.
+
+    Importing torch maps the library it was linked with. The path is read back from the
+    process, never from a setting, so a config cannot choose the native code that runs.
+    """
+    import torch  # noqa: F401 - its import loads the library
+
+    found: set[Path] = set()
+    if sys.platform == "linux":
+        for line in _MAPS.read_text(encoding="utf-8", errors="replace").splitlines():
+            fields = line.split(maxsplit=5)
+            if len(fields) == 6 and _CUBLAS_NAME.fullmatch(fields[5].rpartition("/")[2]):
+                found.add(Path(fields[5]).resolve())
+    if len(found) != 1:
+        raise ValueError(
+            "grouped GEMM needs Linux and one cuBLAS 12/13 library loaded by PyTorch; "
+            f"found {len(found)}"
+        )
+    return found.pop()
 
 
 def require_reference_policy() -> None:
@@ -84,7 +109,7 @@ class GroupedGemm:
     """Internal BF16 grouped compute for validated OLMoE geometry; forward only."""
 
     def __init__(
-        self, library: Path, *, call_budget_bytes: int, native_olmoe_rows_max: int = 16,
+        self, *, call_budget_bytes: int, native_olmoe_rows_max: int = 16,
         native_olmoe_rows_from: int | None = None,
         supported_shapes: set[tuple[int, int]] | None = None,
     ) -> None:
@@ -93,9 +118,7 @@ class GroupedGemm:
         if type(call_budget_bytes) is not int or call_budget_bytes < 1:
             raise ValueError("positive integer call budget required")
         require_reference_policy()
-        if (sys.platform != "linux" or not library.is_absolute() or not library.is_file()
-                or library.name not in ("libcublas.so.12", "libcublas.so.13")):
-            raise ValueError("explicit absolute Linux cuBLAS 12/13 shared library required")
+        library = loaded_cublas()
         self.device = torch.device("cuda", torch.cuda.current_device())
         if (not torch.cuda.is_bf16_supported(including_emulation=False)
                 or torch.cuda.get_device_capability(self.device)[0] < 8):
