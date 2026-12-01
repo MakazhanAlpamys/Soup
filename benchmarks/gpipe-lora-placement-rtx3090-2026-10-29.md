@@ -30,7 +30,7 @@ All 96 adapter tensors changed by the last step. The two final adapters were bit
 
 ## Commands
 
-The harness and the command receipts live at the evidence commit. Run `launch` and `reload` again with a fresh output directory for the second repeat.
+The harness and the command receipts are not published with this record. Run `launch` and `reload` again with a fresh output directory for the second repeat.
 
 ```bash
 export PYTHONPATH="$PWD/src"
@@ -48,4 +48,6 @@ The first host failed access setup before training. The first launcher on the re
 
 The standalone recipe measures stage placement and final adapter reload. It leaves timing, model quality, periodic checkpoints, optimizer resume and general CLI pipeline support unmeasured. Allocator peaks include correctness probes. Host RSS and memory usage are point samples.
 
-Evidence: benchmarks/evidence/gpipe-lora-placement-rtx3090-2026-10-29/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/gpipe-lora-placement-rtx3090-2026-10-29/
+
+11 of the 12 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

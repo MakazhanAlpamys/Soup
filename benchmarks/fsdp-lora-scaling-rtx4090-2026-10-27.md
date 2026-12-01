@@ -35,7 +35,7 @@ For the first pair, rank 0 measured the following CUDA peaks.
 
 ## Commands
 
-The harness and original Linux launcher are pinned at the evidence commit. The campaign writes per-arm command receipts for FP32, conservative BF16 and native Flash BF16. The saved evidence includes rank JSON, package freezes, shard and memory inventories and adapter manifests.
+The harness and original Linux launcher are not published with this record. The campaign writes per-arm command receipts for FP32, conservative BF16 and native Flash BF16. The saved evidence includes rank JSON, package freezes, shard and memory inventories and adapter manifests.
 
 ```text
 benchmarks/h3-fsdp-linux.sh
@@ -49,4 +49,6 @@ The October 26 short pilot did not qualify for scaling. The native Flash default
 
 All ratios are within their own cohorts. Setup, heavy probes and reload are outside the timed window. Four or eight GPUs, multi-node behavior, 70B, model quality and optimizer/scheduler/RNG resume remain unmeasured.
 
-Evidence: benchmarks/evidence/fsdp-lora-scaling-rtx4090-2026-10-27/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/fsdp-lora-scaling-rtx4090-2026-10-27/
+
+10 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

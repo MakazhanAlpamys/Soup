@@ -45,7 +45,7 @@ The forced-tier cohort logged 118 passes, 2 exclusions and 30 expected policy re
 
 ## Reproduction
 
-The following launchers and the frozen recipe live at the evidence commit. The archives include the command receipts, package inventories, native reports, sampled traces and adapter fingerprints. Each campaign needs a fresh output directory and an on-host calibration.
+The following launchers and the frozen recipe are not published with this record. The archives include the command receipts, package inventories, native reports, sampled traces and adapter fingerprints. Each campaign needs a fresh output directory and an on-host calibration.
 
 ```text
 benchmarks/harness/f2_reference.py
@@ -61,4 +61,6 @@ The earlier forced-tier result remains valid for its own configuration. Its init
 
 The capacity table uses different formats on RAM and NVMe. It characterizes fallback and refusal and leaves the causal tier-speed comparison open. Both campaigns used short fixed text fixtures. Model quality, numerical exactness and behavior at physical host-memory exhaustion remain unmeasured.
 
-Evidence: benchmarks/evidence/qwen14b-stream-capacity-rtx5060ti-2026-10-20/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/qwen14b-stream-capacity-rtx5060ti-2026-10-20/
+
+4 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

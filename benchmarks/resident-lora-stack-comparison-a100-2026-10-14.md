@@ -35,7 +35,7 @@ The RTX 3090 protocol admitted 0 of 72 planned timing arms.
 
 ## Commands
 
-The harnesses, Linux lock and fixture manifests live at the evidence commit. Restore the recorded inputs before collecting native operator witnesses and timing.
+The harnesses, Linux lock and fixture manifests are not published with this record. Restore the recorded inputs before collecting native operator witnesses and timing.
 
 ```text
 benchmarks/harness/d2_operator_probes.py
@@ -50,4 +50,6 @@ The initial RTX 3090 default-mode comparison failed numerical admission. Its det
 
 A100 GPU clocks varied by arm under the observed policy. These are resident results for a fixed short synthetic fixture. Equivalent-quality speed, longer-run convergence, streaming performance and task accuracy remain open.
 
-Evidence: benchmarks/evidence/resident-lora-stack-comparison-a100-2026-10-14/ (source commit b2923981b7cb)
+Evidence: benchmarks/evidence/resident-lora-stack-comparison-a100-2026-10-14/
+
+None of the 4 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

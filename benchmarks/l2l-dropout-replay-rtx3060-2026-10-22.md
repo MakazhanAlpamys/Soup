@@ -25,7 +25,7 @@ At window sizes 1, 2 and 4, ordinary accumulation recorded 58 / 115 / 229 layer 
 
 ## Commands
 
-The bootstrap, measurement harness and captured `runall3.sh` launcher live at the evidence commit. The launcher uses the staged offline weights and performs the fit check before the full matrix.
+The bootstrap, measurement harness and captured `runall3.sh` launcher are not published with this record. The launcher uses the staged offline weights and performs the fit check before the full matrix.
 
 ```text
 benchmarks/a0-bootstrap.sh
@@ -40,4 +40,6 @@ The native replay supersedes the CUDA portion of an earlier hook-based experimen
 
 An October 21 dropout-free pilot on a separate RTX 3060 passed the windows 1, 2 and 4 with both dense and NF4 base weights. It used driver 595.91.07, the same CUDA 13.0 build and bitsandbytes 0.50.2. Native replay with dropout was measured on dense weights only. Logits and hidden states were not directly compared. The full CUDA trainer with a real collator and data loader, two GPUs, varying-length dropout windows and larger models remain unmeasured.
 
-Evidence: benchmarks/evidence/l2l-dropout-replay-rtx3060-2026-10-22/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-dropout-replay-rtx3060-2026-10-22/
+
+11 of the 13 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

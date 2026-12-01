@@ -34,7 +34,7 @@ Resident equal-batch loss exceeded its allowed band in 10 of 16 steps on the RTX
 
 ## Commands
 
-The following captured launchers live at the evidence commit. They set the environment, prepare the dataset and invoke the same campaign harness. The evidence contains block orders, individual run records and allocation failures.
+The following captured launchers are not published with this record. They set the environment, prepare the dataset and invoke the same campaign harness. The evidence contains block orders, individual run records and allocation failures.
 
 ```text
 benchmarks/harness/l2l_ticket11/remote.sh
@@ -46,4 +46,6 @@ benchmarks/harness/l2l_ticket11_campaign.py
 
 The October 28 overlay hosts could not establish foreign-read validity. GPU clocks also varied across runs. The follow-up on a verified volume completed 56 admitted runs in seven blocks, two blocks short of the repeat rule. It provides a separate observation on the RTX 5070 Ti, and the October 28 timings remain descriptive. The changed batch ordering in the largest-batch arm prevented a matched-loss comparison. The study does not establish quality, spill performance or the batch capacity of larger checkpoints.
 
-Evidence: benchmarks/evidence/l2l-sft-batch-capacity-rtx5070ti-2026-10-29/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-sft-batch-capacity-rtx5070ti-2026-10-29/
+
+14 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

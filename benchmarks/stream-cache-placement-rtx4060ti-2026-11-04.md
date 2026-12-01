@@ -38,7 +38,7 @@ The paired whole-job reduction was 4.47%, with a 95% bootstrap interval of 4.30â
 
 ## Reproduction
 
-The synthetic runner, probe and exact source patch live in the frozen source packet at the evidence commit. The dense report identifies the measured revision as `0e585bdca3b37887f3f84adec846b1282e973379` but does not preserve its original launcher alongside the report.
+The synthetic runner, probe and exact source patch are not published with this record. The dense report identifies the measured revision but does not preserve its original launcher.
 
 ```text
 runner.py
@@ -51,4 +51,6 @@ The synthetic pilot stopped before timings because its shard output was outside 
 
 Settings, models and precision differ across cohorts. The results cover short controlled jobs. End-to-end returns on longer dense jobs, training quality and generalization to other hardware remain open.
 
-Evidence: benchmarks/evidence/stream-cache-placement-rtx4060ti-2026-11-04/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/stream-cache-placement-rtx4060ti-2026-11-04/
+
+15 of the 17 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

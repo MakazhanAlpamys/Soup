@@ -26,7 +26,7 @@ The CUDA gate kept the three-decimal loss rule and used rtol=1e-2 and atol=1e-5 
 
 ## Reproduction
 
-The test and the executed source snapshot live at the evidence commit. Use the recorded package freeze and inspect the GPU JUnit records alongside the saved tensors.
+The test and the executed source snapshot are not published with this record. Use the recorded package freeze and inspect the GPU JUnit records alongside the saved tensors.
 
 ```bash
 python -m pytest tests/test_fast_lora_streaming.py -m gpu --no-cov -v
@@ -38,4 +38,6 @@ The first CUDA pilot passed 6 cases and failed 2 NF4/FP16 cases in mixed-dtype b
 
 CPU replay uses stored tensors. The fixture establishes wiring, update and save/reload behavior. It leaves real-data task quality, streamed peak-memory savings and speed unmeasured.
 
-Evidence: benchmarks/evidence/fast-lora-streamed-sft-rtx3090-2026-10-18/ (source commit b2923981b7cb)
+Evidence: benchmarks/evidence/fast-lora-streamed-sft-rtx3090-2026-10-18/
+
+None of the 2 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.
