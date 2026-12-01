@@ -12,7 +12,7 @@ trade-off, and selects a smaller checkpoint for a subsequent LoRA quality study.
 All five runs were CPU-only on one Apple M5 MacBook Air (Mac17,3, 10 logical
 CPUs, 24 GB RAM), with four PyTorch threads. The box stamps record
 `macOS-26.5-arm64-arm-64bit`, Python 3.12.12, PyTorch 2.14.1, bitsandbytes
-0.50.2 and tree `afdb84ee`. Chip, machine model and RAM were read with
+0.50.2 and a source tree that is not published. Chip, machine model and RAM were read with
 `sysctl` after the runs. GPU driver and CUDA were inapplicable.
 
 | Checkpoint | Revision | Source dtype | Selected / measured / void |
@@ -47,7 +47,7 @@ absmax. Group spread is the ratio of largest to smallest true absmax within a
 256-block scale group. The survey reports unweighted per-tensor statistics and
 aggregates block counts by group spread.
 
-The harness lives at the evidence commit. The commands show the recorded model
+The harness is not published with this record. The commands show the recorded model
 order with an output directory substituted. The later harness journals HTTP
 attempts.
 
@@ -135,4 +135,6 @@ Byte counts establish the expected span length. No full survey
 run was superseded. The earlier three-tensor smoke checks for each of
 DeepSeek-V3 and OLMoE are outside the five-run dataset.
 
-Evidence: benchmarks/evidence/double-quant-prevalence-m5-2026-10-13/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/double-quant-prevalence-m5-2026-10-13/
+
+7 of the 18 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

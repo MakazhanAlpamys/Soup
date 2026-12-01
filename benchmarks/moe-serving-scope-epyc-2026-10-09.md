@@ -54,8 +54,7 @@ base-logit gap divided by `norm(Δ_reference)`. The passing rule was
 times the initial B scale for a weak reference effect. Neither variant needed
 it. Generation speed was outside the rule.
 
-The harness lives at the evidence commit and matches the measured source
-revision `3e75c3af1d7aab7431c5ca9785dbf1fe0808bb30`. This command uses the
+The harness is not published with this record. This command uses the
 captured precision and thread settings with paths and the box label
 substituted. The harness converts the base with `--outtype f32 --no-mtp`
 and evaluates with `-fa off -ctk f32 -ctv f32`.
@@ -112,4 +111,6 @@ on unadapted base models.
 Adapter-induced routing drift, batch-1 decode reuse and SSD-read savings
 remain open.
 
-Evidence: benchmarks/evidence/moe-serving-scope-epyc-2026-10-09/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/moe-serving-scope-epyc-2026-10-09/
+
+4 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
