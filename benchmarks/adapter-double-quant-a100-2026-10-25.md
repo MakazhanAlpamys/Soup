@@ -29,7 +29,6 @@ across arms and seeds. After validity checks, an interval wholly inside
 ±0.005 nat would pass, wholly below −0.005 nat would pass as a benefit, and
 wholly above +0.005 nat would fail. A failed validity check or an interval
 crossing a boundary would give no verdict. Suite scores were exploratory.
-Filled decision rule
 
 Calibration used separate training and smoke rows. It ran short training
 arms of 16 updates with LoRA rank 16, alpha 32, microbatch 1 and
@@ -39,7 +38,6 @@ noise floors, and repeated one arm to check NLL and adapter repeatability.
 The main harness added per-stage upload of attempt records, the journal and
 adapter files. It resumes from the journal, skips completed stages and retains
 void counts across restarts. The full decision series remained pending.
-Main harness and plan
 
 ## 3. Commands
 

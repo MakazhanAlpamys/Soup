@@ -54,11 +54,9 @@ For the cache comparison, the CPU replay counted cache operations over a
 fixed captured route using the same staging and device filter. The separate
 GPU test checked full numerical captures before four balanced rounds of
 fresh processes, with two warm-up and six measured updates per process.
-The cache harnesses live at the evidence revisions listed below. The
+The cache harnesses are not published with this record. The
 profiling commands are the prepared diagnostic, separate from the unprofiled
 timings.
-Executed cache-policy source and harness
-Profiling harness
 
 ```bash
 python benchmarks/harness/expert_cache_policy_bench.py \
@@ -79,16 +77,10 @@ python benchmarks/harness/expert_cache_profile.py \
 | Pretrained streamed Mistral, median step ms | 1726.373499000033 | 1730.408540250039 | Exact short-run parity, descriptive timing only |
 | Pretrained streamed Mistral, peak allocated bytes | 843303424 | 776718848 | Lower candidate peak in one descriptive block |
 
-Resident quality audit
-Synthetic streaming audit
-Pretrained streaming audit
-
 | CPU cache policy | Modeled file reads | Cloned payload | Cache-operation wall time |
 |---|---:|---:|---:|
 | LRU | 22,089 | 91.74 GiB | 7.586 s |
 | Immutable first-fit | 22,090 | 2.00 GiB | 0.544 s |
-
-Source for the CPU rows. Cache allocation control
 
 | GPU cache policy on top of two-read | Median update, s | Median whole entry, s | Paired step-time reduction versus two-read |
 |---|---:|---:|---:|
@@ -99,13 +91,13 @@ Source for the CPU rows. Cache allocation control
 
 The immutable policies passed the pre-set paired lower-bound gate and the
 captured numerical trajectories matched bitwise. Setup kept every cached
-eight-update entry slower than the uncached entry. GPU cache follow-up
+eight-update entry slower than the uncached entry.
 
 The Kanana-2-30B-A3B preparation verified checkpoint headers against a
 native meta skeleton and exercised tiny CPU NF4 and BF16 trajectories. Its
 planned real recipe used nested NF4, BF16 compute and FP32 attention LoRA.
 The preparation and the separate profiling harness established no real
-30B GPU result or profiled throughput verdict. Kanana preparation
+30B GPU result or profiled throughput verdict.
 
 **Verdict — mixed. The scoped streaming kernel reduced peak allocation but was slower on the accepted synthetic VM cohort. Immutable expert admission improved steady update time on the fixed Moonlight workload while short entries remained slower.**
 
@@ -127,7 +119,6 @@ The preparation and the separate profiling harness established no real
   original LRU result as a separate cohort. The CPU times cover cache
   operations only. Immutable admission depends on visit order, and no
   physical SSD throughput or long-run quality was established.
-  Earlier GPU cache comparison
 
 Evidence: benchmarks/evidence/quant-streaming-and-expert-cache-2026-10-19/
 
