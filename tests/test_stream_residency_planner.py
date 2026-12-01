@@ -428,3 +428,69 @@ def test_the_probe_forks_the_rng_of_its_own_device(monkeypatch, device, devices)
         rows=1, seq_len=1, vocab_size=1, device=device,
     )
     assert forked == [devices]
+
+
+def test_a_baseline_out_of_memory_error_falls_back_and_another_error_propagates():
+    import torch
+
+    model, runtime, memory, _calls, _measure = fixture()
+    errors = [torch.OutOfMemoryError("out of memory"), RuntimeError("probe broke")]
+
+    def measure(model, **_shape):
+        raise errors.pop(0)
+
+    plan = configure(model, runtime, memory, measure)
+    assert plan.reason == "ordinary streaming kept: baseline probe ran out of memory"
+    with pytest.raises(RuntimeError, match="probe broke"):
+        configure(model, runtime, memory, measure)
+
+
+def test_a_count_over_the_budget_is_refused_before_any_layer_is_reserved():
+    model, runtime, memory, calls, measure = fixture()
+    memory.free_bytes = 1400
+    runtime.pool.failure = AssertionError("nothing may be reserved")
+    with pytest.raises(ValueError, match="resident layers exceed the measured spare budget"):
+        configure(model, runtime, memory, measure, mode=2)
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("bytes_used", "oom", "reason"),
+    [
+        (1000, True, "resident candidate ran out of memory"),
+        (4000, False, "resident candidate exceeded the shared cap"),
+        (None, False, "resident candidate peak could not be measured"),
+    ],
+)
+def test_the_reason_of_a_refused_candidate(bytes_used, oom, reason):
+    from soup_cli.utils.layer_stream_runtime import StepPeak
+
+    model, runtime, memory, calls, good = fixture()
+
+    def measure(model, **shape):
+        peak = good(model, **shape)
+        if len(calls) == 1:
+            return peak
+        return None if bytes_used is None else StepPeak(
+            peak_bytes=bytes_used, reserved_bytes=bytes_used, seconds=1, rows=shape["rows"],
+            seq_len=shape["seq_len"], oom=oom,
+        )
+
+    assert configure(model, runtime, memory, measure).reason == (
+        f"ordinary streaming kept: {reason}"
+    )
+
+
+def test_a_module_tree_that_contains_itself_is_walked_once():
+    import torch
+
+    _model, runtime, memory, _calls, _measure = fixture()
+    cyclic = torch.nn.Linear(2, 2)
+    cyclic._modules["self"] = cyclic
+    cyclic.training = False
+    plan = configure_stream_residency(
+        cyclic, runtime, "auto", rows=2, seq_len=128, vocab_size=10, memory=memory,
+        measure=lambda *_args, **_kwargs: None, reserve_bytes=100, optimizer_reserve_bytes=300,
+    )
+    assert not plan.enabled
+    assert cyclic.training is False

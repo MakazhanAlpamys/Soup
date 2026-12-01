@@ -165,3 +165,79 @@ def test_an_unmeasured_host_is_an_error_and_not_zero_bytes(tmp_path, monkeypatch
     assert report["error"] == "available host RAM is unknown"
     known = available_memory(host_available=5, cgroup_file=missing, mountinfo_file=missing)
     assert known["host_available_bytes"] == 5
+
+
+def _limited(folder, name="memory.max", usage="memory.current"):
+    write(folder, **{name: 4 * GIB, usage: GIB, "memory.stat": "file 0\n"})
+
+
+def test_a_hybrid_host_reads_only_the_memory_hierarchy_and_its_own_mount(tmp_path):
+    def folder(name):
+        path = tmp_path / name / "worker"
+        path.mkdir(parents=True)
+        return path
+
+    memory, cpu, unified, plain = (folder(name) for name in ("mem", "cpu", "uni", "plain"))
+    # Each folder but the memory one would cap the figure at 3 GiB if it were read.
+    _limited(memory, "memory.limit_in_bytes", "memory.usage_in_bytes")
+    write(memory, **{"memory.limit_in_bytes": 6 * GIB})
+    for other in (cpu, unified, plain):
+        _limited(other)
+        _limited(other, "memory.limit_in_bytes", "memory.usage_in_bytes")
+    cgroup, mountinfo = tmp_path / "cgroup", tmp_path / "mountinfo"
+    cgroup.write_text("3:cpu:/worker\n2:cpuacct,memory:/worker\n")
+    rows = [
+        (cpu, "/", "cgroup cgroup rw,cpu"),
+        (plain, "/", "ext4 /dev/sda rw,memory"),
+        (unified, "/", "cgroup2 cgroup2 rw"),
+        (memory, "/", "cgroup cgroup rw,memory"),
+        (cpu, "/elsewhere", "cgroup cgroup rw,memory"),
+        (cpu, "/worker/below", "cgroup cgroup rw,memory"),
+    ]
+    mountinfo.write_text("".join(
+        f"1 0 0:1 {root} {path.parent.as_posix()} rw - {kind}\n" for path, root, kind in rows
+    ))
+    report = available_memory(host_available=9 * GIB, cgroup_file=cgroup, mountinfo_file=mountinfo)
+    assert "error" not in report
+    assert report["available_bytes"] == 5 * GIB
+    assert [row["limit_bytes"] for row in report["constraints"]] == [6 * GIB]
+
+
+def test_a_membership_of_another_controller_is_not_the_memory_group(tmp_path):
+    _root, own, files = fixture(tmp_path, version=1)
+    _limited(own, "memory.limit_in_bytes", "memory.usage_in_bytes")
+    files["cgroup_file"].write_text("3:cpu:/tenant/worker\n")
+    report = available_memory(host_available=9 * GIB, **files)
+    assert report["available_bytes"] == 9 * GIB
+    assert report["constraints"] == [] and "error" not in report
+
+
+def test_a_member_without_a_folder_in_its_mount_is_an_error(tmp_path):
+    _root, _own, files = fixture(tmp_path, member="/tenant/gone")
+    report = available_memory(host_available=9 * GIB, **files)
+    assert report["available_bytes"] == 0
+    assert report["error"] == "ValueError: memory cgroup path escapes its visible mount"
+
+
+def test_a_member_whose_folder_leads_out_of_the_mount_is_an_error(tmp_path, monkeypatch):
+    _root, own, files = fixture(tmp_path)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real = stream_ram_cache.os.path.realpath
+    own_path, target = real(own), real(outside)
+
+    def realpath(path):
+        found = real(path)
+        return target if found == own_path else found
+
+    monkeypatch.setattr(stream_ram_cache.os.path, "realpath", realpath)
+    report = available_memory(host_available=9 * GIB, **files)
+    assert report["error"] == "ValueError: memory cgroup path escapes its visible mount"
+
+
+@pytest.mark.parametrize("member", ["/", "/other"])
+def test_a_member_above_or_beside_every_mount_is_not_located(tmp_path, member):
+    _root, _own, files = fixture(tmp_path, member=member)
+    report = available_memory(host_available=9 * GIB, **files)
+    assert report["available_bytes"] == 0
+    assert report["error"] == "ValueError: cannot locate the process memory cgroup"
