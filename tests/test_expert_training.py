@@ -297,3 +297,74 @@ def test_a_failed_setup_restores_the_process_policy(capability, monkeypatch, tmp
     with pytest.raises(ValueError, match="library refused"):
         _compute("grouped", device="cuda:0", cublas_library=str(library))
     assert restored == [1]
+
+
+def test_the_policy_needs_the_split_k_control_and_restores_the_lock(monkeypatch):
+    from soup_cli.utils import expert_group_gemm
+
+    monkeypatch.setattr(expert_group_gemm, "bf16_policy", lambda matmul: (True, None))
+    stack = contextlib.ExitStack()
+    with pytest.raises(ValueError, match="torch build with a BF16 split-K control"):
+        expert_training._math_policy(stack)
+    stack.close()
+    assert not expert_training._MATH_LOCK.locked()
+
+
+@pytest.mark.gpu(reason="the grouped backend calls cuBLAS on CUDA")
+@pytest.mark.parametrize("backend", ["grouped", "triton"])
+def test_cuda_grouped_backend_equals_native_linear_and_restores_the_policy(backend):
+    import sys
+    from pathlib import Path
+
+    import torch
+
+    if backend == "triton":
+        pytest.importorskip("triton")
+    # The gpu marker gates CUDA presence; this only checks for native BF16.
+    if torch.cuda.get_device_capability()[0] < 8 or sys.platform != "linux":
+        pytest.skip("the grouped backend needs Linux and native CUDA BF16")
+    packages = Path(torch.__file__).parents[1] / "nvidia"
+    found = [p for p in packages.glob("**/libcublas.so.1[23]") if p.is_file()]
+    if not found:
+        pytest.skip("no cuBLAS 12/13 library beside torch")
+    cuda = torch.backends.cuda
+
+    def policy():
+        from soup_cli.utils.expert_group_gemm import bf16_policy
+
+        return (
+            str(cuda.preferred_blas_library()), cuda.matmul.allow_tf32, bf16_policy(cuda.matmul),
+        )
+
+    before = policy()
+    device = f"cuda:{torch.cuda.current_device()}"
+    shapes = {"gate_up": (64, 32), "down": (32, 32)}
+    compute = _compute(
+        backend, device=device, shapes=shapes, cublas_library=str(found[0].absolute()),
+    )
+    try:
+        assert compute.reference_policy
+        compute.check_reference_policy()
+        assert policy()[1:] == (False, (False, False))
+        with pytest.raises(RuntimeError, match="another expert runtime owns"):
+            _compute("grouped", device=device, shapes=shapes, cublas_library=str(found[0]))
+        torch.manual_seed(9)
+
+        def values(*size):
+            return torch.randn(*size, dtype=torch.bfloat16, device=device)
+
+        inputs = [values(rows, 32) for rows in (40, 3, 200)]
+        pairs = [(values(64, 32) / 8, values(32, 32) / 8) for _ in inputs]
+        act = torch.nn.SiLU()
+        with torch.no_grad():
+            outputs = compute.forward(inputs, pairs, act)
+            for states, (gate_up, down), output in zip(inputs, pairs, outputs):
+                gate, up = torch.nn.functional.linear(states, gate_up).chunk(2, dim=-1)
+                expected = torch.nn.functional.linear(act(gate) * up, down)
+                torch.testing.assert_close(output, expected, rtol=0.02, atol=1e-3)
+        stats = compute.gemm.stats()
+        assert (stats["grouped_matrices"], stats["native_matrices"]) == (4, 2)
+    finally:
+        compute.close()
+    assert policy() == before
+    assert not expert_training._MATH_LOCK.locked()
