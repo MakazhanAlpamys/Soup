@@ -153,6 +153,10 @@ def _target_parts(targets) -> list:
     parts: list = [f"\nOutput: {strip_control(targets.output, single_line=True)}"]
     if targets.experiment:
         parts.append(f"\nExperiment name: {strip_control(targets.experiment, single_line=True)}")
+    if targets.effective_output:
+        parts.append(
+            f"\nEffective output: {strip_control(targets.effective_output, single_line=True)}"
+        )
     if targets.output_problem is not None:
         parts.append(
             (
@@ -169,6 +173,8 @@ def _target_parts(targets) -> list:
             parts.append(("\n  warning: this path is outside the working directory", "yellow"))
     if targets.data_train_more:
         parts.append(f"\nTraining data: (+{targets.data_train_more} more)")
+    for host in targets.judge_hosts:
+        parts.append(f"\nJudge: {host}")
     return parts
 
 

@@ -161,6 +161,18 @@ def infer(
     ),
 ):
     """Run batch inference on a JSONL file of prompts."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    refuse_embedding_cli(model, base)
+    try:
+        for reward_path in (model, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.mlx_generation import reject_native_adapter, validate_native_options
 
     if backend not in ("transformers", "mlx"):
@@ -300,6 +312,7 @@ def infer(
         try:
             model_obj, tokenizer = load_native_model(
                 model_ref, base, trust_remote_code=trust_remote_code,
+                allow_vocab_expansion=True,
             )
         except (ImportError, OSError, ValueError) as exc:
             console.print(f"[red]{for_terminal(str(exc))}[/]")
@@ -768,6 +781,11 @@ def _load_model(
     is_local: Optional[bool] = None,
 ) -> tuple:
     """Load a model and tokenizer (reuses diff.py pattern)."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from soup_cli.utils.gpu import resolve_inference_device_map_and_dtype
