@@ -481,6 +481,10 @@ Exit codes are CI-gateable: **0 = SHIP, 2 = DON'T SHIP, 3 = usage/flag error, 1 
 single regressed benchmark, or a missing baseline all yield DON'T SHIP (a missing baseline
 *refuses* rather than silently shipping).
 
+The verdict panel names shared benchmarks on which both models scored zero. These scores
+provide no evidence of absolute performance. The verdict JSON and MCP `ship_evidence`
+list their names in sorted order in `zero_tie_benchmarks` (an empty list when none qualify).
+
 An output may not replace one of the run's inputs: `--output` and `--emit-evidence` are refused
 (exit 3, before any model loads and before anything is read beyond the config and the gate's files) when either is the
 same file, by real path, as `--evidence`, `--task-eval`, `--config`, `--corrections`,
