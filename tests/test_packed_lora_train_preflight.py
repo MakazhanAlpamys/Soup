@@ -138,7 +138,7 @@ class TestRefusedRun:
         host["config"] = LlamaConfig()
         with pytest.raises(typer.Exit):
             run(soup())
-        assert "supports Qwen2ForCausalLM only" in plain(screen.getvalue())
+        assert "supports Qwen2ForCausalLM, Qwen3ForCausalLM only" in plain(screen.getvalue())
 
     def test_a_budget_below_the_floor_names_the_minimum(self, host, screen):
         with pytest.raises(typer.Exit):

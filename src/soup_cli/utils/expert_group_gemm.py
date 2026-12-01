@@ -126,7 +126,7 @@ class GroupedGemm:
             fn = getattr(self.lib, name)
             fn.argtypes, fn.restype = args, integer
         self.handle = pointer()
-        self.workspace = None
+        self.workspace: Any = None
         self._lock = threading.Lock()
         self._check(self.lib.cublasCreate_v2(ctypes.byref(self.handle)), "create")
         try:
@@ -184,7 +184,7 @@ class GroupedGemm:
                 selected.append((hidden, weight, output))
         if not selected and not singles:
             return outputs, lambda: outputs, plan
-        host = {}
+        host: dict[str, Any] = {}
         for name in problems[0] if problems else ():
             host[name] = (ctypes.c_int * len(problems))(*(problem[name] for problem in problems))
         host["alpha"] = (ctypes.c_float * len(problems))(*([1.0] * len(problems)))

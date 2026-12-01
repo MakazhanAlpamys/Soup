@@ -150,7 +150,7 @@ class ExpertGroupCompute:
         self.packed = options.backend == "fused_nf4"
         self.itemsize = 4 if dtype == "float32" else 2
         self.stack = ExitStack()
-        self.gemm = None
+        self.gemm: Any = None
         self.reference_policy = False
         if not str(device).startswith("cuda") or options.backend == "sequential":
             return
