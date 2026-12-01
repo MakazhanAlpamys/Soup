@@ -87,6 +87,8 @@ def prepare_fsdp2_tied_embeddings(trainer: Any) -> bool:
     RAM-efficient loading must capture the full weights before joint placement.
     In that mode install an instance-local preparation hook at Accelerate's
     post-capture auto-wrap boundary; other modes keep the measured eager path.
+    Two-rank CPU runs with the hook forced off fail on Accelerate 1.10, 1.12 and
+    1.14 and pass on 1.15 and 1.16.
     """
     accelerator = getattr(trainer, "accelerator", None)
     plugin = getattr(getattr(accelerator, "state", None), "fsdp_plugin", None)
