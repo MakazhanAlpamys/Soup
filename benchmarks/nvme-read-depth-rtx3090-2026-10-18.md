@@ -155,9 +155,10 @@ $env:PYTHONPATH = "$PWD\src"
 - One physical drive under bounded writes cannot establish an isolated SSD
   ceiling or transfer the result to Windows or striped drives. The read probe
   lacked the exact outer counter bracket duration. Cache identity checks used
-  size and mtime. Synthetic losses only check finiteness here. The evidence
-  archive retains the raw journals, arm data and discarded runs.
+  size and mtime. Synthetic losses only check finiteness here. Raw
+  journals, arm data and discarded runs that `SOURCES.md` does not mark as published
+  are not available here.
 
 Evidence: benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/
 
-12 of the 26 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+12 of the 26 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
