@@ -1366,7 +1366,9 @@ def split_data(
         None, "--by-time", metavar="FIELD",
         help=(
             "Split by this timestamp field: the oldest rows train, the newest rows test. "
-            "Rows with one timestamp stay together"
+            "Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or "
+            "milliseconds; years, compact dates (20260102), microseconds and nanoseconds as "
+            "numbers are refused"
         ),
     ),
     embargo_days: Optional[float] = typer.Option(

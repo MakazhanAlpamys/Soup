@@ -49,11 +49,33 @@ def test_every_spelling_is_the_same_instant(value):
 @pytest.mark.parametrize(
     "value",
     [None, "", "yesterday", True, float("nan"), float("inf"), "nan", [], "01/02/2026",
-     "20260102", 10**400],
+     "20260102", 20260102, "2026", 2026, 2026.0, 0, "0", 1e8 - 1, -20260102, "1_767_312_000",
+     "\u0661\u0667\u0666\u0667\u0663\u0661\u0662\u0660\u0660\u0660",
+     1e14, "1e14", 1767312000000000, "1767312000000000", 1767312000000000000,
+     -1767312000000000, 10**400],
 )
 def test_other_values_are_refused(value):
     with pytest.raises(ValueError, match="not a timestamp"):
         parse_timestamp(value)
+
+
+@pytest.mark.parametrize(
+    ("value", "seconds"),
+    [(1e8, 1e8), ("100000000", 1e8), (-1e8, -1e8), (1e11 - 1, 1e11 - 1), (1e11, 1e8),
+     ("100000000000", 1e8), (1e14 - 1000, 1e11 - 1)],
+)
+def test_the_edges_of_the_seconds_and_milliseconds_ranges(value, seconds):
+    assert parse_timestamp(value) == seconds
+
+
+def test_no_validation_and_no_test_rows_is_refused():
+    with pytest.raises(ValueError, match="0 validation and 0 test rows"):
+        split_by_time(_rows([1, 2, 3]), 0, 0, "ts")
+
+
+def test_validation_only_split():
+    result = split_by_time(_rows([1, 2, 3]), 1, 0, "ts")
+    assert (_ids(result.train), _ids(result.val), result.test) == ([0, 1], [2], [])
 
 
 def test_oldest_rows_train_newest_rows_test():
@@ -178,4 +200,12 @@ def test_cli_refuses_and_writes_nothing(tmp_path, extra, message):
     result = runner.invoke(app, ["data", "split", str(path), "--test", "20", *extra])
     assert result.exit_code == 1, (result.output, repr(result.exception))
     assert message in _plain(result.output)
+    assert not (tmp_path / "d_train.jsonl").exists()
+
+
+def test_cli_refuses_a_percentage_that_rounds_to_no_rows(tmp_path):
+    path = _write(tmp_path, _rows([1, 2, 3, 4, 5]))
+    result = runner.invoke(app, ["data", "split", str(path), "--test", "10", "--by-time", "ts"])
+    assert result.exit_code == 1, (result.output, repr(result.exception))
+    assert "0 validation and 0 test rows" in _plain(result.output)
     assert not (tmp_path / "d_train.jsonl").exists()

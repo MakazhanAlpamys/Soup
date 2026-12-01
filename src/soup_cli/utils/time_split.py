@@ -12,8 +12,12 @@ from datetime import datetime, timezone
 from typing import Any, NamedTuple
 
 _SECONDS_PER_DAY = 86400.0
+#: Numbers below this are refused: years and compact dates (20260102) look like them.
+_SECOND_FLOOR = 1e8
 #: Numbers from here on are milliseconds: as seconds it is the year 5138.
 _MILLISECOND_FLOOR = 1e11
+#: Numbers from here on (microseconds, nanoseconds) are refused.
+_MILLISECOND_CEILING = 1e14
 
 
 class _Dated(NamedTuple):
@@ -34,8 +38,8 @@ class TimeSplit:
 def parse_timestamp(value: Any) -> float:
     """``value`` as UTC epoch seconds.
 
-    Accepts ISO 8601 text (no offset = UTC) and epoch seconds or milliseconds, as a number or text.
-    Raises ``ValueError`` for anything else.
+    Accepts ISO 8601 text (no offset = UTC) and epoch seconds (1e8 to 1e11) or milliseconds (1e11
+    to 1e14), as a number or text. Raises ``ValueError`` for anything else.
     """
     number: float | None = None
     try:
@@ -43,9 +47,9 @@ def parse_timestamp(value: Any) -> float:
             number = float(value)
         elif isinstance(value, str):
             text = value.strip()
-            # Compact ISO dates (20260102) are digits too: too ambiguous with epoch seconds.
-            if text.isdigit() and len(text) == 8:
-                raise ValueError("ambiguous")
+            # float() also reads underscores and non-ASCII digits.
+            if "_" in text or not text.isascii():
+                raise ValueError("not a plain number or ISO 8601")
             try:
                 number = float(text)
             except ValueError:
@@ -56,8 +60,10 @@ def parse_timestamp(value: Any) -> float:
                 return moment.timestamp()
     except (ValueError, OverflowError):
         number = None
-    if number is None or not math.isfinite(number):
-        raise ValueError("not a timestamp (use ISO 8601 or epoch seconds/milliseconds)")
+    if number is None or not _SECOND_FLOOR <= abs(number) < _MILLISECOND_CEILING:
+        raise ValueError(
+            "not a timestamp (use ISO 8601, or epoch seconds/milliseconds between 1e8 and 1e14)"
+        )
     return number / 1000.0 if abs(number) >= _MILLISECOND_FLOOR else number
 
 
@@ -83,6 +89,9 @@ def split_by_time(
     """
     if isinstance(embargo_days, bool) or not math.isfinite(embargo_days) or embargo_days < 0:
         raise ValueError("the embargo must be a finite number of days, 0 or more")
+
+    if val_count == 0 and test_count == 0:
+        raise ValueError("0 validation and 0 test rows; use a larger --val or --test")
 
     dated = []
     for number, row in enumerate(rows, start=1):
