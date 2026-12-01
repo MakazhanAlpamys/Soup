@@ -991,7 +991,7 @@ def render_markdown(result: ExportCheckResult) -> str:
     ])
     for row in result.rows:
         prompt_trunc = (row.prompt[:38] + "..") if len(row.prompt) > 40 else row.prompt
-        prompt_trunc = for_terminal(prompt_trunc).replace("|", r"\|")
+        prompt_trunc = for_terminal(prompt_trunc, single_line=True).replace("|", r"\|")
         first_div = (
             str(row.first_divergent_token)
             if row.first_divergent_token is not None
