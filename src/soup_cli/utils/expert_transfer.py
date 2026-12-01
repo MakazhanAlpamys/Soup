@@ -43,8 +43,6 @@ def _element_size(dtype: Any) -> int:
 
 def packing_layout(tensors: Mapping[str, Any]) -> Tuple[list, int]:
     """``layout_rows`` of real tensors, refusing anything but nonempty contiguous CPU memory."""
-    if not tensors:
-        raise ValueError("an expert transfer must be nonempty")
     for tensor in tensors.values():
         if tensor.device.type != "cpu" or not tensor.is_contiguous() or tensor.numel() == 0:
             raise ValueError("expert transfer requires nonempty contiguous CPU tensors")

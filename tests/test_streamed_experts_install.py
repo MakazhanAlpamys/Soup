@@ -144,3 +144,15 @@ def test_the_pool_switches_take_only_a_bool(name: str, bad: Any) -> None:
         _install_expert_streaming(
             [], "unused", object(), device="cpu", codes=None, **{name: bad}
         )
+
+
+def test_the_pool_refuses_a_cache_without_expert_layers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from soup_cli.utils import layer_shard
+
+    weights, _ = _tiny_deepseek_v3(tmp_path)
+    index = _shard(tmp_path, weights, expert_layout="per_expert")
+    monkeypatch.setattr(layer_shard, "expert_paths", lambda *_args, **_kwargs: {})
+    with pytest.raises(ValueError, match="per-expert cache has no expert layers"):
+        _build(tmp_path, index, weights, expert_pool=True)
