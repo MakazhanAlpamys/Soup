@@ -34,6 +34,7 @@ packs of gate and up (``triton/q8.py``: the one place where a LoRA gradient sees
 import torch
 import triton
 
+from .triton import int8fwd
 from .triton.head import head_forward, head_forward_streamed
 from .triton.int8 import dequant_sum, quant_rows
 from .triton.nf4 import launch_int8t
@@ -252,9 +253,14 @@ class DecoderLayer(torch.autograd.Function):
         q8 = uses_int8(layer, x.shape[0], step.int8)
         fused = q8 and _fused_forward(layer, lora)
         stash.release(keep=2 if layer.save_x else 1)  # the previous layer's gate and up
-        (w,) = layer.pack.dequant(4, 5)
-        gate = x @ w.t()
-        del w
+        # int8_backward: auto_forward runs both products on int8 tensor cores (int8forward.py)
+        qx = int8fwd.quant_input(layer, x) if q8 and step.int8.forward_enabled() else None
+        if qx is not None:
+            gate = int8fwd.product(layer, 4, qx)
+        else:
+            (w,) = layer.pack.dequant(4, 5)
+            gate = x @ w.t()
+            del w
         ad = lora.get("gate")
         if ad is not None:
             mids["gate"] = x @ ad.a16.t()
@@ -262,9 +268,13 @@ class DecoderLayer(torch.autograd.Function):
                 gate.addmm_(mids["gate"], ad.b16.t(), alpha=ad.scaling)
         if not q8:
             stash.save(layer.index, gate)
-        (w,) = layer.pack.dequant(5, 6)
-        up = x @ w.t()
-        del w
+        if qx is not None:
+            up = int8fwd.product(layer, 5, qx)
+        else:
+            (w,) = layer.pack.dequant(5, 6)
+            up = x @ w.t()
+            del w
+        del qx
         ad = lora.get("up")
         if ad is not None:
             mids["up"] = x @ ad.a16.t()

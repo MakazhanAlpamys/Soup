@@ -6079,11 +6079,11 @@ def _unsloth_flag_clause(training: "TrainingConfig") -> str:
 
 
 #: The tasks with a trainer on ``backend: mlx``: SFT through mlx-lm's tuner;
-#: DPO, ORPO, SimPO, KTO, GRPO and reward_model through Soup's own loops (``trainer/mlx_dpo.py``,
-#: ``trainer/mlx_orpo.py``, ``trainer/mlx_grpo.py``). Validators that defer
-#: to :meth:`SoupConfig._validate_mlx_task_support` read this, not ``"sft"``.
+#: DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model through Soup's own loops.
+#: Validators that defer to :meth:`SoupConfig._validate_mlx_task_support` read this,
+#: not ``"sft"``.
 MLX_TASKS: frozenset[str] = frozenset({
-    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "reward_model",
+    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model",
 })
 
 
@@ -6823,6 +6823,10 @@ class SoupConfig(BaseModel):
     def _validate_peft_variant_backend_and_quantization(self) -> "SoupConfig":
         """Keep advertised PEFT variants on paths that actually implement them."""
         lcfg = self.training.lora
+        if self.backend == "mlx" and self.task == "embedding":
+            from soup_cli.config.mlx_embedding import APPLIED_LORA, _audit
+
+            _audit(lcfg, "training.lora", APPLIED_LORA)
         variant = "vera" if lcfg.use_vera else ("dora" if lcfg.use_dora else lcfg.init_strategy)
         if variant == "random":
             return self
@@ -10023,11 +10027,12 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mlx_task_support(self) -> "SoupConfig":
-        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo and reward_model.
+        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo, embedding and reward_model.
 
-        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO and
-        reward_model through Soup's own loops in ``trainer/mlx_dpo.py`` / ``trainer/mlx_orpo.py`` /
-        ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` / ``trainer/mlx_grpo.py`` /
+        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO, embedding
+        and reward_model use Soup's own loops in ``trainer/mlx_dpo.py`` /
+        ``trainer/mlx_orpo.py`` / ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` /
+        ``trainer/mlx_grpo.py`` / ``trainer/mlx_embedding.py`` /
         ``trainer/mlx_reward_model.py``.
         Scalar preference aliases share their native task's scope restrictions.
         Every other task is refused here rather than at ``train()`` time.
@@ -10035,6 +10040,11 @@ class SoupConfig(BaseModel):
         if self.backend != "mlx":
             return self
         task = resolve_mlx_task(self.task, self.training.preference_loss)
+        if task == "embedding":
+            from soup_cli.config.mlx_embedding import validate_embedding_scope
+
+            validate_embedding_scope(self)
+            return self
         task_label = f"task={self.task!r}"
         if self.task == "preference":
             task_label += f" with preference_loss={self.training.preference_loss!r}"
@@ -10076,7 +10086,7 @@ class SoupConfig(BaseModel):
         if task in MLX_TASKS:
             return self
         raise ValueError(
-            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model; "
+            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model; "
             f"task='{self.task}' has "
             "no trainer on backend='mlx'."
             f" Use backend=transformers for task={self.task}."
@@ -10117,7 +10127,8 @@ class SoupConfig(BaseModel):
         SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model all build the adapter in
         ``MLXSFTTrainerWrapper._apply_lora`` from one scalar ``lora.r`` and
         ``lora.alpha``, so a config that set a pattern trained a uniform-rank adapter
-        without a word. Not part of
+        without a word. The native embedding trainer also uses scalar LoRA
+        and refuses patterns in its own scope validator. Not part of
         :meth:`_validate_peft_variant_backend_and_quantization`, which returns early
         for plain LoRA; defined after :meth:`_validate_mlx_task_support` (and the
         ``lora.r=0`` check) on purpose, so a task MLX cannot run, or a config with no
@@ -10504,11 +10515,11 @@ class SoupConfig(BaseModel):
                     "because MLX does not implement checkpoint rollback or recovery hints"
                 )
             if getattr(tcfg, "loss_watchdog", False) and (
-                self.task != "sft" or self.modality != "text"
+                self.task not in ("sft", "embedding") or self.modality != "text"
             ):
                 raise ValueError(
                     f"training.loss_watchdog is not supported for backend={self.backend!r} "
-                    "because the native watchdog supports only MLX text SFT"
+                    "because the native watchdog supports only MLX text SFT and embedding"
                 )
             if getattr(tcfg, "grad_accum_auto_tune", False):
                 raise ValueError(
@@ -10532,12 +10543,13 @@ class SoupConfig(BaseModel):
 
         if self.training.eval_steps is None:
             return self
-        if self.backend == "mlx" and self.task != "sft":
+        if self.backend == "mlx" and self.task not in ("sft", "embedding"):
             # #1990 honours it for MLX SFT. The native preference loops evaluate
             # once per epoch and do not read it yet.
             raise ValueError(
                 f"training.eval_steps is not supported for task={self.task!r} on "
-                "backend='mlx': only task='sft' honours it there (#1990); the MLX "
+                "backend='mlx': only task='sft' (#1990) and task='embedding' honour it there; "
+                "the MLX "
                 "preference loop evaluates once per epoch"
             )
         reason = EVAL_STEPS_UNSUPPORTED_TASKS.get(self.task)

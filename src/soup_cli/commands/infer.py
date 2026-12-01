@@ -161,8 +161,10 @@ def infer(
     ),
 ):
     """Run batch inference on a JSONL file of prompts."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
     from soup_cli.utils.mlx_reward import refuse_reward_artifact
 
+    refuse_embedding_cli(model, base)
     try:
         for reward_path in (model, base):
             if isinstance(reward_path, (str, Path)):
@@ -779,6 +781,11 @@ def _load_model(
     is_local: Optional[bool] = None,
 ) -> tuple:
     """Load a model and tokenizer (reuses diff.py pattern)."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from soup_cli.utils.gpu import resolve_inference_device_map_and_dtype

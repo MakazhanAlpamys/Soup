@@ -135,13 +135,15 @@ def test_frozen_base_trainable_head_lora_and_eval_state():
             assert not mx.array_equal(before[key], after[key]).item(), key
         else:
             assert mx.array_equal(before[key], after[key]).item(), key
-    state = [mx.array(v) for v in mx.random.state]
+    state_object = mx.random.state
+    state = [mx.array(v) for v in state_object]
     model.train()
     one = evaluate_pairs(model, pairs(), 2, 5)
     tail = evaluate_pairs(model, pairs(), 2, 2)
     for key in one:
         assert abs(one[key] - tail[key]) < 1e-6
     assert model.training
+    assert mx.random.state is state_object
     assert all(mx.array_equal(a, b).item() for a, b in zip(state, mx.random.state))
 
 
@@ -501,9 +503,15 @@ def test_save_preserves_rng_even_when_validating_previous_bundle(trained):
         k: v for k, v in manifest.items() if k not in ("files", "format_version", "artifact_type")
     }
     mx.random.seed(999)
-    before = [mx.array(v) for v in mx.random.state]
+    expected = mx.random.uniform(shape=(8,))
+    mx.eval(expected)
+    mx.random.seed(999)
+    state_object = mx.random.state
+    before = [mx.array(v) for v in state_object]
     publish_bundle(root, trainer.model, trainer.tokenizer, contract)
+    assert mx.random.state is state_object
     assert all(mx.array_equal(a, b).item() for a, b in zip(before, mx.random.state))
+    assert mx.array_equal(mx.random.uniform(shape=(8,)), expected).item()
 
 
 @pytest.mark.usefixtures("native_stack")
