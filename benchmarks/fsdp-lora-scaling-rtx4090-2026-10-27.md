@@ -1,6 +1,6 @@
 # FSDP2 LoRA scaling and adapter reload on RTX 3090 and RTX 4090
 
-**Verdict (2026-10-27): mixed.** The accepted FSDP2 cohorts passed the training checks and reloaded the saved adapters exactly. Two GPUs improved throughput in the conservative math BF16 cohort only.
+**Verdict (2026-10-27): mixed.** The accepted FSDP2 cohorts passed the training checks and reloaded the saved adapters exactly (the reload result is from an unpublished report). Two GPUs improved throughput in the conservative math BF16 cohort only.
 
 Measured by @kok-o.
 
@@ -23,7 +23,7 @@ Each campaign ran two matched fresh-process pairs, reversing the arm order. Each
 | RTX 4090, conservative math BF16 | 6932.1733 | 7584.7686 | 1.094140 | 0.547070 |
 | RTX 4090, deterministic native Flash BF16 | 8178.1305 | 8102.4617 | 0.990747 | 0.495374 |
 
-The two-rank audit recorded 247,286,720 local elements and 27 FSDP2 modules per rank, with 494,573,440 unique elements total. All 24 accepted fresh-process root/checkpoint reloads matched the 96 adapter tensors exactly, with zero observed eval-logit error.
+The two-rank audit recorded 247,286,720 local elements and 27 FSDP2 modules per rank, with 494,573,440 unique elements total. All 24 accepted fresh-process root/checkpoint reloads matched the 96 adapter tensors exactly, with zero observed eval-logit error. These audit and reload counts are from an unpublished report.
 
 For the first pair, rank 0 measured the following CUDA peaks.
 
