@@ -373,7 +373,7 @@ def load_prompts_file(path: str) -> list[str]:
     import json
 
     result: list[str] = []
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         for lineno, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
             if not line:

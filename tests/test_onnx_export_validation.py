@@ -39,6 +39,8 @@ def test_help_explains_validation_codes_and_the_tolerance_policy():
     assert "option conflicts also use 2" in text
     assert "1e-4" in text and "FP32 smoke check" in text
     assert "not a quality threshold" in text
+    assert "loads the source model on CPU in float32" in text
+    assert "4 bytes per parameter for weights alone" in text
 
 
 def _fake_exporter(monkeypatch, action=None):
@@ -153,6 +155,19 @@ def test_bad_validation_options_stop_before_export(tmp_path, monkeypatch, args, 
     assert f"ONNX validation input error: {message}" in _plain(result.output)
     exporter.assert_not_called()
     assert "ONNX Export Complete" not in result.output
+
+
+@pytest.mark.parametrize("suffix", [".json", ".JSON"])
+def test_json_prompt_file_is_refused_before_export(tmp_path, monkeypatch, suffix):
+    exporter = _fake_exporter(monkeypatch, action=AssertionError("unexpected export"))
+    prompts = tmp_path / f"prompts{suffix}"
+    prompts.write_text('["first", "second"]\n', encoding="utf-8")
+
+    result = _invoke(tmp_path, ["--validate-onnx", "--prompts", str(prompts)])
+
+    assert result.exit_code == 3, result.output
+    assert "--prompts does not support .json" in _plain(result.output)
+    exporter.assert_not_called()
 
 
 @pytest.mark.parametrize("flag", ["--verbose", "--no-install-deps"])
