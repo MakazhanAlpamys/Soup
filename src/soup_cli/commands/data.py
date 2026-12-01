@@ -18,6 +18,7 @@ from typing import Annotated, Any, Iterator, NoReturn, Optional
 import typer
 from rich.console import Console
 from rich.table import Table
+from rich.text import Text
 
 from soup_cli import __version__
 from soup_cli.commands._common import refuse_nan, refuse_output_over_input
@@ -124,8 +125,18 @@ def validate(
     result_json: Annotated[
         bool, typer.Option("--result-json", help="Emit a machine-readable result (preview)")
     ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Print one JSON validation report to stdout; messages go to stderr",
+        ),
+    ] = False,
 ):
     """Validate a dataset, returning exit 3 for input errors and 2 for unusable data."""
+    if as_json:
+        _validate_json_report(path, fmt, min_valid_fraction, result_json=result_json)
+        return
     if not result_json:
         outcome = _validate_data(path, fmt, min_valid_fraction, output=console, preview=False)
         if outcome.exit_code != EXIT_OK:
@@ -190,12 +201,33 @@ def validate(
         raise typer.Exit(outcome.exit_code)
 
 
+def _validate_json_report(
+    path: str, fmt: str, min_valid_fraction: float, *, result_json: bool,
+) -> None:
+    """``--json`` (#3194): one validation report on stdout, the same exit codes.
+
+    The human messages move to stderr so stdout holds the JSON object alone. The
+    report carries the totals the gate decided on, skipped rows included. Input
+    errors (exit 3) print no report, as ``soup data leakage --json`` does.
+    """
+    output = Console(stderr=True)
+    if result_json:
+        output.print("[red]--json and --result-json cannot be used together.[/]")
+        raise typer.Exit(EXIT_USAGE_ERROR)
+    outcome = _validate_data(path, fmt, min_valid_fraction, output=output, preview=False)
+    if outcome.report is not None:
+        typer.echo(json.dumps(outcome.report))
+    if outcome.exit_code != EXIT_OK:
+        raise typer.Exit(outcome.exit_code)
+
+
 @dataclass
 class _DataValidationOutcome:
     exit_code: int
     reason: ResultReason | None = None
     warnings: list[ResultReason] = field(default_factory=list)
     data: DataValidateResult | None = None
+    report: dict[str, Any] | None = None
 
 
 def _validate_data(
@@ -244,9 +276,13 @@ def _validate_data(
             ))
 
     load_issues = SkippedRows()
+    row_numbers: list[int] = []
     try:
         data = load_raw_data(
-            file_path, issues=load_issues, diagnostics=output if preview else None,
+            file_path, issues=load_issues,
+            # The shared console unless the caller moved the messages (stderr).
+            diagnostics=None if output is console else output,
+            row_numbers=row_numbers,
         )
     except (OSError, ValueError, ImportError, CsvError) as exc:
         if not preview:
@@ -284,7 +320,7 @@ def _validate_data(
                 fix="Supply the correct explicit format and check the file.",
             ), warnings=warnings)
 
-    result = validate_and_stats(data, expected_format=fmt)
+    result = validate_and_stats(data, expected_format=fmt, row_numbers=row_numbers or None)
     if preview and result["issues"] and (data or not skipped):
         warnings.append(ResultReason(
             code="soup.data.validation_warnings",
@@ -312,6 +348,9 @@ def _validate_data(
     total = result["total"] + skipped
     valid_fraction = valid / total if total else None
     output.print(f"\n[green]{valid}/{total} rows valid for {for_terminal(fmt)} format[/]")
+    # The --json report (#3194): the validator's statistics with the totals and
+    # the issue list used for the exit decision below.
+    report = {**result, "format": fmt, "total": total, "skipped_rows": skipped}
     payload = None
     if preview:
         payload = DataValidateResult(
@@ -325,7 +364,7 @@ def _validate_data(
             code="soup.data.no_usable_rows",
             message="No usable dataset rows remain.",
             fix="Supply usable rows in the selected format.",
-        ), warnings=warnings, data=payload)
+        ), warnings=warnings, data=payload, report=report)
 
     if valid_fraction is not None and valid_fraction < min_valid_fraction:
         output.print(
@@ -337,8 +376,8 @@ def _validate_data(
             message="The valid row fraction is below the requested minimum.",
             fix="Repair malformed rows and rerun validation.",
             details={"actual": valid_fraction, "minimum": min_valid_fraction},
-        ), warnings=warnings, data=payload)
-    return _DataValidationOutcome(EXIT_OK, warnings=warnings, data=payload)
+        ), warnings=warnings, data=payload, report=report)
+    return _DataValidationOutcome(EXIT_OK, warnings=warnings, data=payload, report=report)
 
 
 @app.command()
@@ -545,6 +584,23 @@ def _semantic_dedup(
     return report
 
 
+def _minhash_highest_threshold(lsh_class: Any, num_perm: int) -> Optional[float]:
+    """The highest threshold, in steps of 0.01, that ``lsh_class`` can band.
+
+    Probed against the installed datasketch rather than hard-coded, because
+    the limit comes from its band and row search (0.98 at 128 permutations
+    with datasketch 2.0). ``None`` when no step builds.
+    """
+    for hundredths in range(100, -1, -1):
+        candidate = hundredths / 100
+        try:
+            lsh_class(threshold=candidate, num_perm=num_perm)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
 @app.command()
 def dedup(
     path: str = typer.Argument(..., help="Path to dataset file"),
@@ -554,6 +610,9 @@ def dedup(
     ),
     threshold: float = typer.Option(
         0.8, "--threshold",
+        min=0.0,
+        max=1.0,
+        callback=refuse_nan,
         help="Similarity threshold (0.0-1.0): MinHash Jaccard by default, "
              "embedding cosine under --semantic.",
     ),
@@ -630,11 +689,31 @@ def dedup(
         )
         raise typer.Exit(1)
 
+    # MinHash LSH cannot build two or more bands for a threshold near 1.0
+    # (#3492). Build it before any row is hashed, and refuse such a value
+    # with the highest one the installed datasketch accepts.
+    num_perm = 128
+    try:
+        lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
+    except ValueError:
+        highest = _minhash_highest_threshold(MinHashLSH, num_perm)
+        accepted = (
+            f"; the highest it accepts (in steps of 0.01) is {highest:.2f}. "
+            f"Use {highest:.2f} or lower"
+            if highest is not None
+            else ". Use a lower value"
+        )
+        console.print(
+            f"--threshold {threshold} is too high for MinHash with {num_perm} "
+            f"permutations{accepted}, or --semantic --threshold 1.0 to remove "
+            "exact duplicates only.",
+            markup=False, highlight=False, emoji=False,
+        )
+        raise typer.Exit(1) from None
+
     console.print(f"[dim]Deduplicating {len(data)} rows (threshold={threshold})...[/]")
 
     # Build MinHash for each row
-    num_perm = 128
-    lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
     minhashes = []
 
     for idx, row in enumerate(data):
@@ -691,10 +770,15 @@ def filter_data(
     ),
     perplexity: float = typer.Option(
         None, "--perplexity", "--ppl",
+        min=0.0,
+        callback=refuse_nan,
         help="Max perplexity threshold (rows above this are removed)",
     ),
     coherence: float = typer.Option(
         None, "--coherence", "--min-coherence",
+        min=0.0,
+        max=1.0,
+        callback=refuse_nan,
         help="Min coherence threshold 0.0-1.0 (rows below this are removed)",
     ),
     perplexity_model: str = typer.Option(
@@ -733,15 +817,44 @@ def filter_data(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
+    # A null value counts as missing, so a field that is null in every row
+    # is refused too, before any scorer (or the perplexity model) loads.
+    if field and not any(row.get(field) is not None for row in data):
+        console.print(
+            f"--field {field!r} is absent from every row; "
+            "choose a field present in the dataset.",
+            markup=False, highlight=False, emoji=False,
+        )
+        raise typer.Exit(1)
+
     console.print(f"[dim]Scoring {len(data)} rows...[/]")
 
-    # Extract texts for scoring
+    # A row without --field (or with a null there) is not scored on its
+    # other fields: it is left out, counted, and named in a warning (#3437).
+    scored_idx = [
+        idx for idx, row in enumerate(data)
+        if not field or row.get(field) is not None
+    ]
+    missing = len(data) - len(scored_idx)
     texts = []
-    for row in data:
-        if field and field in row:
+    for idx in scored_idx:
+        row = data[idx]
+        if field:
             texts.append(str(row[field]))
         else:
             texts.append(" ".join(str(v) for v in row.values() if v))
+    if missing:
+        fate = "their scores are null" if score_only else "they are not in the output"
+        console.print(
+            f"{missing} of {len(data)} rows have no {field!r} and were not scored; {fate}.",
+            style="yellow", markup=False, highlight=False, emoji=False,
+        )
+
+    def _by_row(scores: list[float]) -> list[Optional[float]]:
+        out: list[Optional[float]] = [None] * len(data)
+        for idx, score in zip(scored_idx, scores):
+            out[idx] = score
+        return out
 
     # Compute coherence scores (lightweight, always computed)
     from soup_cli.utils.quality import compute_coherence_score
@@ -765,14 +878,18 @@ def filter_data(
             )
             raise typer.Exit(1) from None
 
+    coherence_by_row = _by_row(coherence_scores)
+    perplexity_by_row = None if perplexity_scores is None else _by_row(perplexity_scores)
+
     if score_only:
         # Add scores to each row and write output
         scored_data = []
         for idx, row in enumerate(data):
             scored_row = dict(row)
-            scored_row["_coherence_score"] = coherence_scores[idx]
-            if perplexity_scores is not None:
-                scored_row["_perplexity_score"] = round(perplexity_scores[idx], 2)
+            scored_row["_coherence_score"] = coherence_by_row[idx]
+            if perplexity_by_row is not None:
+                ppl = perplexity_by_row[idx]
+                scored_row["_perplexity_score"] = None if ppl is None else round(ppl, 2)
             scored_data.append(scored_row)
 
         if output is None:
@@ -794,11 +911,13 @@ def filter_data(
     kept = []
     removed = []
     for idx, row in enumerate(data):
-        remove = False
-        if perplexity is not None and perplexity_scores is not None:
-            if perplexity_scores[idx] > perplexity:
+        remove = coherence_by_row[idx] is None  # not scored: no --field value
+        if perplexity is not None and perplexity_by_row is not None:
+            ppl = perplexity_by_row[idx]
+            if ppl is not None and ppl > perplexity:
                 remove = True
-        if coherence is not None and coherence_scores[idx] < coherence:
+        coh = coherence_by_row[idx]
+        if coherence is not None and coh is not None and coh < coherence:
             remove = True
 
         if remove:
@@ -816,15 +935,20 @@ def filter_data(
         raise typer.Exit(1)
     _write_jsonl(out_path, kept)
 
+    unscored = ""
+    if missing:
+        verb = "has" if missing == 1 else "have"
+        unscored = f"; {missing} {verb} no {for_terminal(repr(field))}"
     console.print(
         f"[green]Filter complete:[/] {len(data)} -> {len(kept)} rows "
-        f"([red]-{len(removed)}[/] removed)\n"
+        f"([red]-{len(removed)}[/] removed{unscored})\n"
         f"Output: [bold]{for_terminal(out_path)}[/]"
     )
-    if perplexity is not None and perplexity_scores is not None:
+    # Averages are over the scored rows only.
+    if perplexity is not None and perplexity_scores:
         avg_ppl = sum(perplexity_scores) / len(perplexity_scores)
         console.print(f"Avg perplexity: [bold]{avg_ppl:.1f}[/] (threshold: {perplexity})")
-    if coherence is not None:
+    if coherence is not None and coherence_scores:
         avg_coh = sum(coherence_scores) / len(coherence_scores)
         console.print(f"Avg coherence:  [bold]{avg_coh:.3f}[/] (threshold: {coherence})")
 
@@ -1137,6 +1261,13 @@ def sample_data(
             console.print("[red]--pct must be a finite number in (0, 100].[/]")
             raise typer.Exit(1)
 
+    # Both sizes given: --pct used to win and --n was dropped silently (#3436).
+    if num is not None and pct is not None:
+        console.print(
+            "[red]Cannot use --n (count) and --pct (percentage) together. Pick one.[/]"
+        )
+        raise typer.Exit(1)
+
     if strategy not in ("random", "diverse", "hard"):
         console.print(
             f"[red]Unknown strategy: {for_terminal(strategy)}[/]\n"
@@ -1231,6 +1362,20 @@ def split_data(
         None, "--num-clusters",
         help="Number of semantic clusters to use for semantic stratified splitting (default: 5)",
     ),
+    by_time: Optional[str] = typer.Option(
+        None, "--by-time", metavar="FIELD",
+        help=(
+            "Split by this timestamp field: the oldest rows train, the newest rows test. "
+            "Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or "
+            "milliseconds; years, compact dates and date-times (20260102, 20260102120000), "
+            "microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is "
+            "read as seconds"
+        ),
+    ),
+    embargo_days: Optional[float] = typer.Option(
+        None, "--embargo-days", metavar="DAYS",
+        help="With --by-time, drop rows closer than this to the first row of the next split",
+    ),
 ):
     """Split dataset into train/val/test files."""
     file_path = Path(path)
@@ -1259,6 +1404,22 @@ def split_data(
 
     if stratify and stratify_semantic:
         console.print("[red]Cannot use --stratify and --stratify-semantic together. Pick one.[/]")
+        raise typer.Exit(1)
+
+    if by_time is not None:
+        if not by_time.strip():
+            console.print("[red]--by-time needs a field name.[/]")
+            raise typer.Exit(1)
+        for option, given in (
+            ("--stratify", bool(stratify)),
+            ("--stratify-semantic", stratify_semantic),
+            ("--seed", seed is not None),
+        ):
+            if given:
+                console.print(f"[red]--by-time cannot be used with {option}.[/]")
+                raise typer.Exit(1)
+    elif embargo_days is not None:
+        console.print("[red]--embargo-days needs --by-time.[/]")
         raise typer.Exit(1)
 
     if num_clusters is not None and num_clusters <= 0:
@@ -1307,7 +1468,18 @@ def split_data(
                 )
 
     # Perform split
-    if stratify:
+    embargoed = 0
+    if by_time is not None:
+        from soup_cli.utils.time_split import split_by_time
+
+        try:
+            split = split_by_time(data, val_count, test_count, by_time, embargo_days or 0.0)
+        except ValueError as exc:
+            console.print(f"[red]{for_terminal(exc)}[/]")
+            raise typer.Exit(1) from exc
+        train_data, val_data, test_data = split.train, split.val, split.test
+        embargoed = split.embargoed
+    elif stratify:
         train_data, val_data, test_data = _stratified_split(
             data, val_count, test_count, stratify, seed=seed,
         )
@@ -1344,7 +1516,22 @@ def split_data(
         _write_jsonl(test_path, test_data)
         output_msg += f"\n  Test:  {len(test_data)} -> [bold]{for_terminal(test_path)}[/]"
 
+    if embargoed:
+        output_msg += f"\n  Embargo: {embargoed} rows dropped"
+
     console.print(output_msg)
+
+    # A split file this run did not write may be left from an earlier run,
+    # and its rows can now be in the train file. Name it; never delete it.
+    for split_rows, suffix in ((val_data, "val"), (test_data, "test")):
+        leftover = parent / f"{stem}_{suffix}.jsonl"
+        if not split_rows and leftover.exists():
+            console.print(
+                f"[yellow]Warning: {for_terminal(leftover)} is from an earlier run "
+                "and was not updated by this one; it may hold rows that are now in "
+                f"{for_terminal(train_path)}. Move or delete it before using it as "
+                "a held-out set.[/]"
+            )
 
 
 def _random_split(
@@ -1637,6 +1824,16 @@ def _format_count(count: int) -> str:
 # HuggingFace Dataset Hub CLI commands
 # ---------------------------------------------------------------------------
 
+# In search / preview / download / register / unregister / registry / push,
+# queries, dataset ids, splits, formats, names, paths, Hub metadata and error
+# text come from outside the program, so every line that carries them is
+# printed as ``Text``: shown as typed, never read as markup or ``:name:``
+# emoji, control characters removed (#2489).
+
+
+def _refuse(message: object) -> None:
+    console.print(terminal_text(message, "red"))
+
 
 @app.command(name="search")
 def search_datasets(
@@ -1650,10 +1847,8 @@ def search_datasets(
     """Search HuggingFace Hub for datasets."""
     valid_sorts = {"downloads", "likes", "lastModified", "trending", "createdAt"}
     if sort not in valid_sorts:
-        console.print(
-            f"[red]Invalid sort: {for_terminal(sort)}[/]\n"
-            f"Valid options: {', '.join(sorted(valid_sorts))}"
-        )
+        _refuse(f"Invalid sort: {sort}")
+        console.print(f"Valid options: {', '.join(sorted(valid_sorts))}")
         raise typer.Exit(1)
 
     try:
@@ -1665,33 +1860,32 @@ def search_datasets(
         )
         raise typer.Exit(1)
     except Exception as exc:
-        console.print(f"[red]Search failed: {for_terminal(exc)}[/]")
+        _refuse(f"Search failed: {exc}")
         raise typer.Exit(1)
 
     if not datasets:
-        console.print(f"[yellow]No datasets found for '{for_terminal(query)}'.[/]")
+        console.print(terminal_text(f"No datasets found for '{query}'.", "yellow"))
         return
 
-    table = Table(title=f"HuggingFace Datasets: '{for_terminal(query)}'")
+    # A Text title does not pick up the table.title style on its own.
+    table = Table(title=terminal_text(f"HuggingFace Datasets: '{query}'", "table.title"))
     table.add_column("Dataset", style="bold cyan", max_width=45)
     table.add_column("Downloads", justify="right")
     table.add_column("Likes", justify="right")
     table.add_column("Tags", max_width=30)
 
-    # HF-hub metadata (ids, tags) is attacker-authored — escape before it
-    # reaches a Rich table (MarkupError crash / phishing-link injection).
-    from rich.markup import escape as _escape
-
+    # HF-hub metadata (ids, tags) is attacker-authored — cells are Text, so it
+    # is never read as markup (MarkupError crash / phishing-link injection).
     for ds_item in datasets[:limit]:
         ds_tags = getattr(ds_item, "tags", []) or []
         tag_str = ", ".join(str(t) for t in ds_tags[:5])
         if len(ds_tags) > 5:
             tag_str += "..."
         table.add_row(
-            _escape(str(ds_item.id)),
+            terminal_text(ds_item.id),
             _format_count(getattr(ds_item, "downloads", 0) or 0),
             _format_count(getattr(ds_item, "likes", 0) or 0),
-            _escape(tag_str),
+            terminal_text(tag_str),
         )
 
     console.print(table)
@@ -1708,7 +1902,7 @@ def preview_dataset(
     try:
         info = _hf_dataset_info(dataset_id)
     except ValueError as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        _refuse(exc)
         raise typer.Exit(1)
     except ImportError:
         console.print(
@@ -1718,36 +1912,33 @@ def preview_dataset(
         raise typer.Exit(1)
 
     # HF-hub metadata (id, description, tags, feature/split names) is
-    # attacker-authored — escape before it reaches a Rich table.
-    from rich.markup import escape as _escape
-
-    table = Table(title=f"Dataset: {_escape(str(info['id']))}")
+    # attacker-authored — it reaches the table only as Text.
+    table = Table(title=terminal_text(f"Dataset: {info['id']}", "table.title"))
     table.add_column("Field", style="bold")
     table.add_column("Value", max_width=80)
 
-    table.add_row("ID", _escape(str(info["id"])))
+    table.add_row("ID", terminal_text(info["id"]))
     desc = info["description"]
     if len(desc) > 200:
         desc = desc[:200] + "..."
-    table.add_row("Description", _escape(desc) if desc else "[dim]No description[/]")
+    table.add_row("Description", terminal_text(desc) if desc else "[dim]No description[/]")
     table.add_row("Downloads", _format_count(info["downloads"]))
     table.add_row("Likes", _format_count(info["likes"]))
     table.add_row("Size", _format_size_bytes(info["size_bytes"]))
 
     if info["splits"]:
         splits_str = ", ".join(
-            f"{_escape(str(name))} ({_format_count(count)})"
-            for name, count in info["splits"].items()
+            f"{name} ({_format_count(count)})" for name, count in info["splits"].items()
         )
-        table.add_row("Splits", splits_str)
+        table.add_row("Splits", terminal_text(splits_str))
     else:
         table.add_row("Splits", "[dim]Not available (use streaming to explore)[/]")
 
     if info["features"]:
-        table.add_row("Features", ", ".join(_escape(str(f)) for f in info["features"]))
+        table.add_row("Features", terminal_text(", ".join(str(f) for f in info["features"])))
 
     if info["tags"]:
-        table.add_row("Tags", ", ".join(_escape(str(t)) for t in info["tags"][:10]))
+        table.add_row("Tags", terminal_text(", ".join(str(t) for t in info["tags"][:10])))
 
     console.print(table)
 
@@ -1800,7 +1991,7 @@ def download_dataset(
     try:
         hub_canonical = validate_hub_name(hub)
     except (TypeError, ValueError) as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        _refuse(exc)
         raise typer.Exit(code=2) from exc
     # v0.53.10 #153 — non-HF hub live dataset download. ModelScope uses
     # the ``MsDataset`` API (different shape from snapshot_download), so
@@ -1823,11 +2014,12 @@ def download_dataset(
                 _ms_ds = MsDataset.load(  # noqa: F841 — touched for side effect
                     dataset_id, split=split
                 )
-                console.print(
-                    f"[dim]ModelScope dataset {for_terminal(dataset_id)} loaded; "
+                console.print(terminal_text(
+                    f"ModelScope dataset {dataset_id} loaded; "
                     "use soup_cli.utils.hubs.download_repo for raw "
-                    "snapshot download.[/]"
-                )
+                    "snapshot download.",
+                    "dim",
+                ))
             else:  # modelers
                 try:
                     out_dir = _download_repo(
@@ -1839,14 +2031,13 @@ def download_dataset(
                         repo_type="dataset",
                     )
                 except ImportError as exc:
-                    console.print(f"[red]{for_terminal(exc)}[/]")
+                    _refuse(exc)
                     raise typer.Exit(1) from exc
-                console.print(
-                    f"[green]Downloaded {for_terminal(dataset_id)} "
-                    f"from {for_terminal(hub_canonical)} → {for_terminal(out_dir)}[/]"
-                )
+                console.print(terminal_text(
+                    f"Downloaded {dataset_id} from {hub_canonical} → {out_dir}", "green"
+                ))
         except (TypeError, ValueError) as exc:
-            console.print(f"[red]{for_terminal(exc)}[/]")
+            _refuse(exc)
             raise typer.Exit(2) from exc
         return
     max_download_samples = 1_000_000
@@ -1901,10 +2092,7 @@ def download_dataset(
             title="Remote Code Warning",
             border_style="yellow",
         ))
-    console.print(
-        f"[dim]Downloading {for_terminal(dataset_id)} "
-        f"(split={for_terminal(split)})...[/]"
-    )
+    console.print(terminal_text(f"Downloading {dataset_id} (split={split})...", "dim"))
 
     try:
         data = _hf_download_dataset(
@@ -1912,7 +2100,7 @@ def download_dataset(
             trust_remote_code=trust_remote_code,
         )
     except ValueError as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        _refuse(exc)
         raise typer.Exit(1)
     except ImportError:
         console.print(
@@ -1935,10 +2123,8 @@ def download_dataset(
         )
 
         if fmt not in CONVERTIBLE_FORMATS:
-            console.print(
-                f"[red]Invalid format: {for_terminal(fmt)}[/]\n"
-                f"Supported: {', '.join(CONVERTIBLE_FORMATS)}"
-            )
+            _refuse(f"Invalid format: {fmt}")
+            console.print(f"Supported: {', '.join(CONVERTIBLE_FORMATS)}")
             raise typer.Exit(1)
 
         try:
@@ -1963,24 +2149,24 @@ def download_dataset(
                 raise typer.Exit(1)
             left_out = len(data) - len(converted)
             data = converted
+            # fmt is one of CONVERTIBLE_FORMATS here.
             console.print(
-                f"[dim]Converted {len(data)} rows to {for_terminal(fmt)} format.[/]"
+                terminal_text(f"Converted {len(data)} rows to {fmt} format.", "dim")
             )
             if left_out:
-                console.print(
-                    f"[yellow]{left_out} rows were left out because they do "
-                    f"not convert to {for_terminal(fmt)}.[/]"
-                )
+                console.print(terminal_text(
+                    f"{left_out} rows were left out because they do "
+                    f"not convert to {fmt}.",
+                    "yellow",
+                ))
 
     # Apply samples limit if data came from non-streaming path
     if samples is not None and len(data) > samples:
         data = data[:samples]
 
     _write_jsonl(out_path, data)
-    console.print(
-        f"[green]Downloaded {len(data)} rows.[/]\n"
-        f"Output: [bold]{for_terminal(out_path)}[/]"
-    )
+    console.print(f"[green]Downloaded {len(data)} rows.[/]")
+    console.print(Text.assemble("Output: ", terminal_text(out_path, "bold")))
 
 
 # ---------------------------------------------------------------------------
@@ -2265,10 +2451,13 @@ def register_data(
         help="Dataset format: alpaca, sharegpt, chatml, dpo, kto, auto",
     ),
 ):
-    """Register a local dataset by name for use in soup.yaml.
+    """Record a local dataset under a name in ~/.soup/datasets.json (listed by
+    'soup data registry'); data.train in soup.yaml takes the file path, not
+    the registered name.
 
     Accepts both ``--name X --path Y`` and positional ``X Y``.
     """
+    from soup_cli.data.formats import VALID_FORMATS
     from soup_cli.utils.registry import register_dataset
 
     # Resolve positional vs option, with conflict detection
@@ -2299,20 +2488,36 @@ def register_data(
         )
         raise typer.Exit(1)
     resolved = Path(_os.path.realpath(final_path))
+    if not resolved.is_file():
+        console.print(
+            Text.assemble("Dataset file not found: ", terminal_text(final_path), style="red")
+        )
+        raise typer.Exit(1)
+    if fmt != "auto" and fmt not in VALID_FORMATS:
+        supported = ", ".join(sorted(VALID_FORMATS))
+        console.print(
+            Text.assemble(
+                "Unknown format '",
+                terminal_text(fmt),
+                f"'. Use 'auto' or one of: {supported}.",
+                style="red",
+            )
+        )
+        raise typer.Exit(1)
 
     registry_path = _get_registry_path()
 
     try:
         register_dataset(final_name, str(resolved), fmt, registry_path=registry_path)
     except ValueError as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        _refuse(exc)
         raise typer.Exit(1)
 
-    console.print(
-        f"[green]Registered dataset '[bold]{for_terminal(final_name)}[/bold]'[/]\n"
-        f"  Path: {for_terminal(final_path)}\n"
-        f"  Format: {for_terminal(fmt)}"
-    )
+    console.print(Text.assemble(
+        "Registered dataset '", terminal_text(final_name, "bold"), "'", style="green"
+    ))
+    console.print(Text.assemble("  Path: ", terminal_text(final_path)))
+    console.print(Text.assemble("  Format: ", terminal_text(fmt)))
 
 
 @app.command(name="unregister")
@@ -2345,9 +2550,11 @@ def unregister_data(
     removed = unregister_dataset(final_name, registry_path=registry_path)
 
     if removed:
-        console.print(f"[green]Removed dataset '{for_terminal(final_name)}' from registry.[/]")
+        console.print(
+            terminal_text(f"Removed dataset '{final_name}' from registry.", "green")
+        )
     else:
-        console.print(f"[red]Dataset '{for_terminal(final_name)}' not found in registry.[/]")
+        _refuse(f"Dataset '{final_name}' not found in registry.")
         raise typer.Exit(1)
 
 
@@ -2468,7 +2675,7 @@ def from_traces_cmd(
         trace_iter = parse_soup_serve(str(logs_path))
     else:
         if logs_path.is_file():
-            with logs_path.open("r", encoding="utf-8") as fh:
+            with logs_path.open("r", encoding="utf-8-sig") as fh:
                 for line_no, line in enumerate(fh, start=1):
                     if line_no > max_trace_lines:
                         console.print(
@@ -2669,13 +2876,11 @@ def list_registry():
     table.add_column("Path")
     table.add_column("Format")
 
-    from rich.markup import escape
-
     for ds_name, ds_info in sorted(registry.items()):
         table.add_row(
-            escape(ds_name),
-            escape(ds_info.get("path", "")),
-            escape(ds_info.get("format", "")),
+            terminal_text(ds_name),
+            terminal_text(ds_info.get("path", "")),
+            terminal_text(ds_info.get("format", "")),
         )
 
     console.print(table)
@@ -2726,15 +2931,15 @@ def push_dataset_cmd(
     try:
         hub_canonical = validate_hub_name(hub)
     except (TypeError, ValueError) as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        _refuse(exc)
         raise typer.Exit(2) from exc
 
     file_path = Path(input_path)
     if not file_path.exists():
-        console.print(f"[red]Dataset file not found: {for_terminal(file_path)}[/]")
+        _refuse(f"Dataset file not found: {file_path}")
         raise typer.Exit(1)
     if not file_path.is_file():
-        console.print(f"[red]Expected a file, got a directory: {for_terminal(file_path)}[/]")
+        _refuse(f"Expected a file, got a directory: {file_path}")
         raise typer.Exit(1)
     if not is_under_cwd(file_path):
         console.print(
@@ -2745,10 +2950,12 @@ def push_dataset_cmd(
     try:
         validate_repo_id(hf_dataset)
     except ValueError as exc:
-        console.print(
-            f"[red]Invalid --{for_terminal(hub_canonical)}-dataset repo id:[/] "
-            f"{for_terminal(exc)}"
-        )
+        # hub_canonical is one of SUPPORTED_HUBS here.
+        console.print(Text.assemble(
+            terminal_text(f"Invalid --{hub_canonical}-dataset repo id:", "red"),
+            " ",
+            terminal_text(exc),
+        ))
         raise typer.Exit(1) from exc
 
     # v0.71.5 #157 — non-HF hubs route through the shared upload_repo adapter.
@@ -2771,13 +2978,13 @@ def push_dataset_cmd(
     try:
         endpoint = resolve_endpoint()
     except ValueError as exc:
-        console.print(f"[red]HF_ENDPOINT invalid:[/] {for_terminal(exc)}")
+        console.print(Text.assemble(("HF_ENDPOINT invalid:", "red"), " ", terminal_text(exc)))
         raise typer.Exit(1) from exc
 
     try:
         api = get_hf_api(token=token, endpoint=endpoint)
     except ImportError as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        _refuse(exc)
         raise typer.Exit(1) from exc
 
     # Sanitise commit message to a single short line — prevents multi-line
@@ -2796,12 +3003,19 @@ def push_dataset_cmd(
             commit_message=safe_commit,
         )
     except Exception as exc:
-        console.print(f"[red]Upload failed:[/] {for_terminal(exc)}")
+        _print_upload_failed(exc)
         raise typer.Exit(1) from exc
 
-    console.print(
-        f"[green]Uploaded to[/] https://huggingface.co/datasets/{for_terminal(hf_dataset)}"
-    )
+    # hf_dataset passed validate_repo_id: [A-Za-z0-9._-] and at most one '/'.
+    console.print(Text.assemble(
+        ("Uploaded to", "green"),
+        " ",
+        terminal_text(f"https://huggingface.co/datasets/{hf_dataset}"),
+    ))
+
+
+def _print_upload_failed(exc: Exception) -> None:
+    console.print(Text.assemble(("Upload failed:", "red"), " ", terminal_text(exc)))
 
 
 def _push_dataset_non_hf(
@@ -2815,8 +3029,6 @@ def _push_dataset_non_hf(
     """
     import shutil
     import tempfile
-
-    from rich.markup import escape
 
     from soup_cli.utils.hubs import upload_repo
 
@@ -2834,21 +3046,25 @@ def _push_dataset_non_hf(
                 repo_type="dataset",
             )
         except ImportError as exc:
-            console.print(f"[red]{for_terminal(exc)}[/]")
+            _refuse(exc)
             raise typer.Exit(1) from exc
         except (TypeError, ValueError) as exc:
-            console.print(f"[red]Upload failed:[/] {for_terminal(exc)}")
+            _print_upload_failed(exc)
             raise typer.Exit(1) from exc
         except Exception as exc:  # noqa: BLE001 — surface SDK errors generically
-            console.print(f"[red]Upload failed:[/] {for_terminal(exc)}")
+            _print_upload_failed(exc)
             raise typer.Exit(1) from exc
     finally:
         shutil.rmtree(staging, ignore_errors=True)
 
-    console.print(
-        f"[green]Uploaded[/] {escape(file_path.name)} to {escape(hub)} "
-        f"dataset [bold]{escape(repo_id)}[/]"
-    )
+    # hub is one of SUPPORTED_HUBS and repo_id passed validate_repo_id.
+    console.print(Text.assemble(
+        ("Uploaded", "green"),
+        " ",
+        terminal_text(file_path.name),
+        terminal_text(f" to {hub} dataset "),
+        terminal_text(repo_id, "bold"),
+    ))
 
 
 # --- v0.42.0 Part C / F: AOT preprocess + document ingestion ---------------
@@ -2868,7 +3084,7 @@ def _cache_key_dataset_path(cfg) -> str:
     return preprocess_dataset_key_input(cfg.data)
 
 
-def _refuse_row(idx: int, row, reason: str) -> NoReturn:
+def _refuse_row(idx: int, row, reason: str, *, split: str = "Train") -> NoReturn:
     """Stop ``soup data preprocess`` on a chat row it cannot tokenize (#1180).
 
     Numbers the row from 1, as the live SFT path does (``trainer/sft.py``), among
@@ -2888,7 +3104,8 @@ def _refuse_row(idx: int, row, reason: str) -> NoReturn:
         # A pretrain row has raw text, not messages.
         label, preview = "text", f"{text[:60]!r}"
     console.print(
-        f"[red]Train row {idx + 1} cannot be tokenized:[/] {for_terminal(reason)}"
+        f"[red]{for_terminal(split)} row {idx + 1} cannot be tokenized:[/] "
+        f"{for_terminal(reason)}"
         + (f"\n  {label}: {for_terminal(preview)}" if preview else "")
     )
     console.print(
@@ -2991,14 +3208,22 @@ def _publish_preprocess_cache(
     import shutil
     import tempfile
 
-    from datasets import load_from_disk
+    from datasets import DatasetDict, load_from_disk
 
     from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
 
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".tmp_" + target.name + ".", dir=target.parent))
     try:
-        dataset.save_to_disk(str(staging))
+        if isinstance(dataset, DatasetDict) and any(
+            len(split_ds) == 0 for split_ds in dataset.values()
+        ):
+            empty_shards = {
+                name: 1 for name, split_ds in dataset.items() if len(split_ds) == 0
+            }
+            dataset.save_to_disk(str(staging), num_shards=empty_shards)
+        else:
+            dataset.save_to_disk(str(staging))
         metadata_path = staging / "metadata.json"
         with open(metadata_path, "w", encoding="utf-8") as handle:
             json.dump(metadata, handle, indent=2)
@@ -3007,7 +3232,20 @@ def _publish_preprocess_cache(
                 raise ValueError("preprocess staged metadata does not match")
         # No validation mmap may outlive this check: Windows must be able to move the shards.
         validated = load_from_disk(str(staging), keep_in_memory=True)
-        if len(validated) != metadata["row_count"] or validated.features != dataset.features:
+        if isinstance(dataset, DatasetDict):
+            if (
+                not isinstance(validated, DatasetDict)
+                or set(validated.keys()) != set(dataset.keys())
+                or "train" not in validated
+                or len(validated["train"]) != metadata["row_count"]
+                or any(
+                    len(validated[split]) != len(dataset[split])
+                    or validated[split].features != dataset[split].features
+                    for split in dataset
+                )
+            ):
+                raise ValueError("preprocess staged Arrow does not match")
+        elif len(validated) != metadata["row_count"] or validated.features != dataset.features:
             raise ValueError("preprocess staged Arrow does not match")
         del validated
 
@@ -3146,7 +3384,7 @@ def preprocess_dataset(
         )
         raise typer.Exit(1) from None
     try:
-        from datasets import Dataset
+        from datasets import Dataset, DatasetDict
     except ImportError:
         console.print(
             "[red]datasets not installed.[/] Run: pip install datasets"
@@ -3177,7 +3415,11 @@ def preprocess_dataset(
     # post-processor prepends, so the chat path can keep only the template's own.
     bos_added_by_post_processor = None
     if not is_pretrain:
-        from soup_cli.data.loss_mask import post_processor_leading_bos_count
+        from soup_cli.data.loss_mask import (
+            append_training_eos,
+            post_processor_leading_bos_count,
+            strip_post_processor_leading_bos,
+        )
 
         bos_added_by_post_processor = post_processor_leading_bos_count(tokenizer)
 
@@ -3191,122 +3433,107 @@ def preprocess_dataset(
         )
         raise typer.Exit(1)
 
-    rendered_rows: list[dict] = []
-    for idx, row in enumerate(raw_rows):
-        if idx >= max_preprocess_rows:
-            console.print(
-                f"[yellow]Reached row cap {max_preprocess_rows}, truncating.[/]"
-            )
-            break
-        if is_pretrain:
-            # Pretrain uses raw text.
-            text = ""
-            if isinstance(row, dict):
-                text = row.get("text") or row.get("content") or ""
-            if not isinstance(text, str):
-                continue
-            if not text:
-                continue
-        else:
-            # #1180: a chat row that cannot be rendered stops the command, as the
-            # live training path stops on it. Skipping it wrote a smaller dataset
-            # than the one configured, exited 0, and the cached run trained on it.
-            messages = row.get("messages") if isinstance(row, dict) else None
-            if not messages:
-                _refuse_row(idx, row, "it has no messages")
-            try:
-                text = tokenizer.apply_chat_template(
-                    messages, tokenize=False, add_generation_prompt=False
+    def _tokenize_split(split_rows: list, *, split_label: str) -> list[dict]:
+        tokenized: list[dict] = []
+        for idx, row in enumerate(split_rows):
+            if idx >= max_preprocess_rows:
+                console.print(
+                    f"[yellow]Reached row cap {max_preprocess_rows}, truncating.[/]"
                 )
-            except Exception as exc:  # noqa: BLE001 — tokenizer template errors vary
-                _refuse_row(idx, row, f"{type(exc).__name__}: {exc}")
-            if not isinstance(text, str) or not text:
-                _refuse_row(idx, row, "the chat template rendered it as empty text")
-        try:
-            tokens = tokenizer(
-                text,
-                max_length=max_length,
-                truncation=True,
-                padding=False,
-                return_attention_mask=True,
-                # Tokenise exactly as ``main`` (add_special_tokens defaults to
-                # True). This keeps ``main``'s truncation reservation — a
-                # truncated row still ends on the post-processor's EOS — and the
-                # post-processor BOS/EOS. #785 removed the one doubled leading BOS
-                # here; #791 then applies TRL's training EOS rule below, both only
-                # for the chat path.
-            )
-        except Exception as exc:  # noqa: BLE001 — tokenizer errors vary
-            # Pretrain too (#1182 review, round 3): live pretraining stops on a row
-            # the tokenizer rejects -- TRL's map has no per-row skip -- so skipping
-            # it here cached fewer rows than the live run trains on.
-            _refuse_row(idx, row, f"{type(exc).__name__}: {exc}")
-        input_ids = tokens["input_ids"]
-        attention_mask = tokens.get("attention_mask", [1] * len(input_ids))
-        if not is_pretrain:
-            # #785/#788/#876: add_special_tokens=True prepends the post-processor's
-            # BOS, which the live path (add_special_tokens=False) never trains on.
-            # Keep only the BOS the template itself renders: one for a
-            # ``{{ bos_token }}`` template (#785's doubled case), zero for a
-            # ``data.chat_template`` preset (#876). Pretrain feeds raw document
-            # text with no template, so it keeps ``main``'s encoding untouched.
-            from soup_cli.data.loss_mask import (
-                append_training_eos,
-                strip_post_processor_leading_bos,
-            )
-
-            # Decide "was this row truncated" BEFORE removing a BOS. Afterwards a
-            # row cut to the budget reads as one token short of it, and the EOS
-            # check below would hand it a stop token the live path (append, then
-            # truncate) does not have. Only the exact-fit length is ambiguous, so
-            # only that row is re-measured without truncation.
-            truncated = False
-            if len(input_ids) >= max_length:
+                break
+            if is_pretrain:
+                # Pretrain uses raw text.
+                text = ""
+                if isinstance(row, dict):
+                    text = row.get("text") or row.get("content") or ""
+                if not isinstance(text, str):
+                    continue
+                if not text:
+                    continue
+            else:
+                # #1180: a chat row that cannot be rendered stops the command, as
+                # the live training path stops on it. Skipping it wrote a smaller
+                # dataset than configured, exited 0, and cached runs trained on it.
+                messages = row.get("messages") if isinstance(row, dict) else None
+                if not messages:
+                    _refuse_row(idx, row, "it has no messages", split=split_label)
                 try:
-                    full = tokenizer(text, truncation=False, verbose=False)
-                    truncated = len(full["input_ids"]) > max_length
-                except Exception:  # noqa: BLE001 — tokenizer errors vary
-                    truncated = True
-            input_ids, attention_mask = strip_post_processor_leading_bos(
-                tokenizer, input_ids, attention_mask, bos_added_by_post_processor
+                    text = tokenizer.apply_chat_template(
+                        messages, tokenize=False, add_generation_prompt=False
+                    )
+                except Exception as exc:  # noqa: BLE001 — tokenizer template errors vary
+                    _refuse_row(
+                        idx, row, f"{type(exc).__name__}: {exc}", split=split_label
+                    )
+                if not isinstance(text, str) or not text:
+                    _refuse_row(
+                        idx,
+                        row,
+                        "the chat template rendered it as empty text",
+                        split=split_label,
+                    )
+            try:
+                tokens = tokenizer(
+                    text,
+                    max_length=max_length,
+                    truncation=True,
+                    padding=False,
+                    return_attention_mask=True,
+                    # Tokenise exactly as ``main`` (add_special_tokens defaults to
+                    # True). This keeps ``main``'s truncation reservation — a
+                    # truncated row still ends on the post-processor's EOS — and the
+                    # post-processor BOS/EOS. #785 removed the one doubled leading BOS
+                    # here; #791 then applies TRL's training EOS rule below, both only
+                    # for the chat path.
+                )
+            except Exception as exc:  # noqa: BLE001 — tokenizer errors vary
+                # Pretrain too (#1182 review, round 3): live pretraining stops on a
+                # row the tokenizer rejects -- TRL's map has no per-row skip -- so
+                # skipping it here cached fewer rows than the live run trains on.
+                _refuse_row(idx, row, f"{type(exc).__name__}: {exc}", split=split_label)
+            input_ids = tokens["input_ids"]
+            attention_mask = tokens.get("attention_mask", [1] * len(input_ids))
+            if not is_pretrain:
+                # #785/#788/#876: add_special_tokens=True prepends the post-processor's
+                # BOS, which the live path (add_special_tokens=False) never trains on.
+                # Keep only the BOS the template itself renders: one for a
+                # ``{{ bos_token }}`` template (#785's doubled case), zero for a
+                # ``data.chat_template`` preset (#876). Pretrain feeds raw document
+                # text with no template, so it keeps ``main``'s encoding untouched.
+                truncated = False
+                if len(input_ids) >= max_length:
+                    try:
+                        full = tokenizer(text, truncation=False, verbose=False)
+                        truncated = len(full["input_ids"]) > max_length
+                    except Exception:  # noqa: BLE001 — tokenizer errors vary
+                        truncated = True
+                input_ids, attention_mask = strip_post_processor_leading_bos(
+                    tokenizer, input_ids, attention_mask, bos_added_by_post_processor
+                )
+                # #791: reproduce TRL's ``add_eos`` rule in token space so the
+                # cached row gets an EOS when under ``max_length``.
+                if not truncated and len(input_ids) < max_length:
+                    with_eos = append_training_eos(tokenizer, input_ids)
+                    if len(with_eos) != len(input_ids):
+                        input_ids = with_eos
+                        attention_mask = attention_mask + [1]
+                # #1054: build the exact loss mask for this row.
+                labels = _mask_labels_for_cache_row(
+                    messages, tokenizer, mask_mode, max_length, input_ids
+                )
+            else:
+                # Pretrain trains on every token by design — no masking.
+                labels = list(input_ids)
+            tokenized.append(
+                {
+                    "input_ids": input_ids,
+                    "labels": labels,
+                    "attention_mask": attention_mask,
+                }
             )
-            # #791: the live training path appends ``eos_token`` (TRL 0.29.1's
-            # ``add_eos``, ``sft_trainer.py:1026-1038``) to every chat row that
-            # does not already end on it, before tokenizing. This cache path
-            # tokenizes directly, so on a template that renders no EOS and a
-            # tokenizer whose post-processor appends none (Qwen-shaped) the cached
-            # row carried zero stop tokens while the live path trained on one —
-            # run-on generation, and silent (the loss curve looks normal and
-            # ``soup data doctor`` renders the live path, not the cache). Reproduce
-            # the rule in token space so the cache trains on the same EOS count.
-            # Only when the row is under the length budget: a row that filled
-            # ``max_length`` was truncated, and the live path (append-then-truncate)
-            # keeps no trailing EOS there either, so matching it means not pushing
-            # the row past the budget.
-            if not truncated and len(input_ids) < max_length:
-                with_eos = append_training_eos(tokenizer, input_ids)
-                if len(with_eos) != len(input_ids):
-                    input_ids = with_eos
-                    attention_mask = attention_mask + [1]
-            # #1054: without a ``labels`` column TRL's collator falls back to
-            # ``labels = input_ids`` and the cached run trains on the prompt
-            # too, silently diverging from the equivalent live chatml run. Build
-            # the mask with the very helpers the live path uses, then align it
-            # onto this path's ids, which are left exactly as the tokenization
-            # above produced them — only ``labels`` is new here.
-            labels = _mask_labels_for_cache_row(
-                messages, tokenizer, mask_mode, max_length, input_ids
-            )
-        else:
-            # Pretrain trains on every token by design — no masking.
-            labels = list(input_ids)
-        rendered_rows.append(
-            {
-                "input_ids": input_ids,
-                "labels": labels,
-                "attention_mask": attention_mask,
-            }
-        )
+        return tokenized
+
+    rendered_rows = _tokenize_split(raw_rows, split_label="Train")
 
     if not rendered_rows:
         console.print(
@@ -3315,7 +3542,33 @@ def preprocess_dataset(
         )
         raise typer.Exit(1)
 
-    ds = Dataset.from_list(rendered_rows)
+    val_split_ratio = getattr(cfg.data, "val_split", 0) or 0
+    has_val_split = (
+        isinstance(dataset, dict)
+        and "val" in dataset
+        and isinstance(val_split_ratio, (int, float))
+        and not isinstance(val_split_ratio, bool)
+        and val_split_ratio > 0
+    )
+    rendered_val_rows: list[dict] = []
+    if has_val_split:
+        raw_val_rows = dataset["val"]
+        if raw_val_rows:
+            rendered_val_rows = _tokenize_split(raw_val_rows, split_label="Val")
+
+    train_ds = Dataset.from_list(rendered_rows)
+    if has_val_split:
+        val_ds = (
+            Dataset.from_list(rendered_val_rows)
+            if rendered_val_rows
+            else Dataset.from_dict(
+                {col: [] for col in train_ds.column_names},
+                features=train_ds.features,
+            )
+        )
+        ds = DatasetDict({"train": train_ds, "val": val_ds})
+    else:
+        ds = train_ds
     from soup_cli import __version__ as _soup_version
     from soup_cli.utils.data_pipeline import _PREPROCESS_TOKENIZE_SCHEMA
 
@@ -3337,9 +3590,15 @@ def preprocess_dataset(
     if not _publish_preprocess_cache(ds, target, metadata, overwrite=yes):
         raise typer.Exit(0)
 
-    console.print(
-        f"[green]Wrote {len(rendered_rows)} tokenized rows to[/] {for_terminal(target)}"
-    )
+    if has_val_split:
+        console.print(
+            f"[green]Wrote {len(rendered_rows)} train + {len(rendered_val_rows)} val "
+            f"tokenized rows to[/] {for_terminal(target)}"
+        )
+    else:
+        console.print(
+            f"[green]Wrote {len(rendered_rows)} tokenized rows to[/] {for_terminal(target)}"
+        )
     console.print(
         f"[dim]Set data.tokenized_path={for_terminal(target)} + data.format=pre_tokenized "
         "in your soup.yaml to short-circuit tokenization on subsequent runs.[/]"
@@ -3917,7 +4176,7 @@ def _evolve_load_prompts(path: str) -> list[str]:
     if os.path.getsize(real) > _BON_MAX_JSONL_BYTES:
         raise ValueError(f"--input file exceeds {_BON_MAX_JSONL_BYTES} bytes")
     prompts: list[str] = []
-    with open(real, "r", encoding="utf-8") as handle:
+    with open(real, "r", encoding="utf-8-sig") as handle:
         for raw_line in handle:
             stripped = raw_line.strip()
             if not stripped:
@@ -5003,20 +5262,41 @@ def leakage(
     evaluation: str = typer.Option(..., "--eval", help="Evaluation JSONL under cwd."),
     samples: int = typer.Option(5, "--samples", min=0, max=20, help="Maximum example pairs."),
     as_json: bool = typer.Option(False, "--json", help="Print a machine-readable JSON report."),
+    near_duplicates: bool = typer.Option(
+        False, "--near-duplicates",
+        help="Look for lexical near-duplicates with the optional data extra.",
+    ),
+    threshold: Optional[str] = typer.Option(
+        None, "--threshold", metavar="FLOAT",
+        help="Minimum Jaccard score, greater than 0 and at most 1 (default 0.8).",
+    ),
+    permutations: Optional[str] = typer.Option(
+        None, "--permutations", metavar="INT",
+        help="MinHash permutations, 16 to 256 (default 128).",
+    ),
+    seed: Optional[str] = typer.Option(
+        None, "--seed", metavar="INT", help="MinHash seed, 0 to 4294967295 (default 1).",
+    ),
 ):
     """Check input-text overlap without writing datasets.
 
     Exit 0 when clean, 2 on overlap and 3 on unusable input.
     """
-    from soup_cli.utils.data_leakage import check_leakage
+    from soup_cli.utils.data_leakage import NearDuplicateOptions, check_leakage, load_near_rows
     from soup_cli.utils.data_score import load_jsonl_rows
 
     try:
-        report = check_leakage(
-            load_jsonl_rows(train, strict=True),
-            load_jsonl_rows(evaluation, strict=True),
-            samples=samples,
-        )
+        if near_duplicates:
+            near = NearDuplicateOptions.from_cli(threshold, permutations, seed)
+            train_rows = load_near_rows(train, "--train")
+            eval_rows = load_near_rows(evaluation, "--eval")
+        else:
+            if any(value is not None for value in (threshold, permutations, seed)):
+                raise ValueError("--threshold, --permutations and --seed require --near-duplicates")
+            near = None
+            train_rows = load_jsonl_rows(train, strict=True)
+            eval_rows = load_jsonl_rows(evaluation, strict=True)
+        report = check_leakage(train_rows, eval_rows, samples=samples, near=near)
     except (TypeError, ValueError, OSError) as error:
         console.print(f"[red]Leakage input error: {for_terminal(error)}[/]", emoji=False)
         raise typer.Exit(EXIT_USAGE_ERROR) from error
@@ -5031,10 +5311,13 @@ def leakage(
         table.add_row("Eval records", str(report["eval_rows"]))
         table.add_row("Matched eval records", str(report["overlap_eval_rows"]))
         table.add_row("Overlap", f"{report['overlap_percent']:.2f}%")
+        if near is not None:
+            table.add_row("Matching", f"Exact + lexical, Jaccard ≥ {near.threshold:g}")
         console.print(table)
         for pair in report["samples"]:
+            match = f" ({pair['method']}, score {pair['score']:.3f})" if near is not None else ""
             console.print(
-                f"Train record {pair['train_row']} / eval record {pair['eval_row']}: "
+                f"Train record {pair['train_row']} / eval record {pair['eval_row']}{match}: "
                 f"{for_terminal(pair['prompt_preview'])}", emoji=False,
             )
     if report["overlap_eval_rows"]:

@@ -73,15 +73,28 @@ from soup_cli.utils.config_bounds import (
     has_control_character,
 )
 from soup_cli.utils.ship_loop_gate import (
+    GATE_LOOP_V2,
+    GATES,
+    MAX_ID_CHARS,
+    MAX_PARAPHRASES,
+    MAX_ROWS,
+    CorrectionEditScore,
     CorrectionsCheck,
     HeldOutCheck,
+    HeldOutEditScore,
     LoopGate,
+    StyleNote,
+    corrections_from_edits,
     decide_loop_gate,
     gate_lines,
     gate_reason,
+    held_out_from_edits,
     held_out_note,
+    style_note,
 )
+from soup_cli.utils.ship_loop_gate import scoring as _loop_gate_scoring
 from soup_cli.utils.terminal import strip_control as for_terminal
+from soup_cli.utils.terminal import terminal_text
 
 if TYPE_CHECKING:  # typing only: the row module imports this one
     from soup_cli.utils.ship_task_rows import TaskRow
@@ -105,7 +118,7 @@ if TYPE_CHECKING:  # typing only: the row module imports this one
 EVIDENCE_SCHEMA_FIELDS: Mapping[str, FrozenSet[str]] = MappingProxyType({
     "root": frozenset({
         "task", "benchmarks", "noise_floor", "provenance", "numerics", "schema_version", "judged",
-        "task_rows",
+        "task_rows", "gate", "corrections", "held_out", "canary_decides",
     }),
     "task": frozenset({
         "mode", "base", "tuned", "rows", "truncated", "generation_failures", "reward", "paired",
@@ -122,6 +135,17 @@ EVIDENCE_SCHEMA_FIELDS: Mapping[str, FrozenSet[str]] = MappingProxyType({
         "n", "better", "worse", "same", "mean_difference", "ci_low", "ci_high", "confidence",
         "resamples", "seed", "underpowered",
     }),
+    "corrections": frozenset({
+        "fixed", "broken", "ties", "n_edits", "n_paraphrases", "p_value", "scoring", "outcome",
+        "edits",
+    }),
+    "correction_edit": frozenset({"edit_id", "old_hits", "new_hits", "n_paraphrases"}),
+    "held_out": frozenset({
+        "better", "worse", "ties", "n", "p_value", "scoring", "outcome", "style", "edits",
+    }),
+    "held_out_edit": frozenset({"edit_id", "old_recall", "new_recall"}),
+    "loop_scoring": frozenset({"method", "threshold", "template"}),
+    "loop_style": frozenset({"preferred_new", "preferred_old", "n", "p_value"}),
 })
 
 #: ``--output`` and ``--emit-evidence`` carry ``schema_version``. Absent means 1 (soup-cli 0.77.x).
@@ -135,6 +159,10 @@ SUPPORTED_SCHEMA_VERSIONS: Tuple[int, ...] = (1, 2)
 V2_ONLY_FIELDS: Tuple[Tuple[str, str], ...] = (
     ("root", "judged"),
     ("root", "task_rows"),
+    ("root", "gate"),
+    ("root", "corrections"),
+    ("root", "held_out"),
+    ("root", "canary_decides"),
     ("task", "rows"),
     ("task", "truncated"),
     ("task", "generation_failures"),
@@ -650,6 +678,8 @@ class ShipVerdict:
     #: and whether the canary settles a DON'T SHIP. ``None`` for every verdict not produced under
     #: the gate, which keeps their output unchanged.
     loop_gate: Optional[LoopGate] = None
+    #: Sorted shared benchmarks where both canonical scores are exactly zero.
+    zero_tie_benchmarks: Tuple[str, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -733,6 +763,18 @@ def _is_regressed(base: float, tuned: float, threshold: float) -> bool:
     the epsilon cleanly absorbs float noise at the exact boundary.
     """
     return (base - tuned) > threshold + _REGRESSION_EPS
+
+
+def _benchmark_delta(base: float, tuned: float, name: str) -> float:
+    """``tuned - base`` rounded, refusing a difference outside the float range (#2804).
+
+    Both scores are finite, but ``1e308 - (-1e308)`` is ``inf``: it would print SHIP
+    and write a bare ``Infinity`` into the verdict JSON.
+    """
+    delta = tuned - base
+    if not math.isfinite(delta):
+        raise ValueError(f"benchmark delta for {name!r} must be finite")
+    return round(delta, _DELTA_ROUND)
 
 
 # ---------------------------------------------------------------------------
@@ -1158,7 +1200,7 @@ def compute_benchmark_deltas(
                 name=str(name),
                 base=base_f,
                 tuned=tuned_f,
-                delta=round(tuned_f - base_f, _DELTA_ROUND),
+                delta=_benchmark_delta(base_f, tuned_f, str(name)),
                 regressed=_is_regressed(base_f, tuned_f, effective),
             )
         )
@@ -1215,7 +1257,7 @@ def decide_ship(
             name=item.name,
             base=item.base,
             tuned=item.tuned,
-            delta=round(item.tuned - item.base, _DELTA_ROUND),
+            delta=_benchmark_delta(item.base, item.tuned, item.name),
             regressed=_is_regressed(
                 item.base,
                 item.tuned,
@@ -1249,6 +1291,9 @@ def decide_ship(
         decision=decision,
         task_win=canonical_win,
         benchmark_deltas=canonical,
+        zero_tie_benchmarks=tuple(sorted(
+            item.name for item in canonical if item.base == item.tuned == 0.0
+        )),
         failed_rule=failed,
         forgetting_threshold=threshold,
         soup_version=soup_version,
@@ -1637,7 +1682,7 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
         for item in verdict.benchmark_deltas:
             flag = "[red]REGRESSED[/]" if item.regressed else "[green]ok[/]"
             table.add_row(
-                escape(for_terminal(item.name)),
+                terminal_text(item.name),
                 f"{item.base:.4f}",
                 f"{item.tuned:.4f}",
                 f"{item.delta:+.4f}",
@@ -1647,9 +1692,18 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
         table.add_row("[dim](none measured)[/]", "-", "-", "-", "[red]missing[/]")
 
     # The explanation names regressed benchmarks, which come from evidence
-    # files: strip control characters as well as escaping markup.
-    footer = f"[dim]{escape(for_terminal(_failed_rule_explanation(verdict)))}[/]"
+    # files, so render it as literal terminal text.
+    footer = terminal_text(_failed_rule_explanation(verdict), "dim")
     parts = [header, "", table, ""]
+    if verdict.zero_tie_benchmarks:
+        names = ", ".join(verdict.zero_tie_benchmarks)
+        parts.extend([
+            terminal_text(
+                f"Warning: Both models scored zero on these shared benchmarks: {names}.",
+                "yellow",
+            ),
+            "These rows provide no evidence of absolute performance.",
+        ])
     if verdict.noise_floor is not None:
         parts.extend([
             _render_noise_floor(verdict.noise_floor),
@@ -1869,6 +1923,9 @@ def verdict_to_evidence(
         carries_v2 = True
     if verdict.judged is not None:
         evidence["judged"] = _judged_dict(verdict.judged)
+        carries_v2 = True
+    if verdict.loop_gate is not None:
+        evidence.update(_loop_gate_to_evidence(verdict.loop_gate))
         carries_v2 = True
     if task_rows is not None:
         pointer_error = task_rows_pointer_error(task_rows)
@@ -2290,10 +2347,266 @@ def _judge_fields_from_evidence(
     return JUDGE_MODE_REFERENCE, (current.id, version)
 
 
+_LOOP_GATE_FIELDS: Tuple[str, ...] = ("gate", "corrections", "held_out", "canary_decides")
+_P_VALUE_TOL = 1e-12
+
+
+def _loop_gate_to_evidence(loop_gate: LoopGate) -> Dict[str, object]:
+    """Serialize ``LoopGate`` checks and their per-edit inputs for ``--emit-evidence``."""
+    corr = loop_gate.corrections
+    held = loop_gate.held_out
+    if len(corr.edits) != corr.n_edits or len(held.edits) != held.n:
+        raise ValueError(
+            "loop_gate evidence requires per-edit inputs matching corrections and held-out counts"
+        )
+    return {
+        "gate": loop_gate.gate,
+        "corrections": {
+            **corr.to_dict(),
+            "edits": [
+                {
+                    "edit_id": item.edit_id,
+                    "old_hits": item.old_hits,
+                    "new_hits": item.new_hits,
+                    "n_paraphrases": item.n_paraphrases,
+                }
+                for item in corr.edits
+            ],
+        },
+        "held_out": {
+            **held.to_dict(),
+            "edits": [
+                {
+                    "edit_id": item.edit_id,
+                    "old_recall": item.old_recall,
+                    "new_recall": item.new_recall,
+                }
+                for item in held.edits
+            ],
+        },
+        "canary_decides": loop_gate.canary_decides,
+    }
+
+
+def _loop_edit_id(value: object, seen: set[str], path: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or len(value) > MAX_ID_CHARS
+        or "\x00" in value
+        or has_control_character(value)
+    ):
+        raise ValueError(
+            f"{path}.edit_id must be a non-empty string of at most {MAX_ID_CHARS} characters "
+            "without control characters"
+        )
+    if value in seen:
+        raise ValueError(f"{path}.edit_id has duplicate entry {value!r}")
+    seen.add(value)
+    return value
+
+
+def _validate_loop_scoring(raw: object, path: str) -> None:
+    block = _evidence_block(raw, "loop_scoring", path)
+    expected = _loop_gate_scoring()
+    if (
+        isinstance(block["threshold"], bool)
+        or block["method"] != expected["method"]
+        or block["threshold"] != expected["threshold"]
+        or block["template"] is not expected["template"]
+    ):
+        raise ValueError(
+            f"{path} must match {expected!r} for gate {GATE_LOOP_V2}"
+        )
+
+
+def _check_loop_p_value(stored: object, expected: Optional[float], path: str) -> None:
+    if expected is None:
+        if stored is not None:
+            raise ValueError(f"{path} must be null when no discordant pairs exist")
+        return
+    got = _evidence_float(stored, path, low=0.0, high=1.0)
+    if abs(got - expected) > _P_VALUE_TOL:
+        raise ValueError(f"{path} ({got}) disagrees with recomputed p_value ({expected})")
+
+
+def _verify_loop_check_summary(
+    block: Mapping[object, object],
+    path: str,
+    expected_counts: Mapping[str, Tuple[int, int]],
+    expected_outcome: str,
+    expected_p_value: Optional[float],
+) -> None:
+    for key, (expected_val, upper) in expected_counts.items():
+        got_val = _evidence_int(block[key], f"{path}.{key}", low=0, high=upper)
+        if got_val != expected_val:
+            raise ValueError(
+                f"{path}.{key} ({got_val}) differs from per-edit result ({expected_val})"
+            )
+    if block["outcome"] != expected_outcome:
+        raise ValueError(
+            f"{path}.outcome must be {expected_outcome!r} for the stored edits"
+        )
+    _check_loop_p_value(block["p_value"], expected_p_value, f"{path}.p_value")
+
+
+def _corrections_from_evidence(payload: object) -> CorrectionsCheck:
+    path = "evidence.corrections"
+    block = _evidence_block(payload, "corrections", path)
+    _validate_loop_scoring(block["scoring"], f"{path}.scoring")
+    raw_edits = block["edits"]
+    if not isinstance(raw_edits, list) or len(raw_edits) > MAX_ROWS:
+        raise ValueError(f"{path}.edits must be a list of at most {MAX_ROWS} entries")
+    edits: List[CorrectionEditScore] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(raw_edits):
+        item_path = f"{path}.edits[{idx}]"
+        item = _evidence_block(entry, "correction_edit", item_path)
+        n_paraphrases = _evidence_int(
+            item["n_paraphrases"], f"{item_path}.n_paraphrases", low=1, high=MAX_PARAPHRASES,
+        )
+        assert n_paraphrases is not None
+        old_hits = _evidence_int(
+            item["old_hits"], f"{item_path}.old_hits", low=0, high=n_paraphrases,
+        )
+        new_hits = _evidence_int(
+            item["new_hits"], f"{item_path}.new_hits", low=0, high=n_paraphrases,
+        )
+        assert old_hits is not None and new_hits is not None
+        edits.append(CorrectionEditScore(
+            edit_id=_loop_edit_id(item["edit_id"], seen, item_path),
+            old_hits=old_hits,
+            new_hits=new_hits,
+            n_paraphrases=n_paraphrases,
+        ))
+    rebuilt = corrections_from_edits(edits)
+    _verify_loop_check_summary(
+        block,
+        path,
+        {
+            "fixed": (rebuilt.fixed, MAX_ROWS),
+            "broken": (rebuilt.broken, MAX_ROWS),
+            "ties": (rebuilt.ties, MAX_ROWS),
+            "n_edits": (rebuilt.n_edits, MAX_ROWS),
+            "n_paraphrases": (rebuilt.n_paraphrases, MAX_ROWS * MAX_PARAPHRASES),
+        },
+        rebuilt.outcome,
+        rebuilt.p_value,
+    )
+    return rebuilt
+
+
+def _held_out_style_from_evidence(payload: object, expected_n: int) -> StyleNote:
+    path = "evidence.held_out.style"
+    block = _evidence_block(payload, "loop_style", path)
+    n = _evidence_int(block["n"], f"{path}.n", low=1, high=expected_n)
+    if n != expected_n:
+        raise ValueError(f"{path}.n ({n}) must equal evidence.held_out.n ({expected_n})")
+    pref_new = _evidence_int(block["preferred_new"], f"{path}.preferred_new", low=0, high=n)
+    pref_old = _evidence_int(block["preferred_old"], f"{path}.preferred_old", low=0, high=n)
+    assert pref_new is not None and pref_old is not None
+    if pref_new + pref_old != n:
+        raise ValueError(f"{path}: preferred_new + preferred_old must equal n")
+    rebuilt = style_note(pref_new, pref_old)
+    assert rebuilt is not None  # n >= 1 guarantees StyleNote
+    _check_loop_p_value(block["p_value"], rebuilt.p_value, f"{path}.p_value")
+    return rebuilt
+
+
+def _held_out_from_evidence(payload: object) -> HeldOutCheck:
+    path = "evidence.held_out"
+    if not isinstance(payload, Mapping):
+        raise ValueError(f"{path} must be an object")
+    _validate_evidence_fields(payload, "held_out", path)
+    missing = sorted((EVIDENCE_SCHEMA_FIELDS["held_out"] - {"style"}) - set(payload))
+    if missing:
+        raise ValueError(f"{path} needs {', '.join(missing)}")
+    _validate_loop_scoring(payload["scoring"], f"{path}.scoring")
+    raw_edits = payload["edits"]
+    if not isinstance(raw_edits, list) or len(raw_edits) > MAX_ROWS:
+        raise ValueError(f"{path}.edits must be a list of at most {MAX_ROWS} entries")
+    edits: List[HeldOutEditScore] = []
+    seen: set[str] = set()
+    for idx, entry in enumerate(raw_edits):
+        item_path = f"{path}.edits[{idx}]"
+        item = _evidence_block(entry, "held_out_edit", item_path)
+        edits.append(HeldOutEditScore(
+            edit_id=_loop_edit_id(item["edit_id"], seen, item_path),
+            old_recall=_evidence_float(
+                item["old_recall"], f"{item_path}.old_recall", low=0.0, high=1.0,
+            ),
+            new_recall=_evidence_float(
+                item["new_recall"], f"{item_path}.new_recall", low=0.0, high=1.0,
+            ),
+        ))
+    style: Optional[StyleNote] = None
+    if "style" in payload:
+        if not edits:
+            raise ValueError(f"{path}.style requires at least one held-out edit")
+        style = _held_out_style_from_evidence(payload["style"], len(edits))
+    rebuilt = held_out_from_edits(edits, style=style)
+    _verify_loop_check_summary(
+        payload,
+        path,
+        {
+            "better": (rebuilt.better, MAX_ROWS),
+            "worse": (rebuilt.worse, MAX_ROWS),
+            "ties": (rebuilt.ties, MAX_ROWS),
+            "n": (rebuilt.n, MAX_ROWS),
+        },
+        rebuilt.outcome,
+        rebuilt.p_value,
+    )
+    return rebuilt
+
+
+def _loop_gate_from_evidence(
+    payload: Mapping[object, object], expected_gate: Optional[str],
+) -> Optional[Tuple[CorrectionsCheck, HeldOutCheck, bool]]:
+    if expected_gate is not None and (
+        not isinstance(expected_gate, str) or expected_gate not in GATES
+    ):
+        raise ValueError(f"--gate must be {', '.join(GATES)}; got {expected_gate!r}")
+    present = [key for key in _LOOP_GATE_FIELDS if key in payload]
+    if not present:
+        if expected_gate is not None:
+            raise ValueError(
+                f"--gate {expected_gate} cannot replay ungated evidence; "
+                f"omit --gate or re-emit with --gate {expected_gate}"
+            )
+        return None
+    if "gate" in payload:
+        raw_gate = payload["gate"]
+        if not isinstance(raw_gate, str) or raw_gate not in GATES:
+            raise ValueError(f"evidence.gate must be {', '.join(GATES)}")
+        if expected_gate is None:
+            raise ValueError(
+                f"evidence carries gate {raw_gate!r}; "
+                f"replaying gated evidence requires --gate {raw_gate}"
+            )
+    else:
+        raise ValueError(
+            f"evidence carries gated field(s) {', '.join(present)} without 'gate'; "
+            f"replaying gated evidence requires --gate {GATE_LOOP_V2}"
+        )
+    missing = [key for key in _LOOP_GATE_FIELDS if key not in payload]
+    if missing:
+        raise ValueError(f"gated evidence is missing {', '.join(missing)}")
+    canary = payload["canary_decides"]
+    if not isinstance(canary, bool):
+        raise ValueError("evidence.canary_decides must be a boolean")
+    return (
+        _corrections_from_evidence(payload["corrections"]),
+        _held_out_from_evidence(payload["held_out"]),
+        canary,
+    )
+
+
 def verdict_from_evidence(
     payload: Mapping[str, object],
     *,
     forgetting_threshold: float = DEFAULT_FORGETTING_THRESHOLD,
+    gate: Optional[str] = None,
 ) -> ShipVerdict:
     """Decode the complete evidence schema into a verdict.
 
@@ -2391,7 +2704,16 @@ def verdict_from_evidence(
         if pointer_error is not None:
             raise ValueError(f"evidence.task_rows {pointer_error}")
     if stored_numerics is not None:
-        return replace(verdict, numerics=stored_numerics)
+        verdict = replace(verdict, numerics=stored_numerics)
+    loop_inputs = _loop_gate_from_evidence(payload, gate)
+    if loop_inputs is not None:
+        corr, held, raw_canary = loop_inputs
+        verdict = apply_loop_gate(verdict, corr, held)
+        assert verdict.loop_gate is not None
+        if raw_canary is not verdict.loop_gate.canary_decides:
+            raise ValueError(
+                "evidence.canary_decides contradicts the recomputed gate decision"
+            )
     return verdict
 
 
@@ -2476,6 +2798,7 @@ def verdict_to_dict(
             }
             for item in verdict.benchmark_deltas
         ],
+        "zero_tie_benchmarks": list(verdict.zero_tie_benchmarks),
         "failed_rule": verdict.failed_rule,
         "forgetting_threshold": verdict.forgetting_threshold,
         "soup_version": verdict.soup_version,

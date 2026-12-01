@@ -1,6 +1,7 @@
 """soup bench -- measure inference speed (``infer``) or a training step (``train``)."""
 
 import json
+import os
 import time
 from pathlib import Path
 from typing import Optional
@@ -78,8 +79,9 @@ def bench(
         "auto",
         "--backend",
         help=(
-            "Inference backend hint: auto (default) | transformers | mlx. "
-            "v0.53.9 #28."
+            "auto (default) | transformers. soup bench measures the transformers "
+            "engine; another backend is refused, and an auto-detected one is named "
+            "and benchmarked as transformers (#1811)."
         ),
     ),
     cuda_graphs: bool = typer.Option(
@@ -121,28 +123,67 @@ def bench(
     model_target = model_ref
 
     # v0.53.9 #28 — backend auto-detect.
-    from soup_cli.utils.backend_detect import SUPPORTED_BACKENDS, detect_backend
+    from soup_cli.utils.backend_detect import SUPPORTED_BACKENDS, detect_backend_with_source
 
     backend_lower = (backend or "auto").strip().lower()
     if backend_lower == "auto":
-        backend_resolved = detect_backend(model_target)
-        console.print(
-            f"[dim]Backend auto-detected:[/] [bold]{backend_resolved}[/]"
-        )
+        backend_resolved, backend_source = detect_backend_with_source(model_target)
+        if backend_source == "env":
+            console.print(
+                f"[dim]Backend from SOUP_BENCH_BACKEND:[/] [bold]{backend_resolved}[/]"
+            )
+        else:
+            console.print(
+                f"[dim]Backend auto-detected:[/] [bold]{backend_resolved}[/]"
+            )
     else:
         if backend_lower not in SUPPORTED_BACKENDS:
             console.print(
                 f"[red]Unknown --backend:[/] {backend} "
-                f"(expected: auto | {' | '.join(sorted(SUPPORTED_BACKENDS))})"
+                "(expected: auto | transformers)"
             )
             raise typer.Exit(2)
         backend_resolved = backend_lower
+        backend_source = "flag"
 
     if cuda_graphs is True and backend_resolved != "transformers":
         raise typer.BadParameter(
             "--cuda-graphs requires --backend transformers. Omit --cuda-graphs to bench this "
             "backend"
         )
+
+    # #1811: loading and generation below go through infer._load_model /
+    # infer._generate, the transformers engine, whatever the backend says. A
+    # vllm / sglang / mlx row used to be transformers relabelled. This sits
+    # after the --cuda-graphs check so that flag keeps its own refusal, with
+    # its hint, instead of this general one. The check runs after the backend
+    # is resolved, so it also catches the two ways in that an explicit-flag
+    # refusal does not reach: SOUP_BENCH_BACKEND, which accepts every name in
+    # SUPPORTED_BACKENDS, and auto resolving to mlx for MLX weights or an mlx
+    # model type. An explicitly chosen backend (flag or env var) is refused;
+    # an auto-resolved one is named and benchmarked, and labelled, as
+    # transformers. The message names where the value came from.
+    if backend_resolved != "transformers":
+        if backend_source == "flag":
+            console.print(
+                f"[red]--backend {backend_resolved} is not supported by soup bench:[/] "
+                "it measures the transformers engine only. Use --backend transformers "
+                "(or auto), and the engine's own benchmark for vLLM, SGLang or MLX."
+            )
+            raise typer.Exit(2)
+        if backend_source == "env":
+            console.print(
+                f"[red]SOUP_BENCH_BACKEND={os.environ.get('SOUP_BENCH_BACKEND')} is not "
+                "supported by soup bench:[/] it measures the transformers engine only. "
+                "Unset it, or set it to transformers, and use the engine's own "
+                "benchmark for vLLM, SGLang or MLX."
+            )
+            raise typer.Exit(2)
+        console.print(
+            f"[yellow]Note:[/] auto-detected {backend_resolved}, but soup bench measures the "
+            "transformers engine; benchmarking with transformers."
+        )
+        backend_resolved = "transformers"
 
     if cuda_graphs is True:
         from soup_cli.commands.infer import _with_omit_hint

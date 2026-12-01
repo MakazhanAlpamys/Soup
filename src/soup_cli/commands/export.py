@@ -63,7 +63,12 @@ def export(
         None,
         "--output",
         "-o",
-        help="Output file path. Default: <model-name>.<quant>.gguf",
+        help=(
+            "Output path: a file or a directory, depending on --format. "
+            "GGUF writes a file (default: <model-name>.<quant>.gguf). "
+            "ONNX and TensorRT write a directory (default: <model-name>_onnx "
+            "or <model-name>_trt, next to the model)."
+        ),
     ),
     base: Optional[str] = typer.Option(
         None,
@@ -86,7 +91,8 @@ def export(
         help=(
             "ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, "
             "3=unusable validation. Other export option conflicts also use 2; "
-            "inspect the diagnostic."
+            "inspect the diagnostic. Validation loads the source model on CPU in float32 "
+            "(about 4 bytes per parameter for weights alone)."
         ),
     ),
     prompts: Optional[str] = typer.Option(
@@ -160,8 +166,22 @@ def export(
     ),
 ):
     """Export a model to GGUF, ONNX, TensorRT-LLM, BitNet, or TorchAO format."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     # v0.53.10 #152 — pre-fetch the base model from a non-HF hub. ``model``
     # is typically a local merged dir / adapter dir; only ``base`` is rewritten.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base)
+
     if hub and hub != "hf":
         from soup_cli.utils.hubs import apply_hub_to_cli_model
 
@@ -391,6 +411,7 @@ def export(
             _merge_adapter(
                 str(model_path), base_model, str(merge_dir), trust_remote_code,
             )
+            _keep_base_mtp(model_path, base_model, merge_dir)
             model_path = merge_dir
             _check_gguf_capabilities(model_path, llama_cpp_path)
 
@@ -510,9 +531,74 @@ def _detect_base_model(adapter_config_path: Path) -> Optional[str]:
     try:
         with open(adapter_config_path, encoding="utf-8") as f:
             config = json.load(f)
-        return config.get("base_model_name_or_path")
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        base = config.get("base_model_name_or_path")
+        if isinstance(base, str):
+            refuse_reward_artifact(base)
+        return base
     except (json.JSONDecodeError, OSError):
         return None
+
+
+def _keep_base_mtp(adapter_path: Path, base_model: str, merge_dir: Path) -> None:
+    """Graft the base model's MTP head into the merged checkpoint before conversion.
+
+    The merge loses Qwen3.5-style ``mtp.*`` tensors; without them the GGUF is
+    converted with ``--no-mtp`` and loses speculative decoding. LoRA does not train
+    the head, so the base copy is put back. An adapter that targets MTP modules is
+    the exception: its trained head is gone, and a base head would not match it.
+    """
+    from soup_cli.utils import gguf_mtp
+
+    config_path = merge_dir / "config.json"
+    try:
+        config = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    text = config.get("text_config") if isinstance(config, dict) else None
+    scope = text if isinstance(text, dict) and "mtp_num_hidden_layers" in text else config
+    count = scope.get("mtp_num_hidden_layers") if isinstance(scope, dict) else None
+    if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+        return
+    try:
+        adapter_config = json.loads(
+            (adapter_path / "adapter_config.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        adapter_config = {}
+    targets = adapter_config.get("target_modules") if isinstance(adapter_config, dict) else None
+    if isinstance(targets, str):
+        targets = [targets]
+    if isinstance(targets, list) and any("mtp" in str(target) for target in targets):
+        console.print(
+            "[yellow]MTP head not kept: the adapter targets MTP modules, and the "
+            "merge cannot save the trained head.[/]"
+        )
+        return
+    from soup_cli.utils.run_provenance import recorded_base_kwargs
+
+    revision = recorded_base_kwargs(str(adapter_path), base_model).get("revision")
+    base_dir = gguf_mtp.resolve_base_checkpoint(base_model, revision=revision)
+    if base_dir is None:
+        console.print(
+            "[yellow]MTP head not kept: the base checkpoint is not available locally.[/]"
+        )
+        return
+    try:
+        grafted = gguf_mtp.graft_base_mtp(base_dir, merge_dir)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        # Best effort: a partial cache or unreadable shard must not fail the export.
+        # graft_base_mtp leaves the merge dir as it was, so --no-mtp still applies.
+        from soup_cli.utils.terminal import for_terminal
+
+        console.print(f"[yellow]MTP head not kept: {for_terminal(str(exc))}[/]")
+        return
+    if grafted:
+        console.print(
+            f"[green]Kept the base model's MTP head ({grafted} tensors)[/] "
+            "[dim]for speculative decoding (llama-server --spec-type draft-mtp).[/]"
+        )
 
 
 def _merge_dir_for(model_path: Path) -> Path:
@@ -924,6 +1010,16 @@ def _export_onnx(
     *, validation_prompts: Optional[list[str]] = None, validation_atol: float = 1e-4,
 ) -> Optional[Path]:
     """Export model to ONNX format via optimum."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model_path, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     try:
         from optimum.exporters.onnx import main_export
     except ImportError:
@@ -986,6 +1082,9 @@ def _export_onnx(
         if validation_prompts is not None:
             from soup_cli.eval.onnx_check import validate_onnx_export
 
+            failed_output = (
+                f"ONNX output remains at {strip_control(output_path)}. Validation did not pass."
+            )
             try:
                 result = validate_onnx_export(
                     source_path, output_path, validation_prompts,
@@ -994,7 +1093,8 @@ def _export_onnx(
             except Exception as exc:
                 console.print(Text(
                     f"ONNX validation could not run: {strip_control(exc)}\n"
-                    'Check the graph, inputs and dependencies: pip install "soup-cli[onnx]".',
+                    'Check the graph, inputs and dependencies: pip install "soup-cli[onnx]".\n'
+                    f"{failed_output}",
                     style="red",
                 ))
                 raise typer.Exit(3) from exc
@@ -1008,6 +1108,7 @@ def _export_onnx(
                 title="ONNX Logits Validation",
             ))
             if not result.passed:
+                console.print(Text(failed_output, style="red"))
                 raise typer.Exit(2)
     finally:
         _remove_merge_dir(merge_dir)
