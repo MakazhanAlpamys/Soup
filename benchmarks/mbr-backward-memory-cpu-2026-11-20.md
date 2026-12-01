@@ -70,4 +70,4 @@ Measured by @kok-o.
 
 Evidence: benchmarks/evidence/mbr-backward-memory-cpu-2026-11-20/
 
-The one source file listed in its `SOURCES.md` is not published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.
+The one source file listed in its `SOURCES.md` is not published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -218,4 +218,4 @@ Measured by @kok-o.
 
 Evidence: benchmarks/evidence/mbr-unified-rtx4060ti-2026-11-20/
 
-32 of the 43 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+32 of the 43 source files listed in its `SOURCES.md` are published there. The training cost and response quality tables that start with Qwen3.8-27B cannot be rechecked in full from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

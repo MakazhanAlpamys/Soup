@@ -105,4 +105,4 @@ Measured by @kok-o.
 
 Evidence: benchmarks/evidence/mbr-fine-tuning-stacks-rtx4060ti-2026-11-20/
 
-7 of the 13 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+7 of the 13 source files listed in its `SOURCES.md` are published there. The training cost table that starts with Qwen3.8-27B cannot be rechecked from this repository. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

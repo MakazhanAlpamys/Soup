@@ -69,4 +69,4 @@ Measured by @kok-o.
 
 Evidence: benchmarks/evidence/mbr-unified-abba-cpu-2026-11-20/
 
-The one source file listed in its `SOURCES.md` is published there. The measurement code is not published with this record.
+The one source file listed in its `SOURCES.md` is published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
