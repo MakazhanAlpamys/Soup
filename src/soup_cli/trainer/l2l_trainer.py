@@ -57,7 +57,7 @@ from soup_cli.utils.l2l_step import (
     LossHead,
     ReferencePass,
     as_passes,
-    refuse_moe_l2l,
+    sft_chunked_head,
     sft_head,
 )
 
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from soup_cli.utils.moe_l2l_budget import MoEL2LMemoryPlan
 
 #: Architectures ``training.l2l`` admits at launch with any weight layout.
-PUBLIC_ARCHS = ("llama", "mistral")
+PUBLIC_ARCHS = ("llama", "mistral", "qwen3_5", "qwen3_5_text")
 
 #: Architectures ``training.l2l`` admits only with ``training.stream_expert_layout``
 #: set to ``EXPERT_LAYOUT_PER_EXPERT``: the DeepSeek-V3 step reads each routed expert from its
@@ -119,20 +119,43 @@ MAX_CACHED_SHAPES = 64
 
 
 def refuse_unsupported_l2l(
-    model_config: Any, *, n_gpu: int, fp16: bool = False, expert_layout: str = "fused"
+    model_config: Any,
+    *,
+    n_gpu: int,
+    fp16: bool = False,
+    expert_layout: str = "fused",
+    task: Optional[str] = "sft",
+    stream_loss_chunk: Optional[int] = None,
 ) -> None:
-    """Refuse at launch what the schema cannot see: the model, the GPU count, fp16.
+    """Refuse unsupported models, expert layouts and GPU counts at launch.
 
-    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``.
+    ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``
+    and ``task`` sft: no other window loss has been checked on an MoE model.
+    A per-expert model refuses ``stream_loss_chunk``: the chunked head is untested there.
+    Dense models can use fp16 with Accelerate's GradScaler. The per-expert
+    path still refuses fp16 because it has not been validated under loss scaling.
     """
     arch = str(getattr(model_config, "model_type", ""))
-    refuse_moe_l2l(arch)
     if arch in PER_EXPERT_ARCHS:
         if expert_layout != EXPERT_LAYOUT_PER_EXPERT:
             raise ValueError(
                 f"training.l2l with model_type {arch!r} requires "
                 f"training.stream_expert_layout={EXPERT_LAYOUT_PER_EXPERT!r}; "
                 f"got {expert_layout!r}."
+            )
+        if task != "sft":
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} supports task 'sft' only; got {task!r}."
+            )
+        if stream_loss_chunk is not None:
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} does not support "
+                f"training.stream_loss_chunk; got {stream_loss_chunk!r}. Set it to null."
+            )
+        if fp16:
+            raise ValueError(
+                f"training.l2l does not support fp16 for model_type {arch!r}: the per-expert "
+                "path is not validated under the fp16 loss scale. Use bf16 or fp32."
             )
     elif arch not in PUBLIC_ARCHS:
         raise ValueError(
@@ -144,11 +167,6 @@ def refuse_unsupported_l2l(
         raise ValueError(
             f"training.l2l is single-GPU, but {n_gpu} GPUs are visible. Re-run with "
             f"one card visible, e.g. CUDA_VISIBLE_DEVICES=0."
-        )
-    if fp16:
-        raise ValueError(
-            "training.l2l does not support fp16: the L2L step runs backward itself, "
-            "so the fp16 grad scaler would never scale the loss. Use bf16 or fp32."
         )
 
 
@@ -419,6 +437,16 @@ class WindowLoss:
 SFT_WINDOW_LOSS = WindowLoss(
     divide_by="items", read_window=_window_tensors, make_head=sft_head
 )
+
+
+def sft_chunked_window_loss(chunk: int) -> WindowLoss:
+    """The SFT window with ``training.stream_loss_chunk``: the same reading and scale, and a
+    head that computes the loss ``chunk`` positions at a time."""
+    return WindowLoss(
+        divide_by="items",
+        read_window=_window_tensors,
+        make_head=lambda labels, n_items: sft_chunked_head(labels, n_items, chunk),
+    )
 
 
 def _has_dropout(model: Any) -> bool:
@@ -713,11 +741,14 @@ def run_window(
     label_list: Any,
     n_items: Optional[int],
     device: Any,
+    *,
+    scaler: Any = None,
 ) -> Tuple[List[Any], Any]:
     """One L2L step over the window; returns the losses and the step's load counters.
 
     ``label_list`` is what the state's strategy read from the window besides the ids;
     ``n_items`` is HF's ``num_items_in_batch``, ``None`` for the preference trainers.
+    ``scaler`` is Accelerate's GradScaler for fp16, or ``None``.
     """
     strategy = state.loss
     divisor = strategy.divisor(len(ids_list), n_items)
@@ -740,6 +771,7 @@ def run_window(
         calls=calls,
         head=head,
         reference=reference,
+        scaler=scaler,
         **routing,
         route_preserving_mbr=state.route_preserving_mbr,
         mbr_group_size=state.mbr_group_size,
@@ -826,6 +858,7 @@ def make_l2l_trainer_class(base_cls: type) -> type:
                     label_list,
                     None if num_items_in_batch is None else int(num_items_in_batch),
                     device,
+                    scaler=getattr(self.accelerator, "scaler", None),
                 )
             state.steps += 1
             state.totals.add(counters)

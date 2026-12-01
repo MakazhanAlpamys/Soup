@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import inspect
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -163,6 +164,18 @@ def _builder(monkeypatch, codec, calls, k=2):
     )
     args = SimpleNamespace(n_gpu=1, fp16=False, gradient_accumulation_steps=k)
     return builder, lambda: StreamingSetupMixin._build_l2l_trainer(builder, object, {}, args)
+
+
+def test_the_launch_refusal_gets_the_task_and_the_loss_chunk(monkeypatch):
+    from soup_cli.trainer import l2l_trainer
+
+    owner, build = _builder(monkeypatch, "none", [])
+    owner.config.training.stream_loss_chunk = 128
+    guard = Mock()
+    monkeypatch.setattr(l2l_trainer, "refuse_unsupported_l2l", guard)
+    build()
+    assert guard.call_args.kwargs["task"] == "sft"
+    assert guard.call_args.kwargs["stream_loss_chunk"] == 128
 
 
 def test_the_dispatch_never_passes_fp8_to_the_trainer_while_the_gate_is_closed(monkeypatch):

@@ -25,6 +25,7 @@ from soup_cli.data.loader import (
     data_config_for_task,
     load_dataset,
     task_preserves_source_columns,
+    validate_mlx_reward_load,
 )
 from soup_cli.monitoring.display import TrainingDisplay
 from soup_cli.trainer.classifier import CLASSIFICATION_TASKS
@@ -297,6 +298,10 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
         from soup_cli.trainer.mlx_grpo import RESUME_REFUSAL
 
         return RESUME_REFUSAL.replace("--resume", flag, 1)
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        from soup_cli.trainer.mlx_reward_model import RESUME_REFUSAL
+
+        return RESUME_REFUSAL.replace("--resume", flag, 1)
     if cfg.task == "ppo":
         # trl's PPOTrainer.train() takes no checkpoint, so a resumed run would start
         # over from step 0 on top of the old progress. Refused here, before the dataset
@@ -555,6 +560,11 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
     from soup_cli.data.loader import last_load_outcome
 
     outcome = last_load_outcome()
+    try:
+        validate_mlx_reward_load(cfg, outcome)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     fmt = outcome.fmt or cfg.data.format
 
     # kto rows must be {prompt, completion, label}; auto-detection may pick a
@@ -1872,6 +1882,23 @@ def train(
                     f"MLX embedding does not support {flag}. Use the native encode API."
                 )
                 console.print(f"[red]{message}[/]")
+                raise typer.Exit(1)
+
+    # #2003: resume outranks every incompatible language-model operation.
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        for flag, enabled in (("--resume", resume), ("--hf-resume", hf_resume)):
+            if enabled:
+                console.print(_resume_refusal(cfg, flag), markup=False)
+                raise typer.Exit(1)
+        for flag, enabled in (
+            ("--push-as", push_as), ("--gate", gate),
+            ("--diagnose-gate", diagnose_gate), ("--capture-activations", capture_activations),
+        ):
+            if enabled:
+                console.print(
+                    f"MLX reward_model does not support {flag}. Remove {flag}; "
+                    "use load_reward_scorer/score_completions for scoring.", markup=False,
+                )
                 raise typer.Exit(1)
 
     # --- v0.71.36 replay passthrough ---
@@ -3317,16 +3344,22 @@ def train(
     )
     from soup_cli.utils.terminal import for_terminal as _for_terminal
 
-    completion_commands = (
-        "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)"
-        if cfg.backend == "mlx" and cfg.task == "embedding"
-        else _completion_commands(
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        completion_commands = (
+            "Python scoring: [bold]soup_cli.utils.mlx_reward.load_reward_scorer[/] "
+            "and [bold]score_completions[/]"
+        )
+    elif cfg.backend == "mlx" and cfg.task == "embedding":
+        completion_commands = (
+            "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)"
+        )
+    else:
+        completion_commands = _completion_commands(
             result["output_dir"],
             merge_note,
             backend_hint=backend_hint,
             dequantize_hint=dequantize_hint,
         )
-    )
 
     if manual_stop.stopped:
         title = "[bold yellow]Training Stopped — Ctrl+C[/]"

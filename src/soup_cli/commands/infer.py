@@ -162,8 +162,16 @@ def infer(
 ):
     """Run batch inference on a JSONL file of prompts."""
     from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
 
     refuse_embedding_cli(model, base)
+    try:
+        for reward_path in (model, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
 
     from soup_cli.utils.mlx_generation import reject_native_adapter, validate_native_options
 

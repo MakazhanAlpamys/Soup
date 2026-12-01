@@ -180,8 +180,26 @@ contain no `mtp.*` or `model.mtp.*` tensors, Soup passes `--no-mtp` to conversio
 including indexed shards, and leaves the model/config unchanged. Actual MTP tensors
 are preserved. Malformed or missing checkpoint metadata is refused rather than
 treated as absent weights. The selected converter must advertise `--no-mtp` in a
-successful `--help` probe; otherwise choose a compatible checkout with
-`--llama-cpp`. The default `b12423` pin advertises the flag (as the alias of
+successful `--help` probe (allowed 120 s, because the converter imports
+`transformers` before printing help); otherwise choose a compatible checkout with
+`--llama-cpp`.
+
+A merged LoRA adapter is the common case: `transformers` drops `mtp.*` tensors when it
+loads and saves the model, so the merge has none. LoRA does not train the MTP head, so
+the GGUF export copies the base model's head back into the temporary merge before
+conversion. The head is cast to the merged dtype, and the export reports `Kept the base
+model's MTP head (N tensors)`. The GGUF can then draft with `llama-server --spec-type
+draft-mtp`. The base is read from a local directory or the local Hugging Face cache,
+never downloaded. The graft is skipped, with a one-line reason, and `--no-mtp` applies
+when:
+- the adapter's `target_modules` name MTP modules (the trained head cannot be saved);
+- the base is not cached locally;
+- the base checkpoint cannot be read.
+
+Measured on Qwen3.5 with llama.cpp b12833 on CPU, f16 greedy outputs are identical with
+and without drafting. A grafted head drafts 53–57% of tokens after a Kazakh-instruction
+LoRA, against 43% for the untouched base. Drafting pays off from 2B up (+10–25% decode
+speed). On 0.8B the extra layer costs about as much as it saves. The default `b12423` pin advertises the flag (as the alias of
 `--no-nextn`); older pins do not support it.
 The shared safetensors header reader currently refuses unsupported dtypes such as
 `F8_E4M3`; this inspection can therefore refuse an FP8 checkpoint even when its MTP

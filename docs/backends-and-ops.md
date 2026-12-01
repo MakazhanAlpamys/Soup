@@ -161,8 +161,9 @@ training:
     alpha: 32
 ```
 
-MLX backend supports SFT, DPO, ORPO, SimPO, KTO, GRPO and
-[dense BERT embedding fine-tuning](training.md#native-mlx-embedding-fine-tuning).
+MLX backend supports SFT, DPO, ORPO, SimPO, KTO, GRPO,
+[dense BERT embedding fine-tuning](training.md#native-mlx-embedding-fine-tuning) and
+[scalar reward-model training](training.md#native-mlx-reward-model-training).
 The embedding path needs `quantization: none` and `rewind_log: false`. Its
 batching, evaluation and artifact contract are documented separately. `task: preference`
 with `training.preference_loss: dpo`, `orpo` or `simpo` selects the corresponding
@@ -216,7 +217,7 @@ dense text models plus optional ordinary native LoRA; native batch inference's
 [native MLX HTTP serving](serving-and-export.md#native-mlx-http-serving) for the
 three routes, streaming, admission limits and supported request controls.
 
-`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO and GRPO ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
+`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
 
 #### Vocabulary Expansion on MLX
 
@@ -703,6 +704,15 @@ The loader does not auto-detect bare `{"prompt", "answer"}` rows; use `messages`
 The [native embedding trainer](training.md#native-mlx-embedding-fine-tuning) uses
 ordinary Q/V LoRA on a dense BERT-compatible text encoder and saves a native
 embedding adapter. It supports `training.eval_steps` for row-weighted validation.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
+
+#### reward_model on MLX
+
+`task: reward_model` trains ordinary LoRA and a scalar reward head on a dense
+Llama-compatible text base. See [MLX reward models](training.md#native-mlx-reward-model-training) for
+raw preference pairs, validation, the scoring bundle and the Python scoring API.
+MLX reward_model refuses `training.eval_steps` because it validates per epoch.
 
 - **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
 

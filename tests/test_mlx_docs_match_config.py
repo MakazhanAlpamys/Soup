@@ -59,12 +59,14 @@ def test_mlx_eval_steps_docs_cover_supported_tasks() -> None:
     )
     assert preference_passage is not None, "Missing MLX eval_steps preference-task passage"
     documented_preferences = set(re.findall(r"`([a-z_]+)`", preference_passage.group(1)))
-    # GRPO refuses eval_steps, while embedding and SFT honor it.
-    expected_preferences = MLX_TASKS - {"sft", "grpo", "embedding"}
+    # GRPO and reward_model document their own loops; embedding honors eval_steps.
+    expected_preferences = MLX_TASKS - {"sft", "grpo", "embedding", "reward_model"}
     assert documented_preferences == expected_preferences
     grpo_section = _mlx_section(backends, "grpo")
     assert re.search(r"MLX GRPO refuses\s+`training\.eval_steps`", grpo_section)
-    assert documented_preferences | {"grpo"} == MLX_TASKS - {"sft", "embedding"}
+    reward_section = _mlx_section(backends, "reward_model")
+    assert re.search(r"MLX reward_model refuses\s+`training\.eval_steps`", reward_section)
+    assert documented_preferences | {"grpo", "reward_model"} == MLX_TASKS - {"sft", "embedding"}
     assert "Native `task: embedding` also honours that update cadence" in training
 
 
@@ -100,6 +102,6 @@ def test_mlx_dora_refusal_is_listed_in_each_non_sft_task_section() -> None:
 def test_mlx_extra_lists_the_tasks_from_config() -> None:
     models = (DOCS / "models.md").read_text(encoding="utf-8")
     row = next(line for line in models.splitlines() if line.startswith("| `mlx` |"))
-    documented = set(re.findall(r"\b(SFT|DPO|ORPO|SimPO|KTO|GRPO|embedding)\b", row))
+    documented = set(re.findall(r"\b(SFT|DPO|ORPO|SimPO|KTO|GRPO|embedding|reward_model)\b", row))
     assert {task.lower() for task in documented} == MLX_TASKS
     assert "`[train]` is not required" in row

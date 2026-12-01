@@ -275,6 +275,8 @@ REGISTRY: dict[tuple[str, str, str], tuple[SupportEntry, ...]] = {
     # The encoder's changed, unapplied fields are refused at config load; no
     # ignored settings can reach doctor. Its field audit lives in config/mlx_embedding.py.
     ("embedding", "mlx", "text"): (),
+    # #2003: changed unread fields are refused at config load, not gap warnings.
+    ("reward_model", "mlx", "text"): (),
     ("sft", "unsloth", "text"): _UNSLOTH_SFT,
     ("sft", "transformers", "text"): _TRANSFORMERS_TEXT_SFT,
     ("sft", "transformers", "vision"): _TRANSFORMERS_VISION_SFT,
@@ -306,6 +308,18 @@ TRAINER_MODULES: dict[tuple[str, str, str], tuple[str, ...]] = {
         "soup_cli/utils/mlx_embedding_data.py", "soup_cli/utils/mlx_embedding_io.py",
         "soup_cli/trainer/mlx_optim.py", "soup_cli/trainer/mlx_sft.py",
         "soup_cli/trainer/loss_summary.py",
+    ),
+    ("reward_model", "mlx", "text"): (
+        "soup_cli/trainer/mlx_reward_model.py",
+        "soup_cli/trainer/mlx_sft.py",
+        "soup_cli/trainer/mlx_optim.py",
+        "soup_cli/trainer/loss_summary.py",
+        "soup_cli/utils/mlx.py",
+        "soup_cli/utils/mlx_reward.py",
+        "soup_cli/utils/mlx_reward_bundle.py",
+        "soup_cli/utils/mlx_reward_data.py",
+        "soup_cli/utils/mlx_reward_native.py",
+        "soup_cli/utils/seeding.py",
     ),
     ("sft", "mlx", "text"): (
         "soup_cli/trainer/mlx_sft.py",
