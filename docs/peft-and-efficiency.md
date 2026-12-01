@@ -102,6 +102,12 @@ end-to-end CLI speedups. All arms use the same realized tokens and labels.
 | 4096 | on | 0.959x | 1.213x | 1.149x | 43.226 / 23.812 |
 | 8192 | on | 0.929x | 1.197x | 1.096x | 70.962 / 32.132 |
 
+The checkpoint-off OOM rows describe the original card state. The
+[November 14 supplement](../benchmarks/flash-liger-h200-2026-11-10.md#2026-11-14-supplement-shared-h200-gpu1)
+measures the S4096 Liger and FA2+Liger cells on a second shared H200 with more
+headroom; the other six cells still OOM there. Those are a separate source/card
+series, with no same-shape SDPA ratio because its probe still OOMs.
+
 Read exact peaks, run ranges, SM clocks and the full recipe in the record.
 The native SDPA baseline already executed cuDNN flash attention. On this stack
 (torch 2.14.1/CUDA 13.0, FA2 2.8.3.post2, Liger 0.8.5), standalone FA2 was slower;
@@ -112,9 +118,10 @@ held-out quality equivalence or a universal preference for either library.
 The H200 was shared with an idle process holding 49850 MiB, leaving about
 90 GiB headroom. Checkpoint-off long-sequence probes exhausted that headroom;
 those cells have no timing ratio. This is not a dedicated-card capacity limit.
-The record retains all eight probe OOMs and their 40 unrun timing slots, all
+The original record retains all eight probe OOMs and their 40 unrun timing slots, all
 120 successful timings and every activation probe. No model/config defaults
-were changed to obtain the curve.
+were changed to obtain the curve. The later supplement retains its own probes
+and all 40 planned timing slots, including ten successful timing processes.
 
 ---
 
@@ -912,6 +919,61 @@ in the source checkpoint. For checkpoints without selection metadata, leave
 Backward stops at the lowest trainable decoder layer when the input embedding is
 frozen. Resident reentrant checkpointing keeps input gradients. L2L also skips
 activation writes and reverse reads below the cutoff.
+
+### Frozen-prefix activation cache
+
+With `freeze_layers` / `freeze_ratio` and LoRA, the embeddings and the frozen bottom layers give the
+same output for the same batch in every epoch. `training.frozen_prefix_cache: true` stores that
+output on disk during the first epoch and reads it back in later ones, so the frozen layers run
+once per distinct batch instead of once per epoch. Off by default.
+
+```yaml
+training:
+  freeze_ratio: 0.75
+  frozen_prefix_cache: true
+  lora:
+    r: 16
+```
+
+The cache requires static RoPE. It refuses rotary modes that can update during a forward pass,
+including dynamic NTK and LongRoPE, and names the unsupported mode in the error.
+
+An entry is reused only when the frozen weights, the model configuration (RoPE settings
+included), the input ids, the attention mask, the position ids, the activation dtype, the autocast
+state, the device type and the attention implementation are all identical; any difference is a miss
+and the layers run as usual. If a frozen weight changes during the run the run stops with an error
+instead of serving stale entries. The same goes for a forward hook on the embeddings or on a frozen
+layer, which could change the activation: the run stops with an error naming it.
+
+Hits happen per batch. The cache is keyed by the exact batch, so a batch hits only when the same
+rows come together again in a later epoch. That needs a fixed data order: `training.batch_size: 1`
+(every row repeats whatever the order), or a larger batch with `training.curriculum: true` and
+`training.curriculum_metric: length`, which reads the rows in a fixed order. Config loading refuses a
+batch size above 1 (or `auto`) without one of them, because with a shuffled order no batch repeats
+and the cache would only write. A pre-tokenized dataset keeps the shuffled order even with a
+curriculum, so that combination stops when training starts.
+
+Where it lives: `<output>/_frozen_prefix_cache/`, one file per distinct batch. The folder is kept
+after the run, so a later run with the same weights, configuration and data reuses it; delete it
+when you no longer need it. `soup push` leaves it out of the upload, and the other hubs refuse a
+folder that still holds it.
+
+How big it gets: one hidden-state tensor per distinct batch, so up to rows x `data.max_length` x the
+model's hidden size x the bytes of its dtype for the whole training set (a 7B model with a 4096
+hidden size in bf16 at 2048 tokens is 16 MB per row; batches are padded only to their longest row,
+so the real figure is smaller). At start the run prints the directory, this upper bound and the free
+space on that volume. Writing stops, with one notice, when a write would leave less free space than
+the larger of 2 GiB and 5 % of the volume, and when a write fails (for example the disk is full):
+entries already stored are still read, new batches are computed as usual, and the run carries on.
+
+Config loading refuses it outside `task: sft` and without a freeze plan, and where a freeze plan is not applied (`backend` other than
+`transformers`, a non-text model, `stream_layers`), with `training.lora.r: 0` (full fine-tuning),
+`packing`, `multipack`, `gradient_checkpointing`, `training.neftune_alpha` (it adds new noise to the
+embeddings on every step), `training.lora.use_vera` or `training.lora.target_parameters`. It
+supports Mistral and OLMoE decoders on a single device; any other decoder, a run on more than one
+visible GPU through `torch.nn.DataParallel`, `output_router_logits` and `output_attentions` refuse
+when training starts. For an OLMoE model set `training.moe_aux_loss_coeff: 0`, because the cached
+prefix has no router logits.
 
 ## LISA — Layerwise Importance Sampling (v0.71.34)
 

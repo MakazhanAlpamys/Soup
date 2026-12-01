@@ -98,7 +98,7 @@ def _get_dataset_size(cfg) -> tuple[int, bool]:
         except (OSError, ValueError, KeyError, ImportError):
             pass
 
-    return _DEFAULT_DATASET_SIZE, True
+    return int(_DEFAULT_DATASET_SIZE * split), True
 
 
 def _estimate_from_history(

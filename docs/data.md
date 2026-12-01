@@ -995,7 +995,8 @@ Use with `data.format: pre_tokenized` and `data.tokenized_path: ./.soup-tokenize
 
 ## Data Pipeline Pro
 
-Soup speaks the same dataset surface as Axolotl + LlamaFactory + Unsloth — remote URIs, streaming, sharding, multi-dataset interleaving, vocab expansion, and document ingestion all live in one schema.
+The data configuration covers remote URIs, streaming, multi-dataset interleaving,
+vocabulary expansion and document ingestion.
 
 **Remote datasets** are loaded through the matching fsspec backend:
 
@@ -1004,13 +1005,24 @@ data:
   train: s3://my-bucket/datasets/train.jsonl   # also gs:// gcs:// az:// abfs:// abfss:// oci://
   streaming: true
   buffer_size: 8192
-  shards: 4
 ```
 
-**HuggingFace Hub names** (a single `data.train` like `org/dataset`): `data.streaming: true`
-is forwarded to `datasets.load_dataset(..., streaming=True)` and `buffer_size` shuffles
-that stream, then Soup materialises up to 1M rows — the same shape as remote (#689).
-An all-hub *list* with `streaming: true` is still refused (#459). `buffer_size` shuffles the train split only; a capped validation split takes the first N rows unshuffled.
+| `data.train` | `streaming: true` | `buffer_size` | `shards` |
+|---|---|---|---|
+| Single local file | Refused | Refused | Refused |
+| Single Hugging Face Hub dataset name | Passed to HF datasets | Shuffles the streaming train split | Refused |
+| Single remote URI | Uses HF datasets when available | Shuffles on the HF streaming path | Refused |
+| List of local files or remote URIs with `data.interleave` | Uses HF datasets | Shuffles the combined stream | Refused |
+| List of Hub dataset names with `data.interleave` | Refused | Refused | Refused |
+
+Soup materialises up to one million rows on each streaming path and prints a warning
+when it reaches the cap. For a single Hub dataset, the validation split takes the first
+rows up to the cap in their original order. A remote URI falls back to reading JSONL
+with fsspec if HF datasets cannot stream it.
+
+Remove `data.shards` and remove `data.streaming: true` and
+`data.buffer_size` for a single local file. A shard count alone cannot select the shard
+to keep.
 
 **Image and audio paths** in `llava` / `sharegpt4v` / `audio` / `asr` rows resolve the same
 way on every load path: a local file, a local or streaming interleave, a remote URI, a Hub
@@ -1321,8 +1333,11 @@ soup data clean ./data/train.jsonl -o ./data/clean.jsonl --dry-run
 ```
 
 Alpaca holds one exchange per row, so `soup data convert --to alpaca` counts a
-conversation with more turns than that as failed instead of shortening it to
-its last exchange.
+conversation with more turns than that as failed instead of shortening it to its
+last exchange. A row with less than one exchange (a user message with no answer,
+a system message alone, or the answer before the question) is counted as failed
+too. `soup data download --format alpaca` leaves the same rows out and says how
+many.
 
 `soup data filter --perplexity` and `--score-only` require torch and transformers
 (install with `pip install "soup-cli[train]"`). If either package cannot be
@@ -1360,6 +1375,15 @@ failures emit a receipt and retain exit 1. An interrupt during validation emits
 without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
+
+Use `soup data validate ./data/train.jsonl --json` to print one JSON validation
+report on stdout, with the human messages on stderr. The report holds the resolved
+`format`, `valid_rows`, `total`, `skipped_rows`, the `issues` list and the
+validator's statistics. `total` and `issues` include the rows the loader skipped,
+so they match the decision behind the exit code. The exit codes are unchanged: a
+dataset that fails its validity gate still prints the report and exits `2`. An
+input error such as a missing file or an undetectable format exits `3` without a
+report. `--json` cannot be combined with `--result-json`.
 
 For converted conversations, `soup data validate` also reports empty assistant
 answers as an advisory issue. It counts affected rows and turns and shows the first
