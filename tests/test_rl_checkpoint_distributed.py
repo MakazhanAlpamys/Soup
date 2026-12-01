@@ -13,7 +13,12 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.timeout(120)
+pytestmark = pytest.mark.timeout(300)
+
+#: A loaded macOS runner still imported torch and peft after 45 seconds (Soup #3539), so the
+#: start of the workers has its own budget and the deadline of a case begins when both are ready.
+_STARTUP_SECONDS = 150
+_CASE_SECONDS = 45
 
 
 @pytest.fixture(autouse=True)
@@ -145,6 +150,7 @@ def _worker(rank, directory, case):
         model, optimizer, trainer, callbacks = _fixture(
             rank, task=task, output_dir=output_dir, expect_callback_pair=True, **options
         )
+        Path(f"ready-{rank}").touch()
         checkpoint, controller = callbacks
         handler = CallbackHandler(callbacks, trainer.model, None, optimizer, None)
         state = SimpleNamespace(global_step=1)
@@ -449,7 +455,8 @@ def _run_workers(tmp_path, case):
                 ))
 
         waiting_for = 0
-        deadline = time.monotonic() + 45
+        started = False
+        deadline = time.monotonic() + _STARTUP_SECONDS
         while True:
             returncodes = [process.poll() for process in processes]
             unexpected = next((
@@ -462,11 +469,16 @@ def _run_workers(tmp_path, case):
             if None not in returncodes:
                 return
             pending_rank = returncodes.index(None)
+            if not started and all((tmp_path / f"ready-{rank}").exists() for rank in range(2)):
+                started = True
+                deadline = time.monotonic() + _CASE_SECONDS
             if pending_rank != waiting_for:
                 waiting_for = pending_rank
-                deadline = time.monotonic() + 45
+                if started:
+                    deadline = time.monotonic() + _CASE_SECONDS
             if time.monotonic() >= deadline:
-                failure = f"Gloo worker {pending_rank} timed out for {case}"
+                phase = "timed out" if started else "timed out before it was ready"
+                failure = f"Gloo worker {pending_rank} {phase} for {case}"
                 _abort_hung_worker(processes[pending_rank])
                 break
             time.sleep(0.05)
@@ -551,16 +563,37 @@ def test_watchdog_aborts_hung_worker_before_killing_it(tmp_path, monkeypatch):
     def start_worker(command, *, stdout, **_kwargs):
         return hung if command[2] == "0" else peer
 
-    # First call sets the 45 s deadline, the next one is already past it.
+    # First call sets the startup deadline, the next one is already past it.
     monotonic = iter([0.0, 1000.0])
     monkeypatch.setattr(time, "monotonic", lambda: next(monotonic, 1000.0))
     monkeypatch.setattr(subprocess, "Popen", start_worker)
     with pytest.raises(pytest.fail.Exception) as error:
         _run_workers(tmp_path, "mock_flags")
 
-    assert "Gloo worker 0 timed out" in str(error.value)
+    assert "Gloo worker 0 timed out before it was ready for mock_flags" in str(error.value)
     hung.send_signal.assert_called_once_with(signal.SIGABRT)
     hung.kill.assert_called_once()
+
+
+@pytest.mark.parametrize("ready,allowed", [((), 150), ((0,), 150), ((0, 1), 45)])
+def test_the_case_deadline_begins_when_both_workers_are_ready(
+    tmp_path, monkeypatch, ready, allowed,
+):
+    from unittest.mock import Mock
+
+    for rank in ready:
+        (tmp_path / f"ready-{rank}").touch()
+    worker = Mock()
+    worker.poll.return_value = None
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _seconds: now.__setitem__(0, now[0] + 1.0))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: worker)
+    with pytest.raises(pytest.fail.Exception) as error:
+        _run_workers(tmp_path, "mock_flags")
+
+    assert now[0] == allowed
+    assert ("before it was ready" in str(error.value)) == (len(ready) < 2)
 
 
 def test_watchdog_does_not_abort_a_finished_worker():

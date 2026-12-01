@@ -265,6 +265,20 @@ class TestRunExportCheck:
         assert result.exact_match_rate == 1.0
         assert all(r.verdict == "PASS" for r in result.rows)
 
+    @pytest.mark.parametrize("exported,agreement", [("adapted", 1.0), ("base", 0.0)])
+    def test_stub_results_never_claim_fidelity(self, exported, agreement):
+        result = run_export_check(
+            base_gen=lambda _: "base",
+            ref_gen=lambda _: "adapted",
+            exported_gen=lambda _: exported,
+            prompts=["question"], stub=True,
+        )
+        assert result.overall_agreement == agreement
+        assert result.active_prompt_count == 1
+        assert not result.delta_lost
+        assert not result.passed
+        assert result.verdict == "NO_EVIDENCE"
+
     def test_destroyed_delta_fails(self):
         def base_gen(_prompt: str) -> str:
             return "base response"
@@ -668,6 +682,32 @@ class TestExportCheckCLI:
             "--allow-stub",
         ])
         assert result.exit_code == EXIT_GATE_FAILED
+
+    @pytest.mark.parametrize("fmt", ["json", "markdown", "table"])
+    def test_cli_stub_never_reports_a_fidelity_pass(self, tmp_path, monkeypatch, fmt):
+        monkeypatch.chdir(tmp_path)
+        self._setup_dirs(tmp_path)
+        (tmp_path / "prompts.txt").write_text("synthetic", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator", side_effect=OSError("missing")):
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", "adapter", "--exported", "exported",
+                "--prompts", "prompts.txt", "--min-agreement", "0", "--format", fmt,
+                "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_GATE_FAILED, result.output
+        if fmt == "json":
+            data = json.loads(result.stdout)
+            assert data["stub"] is True
+            assert data["passed"] is False
+            assert data["verdict"] == "NO_EVIDENCE"
+            assert len(data["rows"]) == 1
+        elif fmt == "markdown":
+            assert "**Result:** FAIL (NO_EVIDENCE)" in result.stdout
+        else:
+            assert "EXPORT CHECK FAILED" in _clean_output(result.stdout)
+            assert "Stub generators cannot verify export fidelity." in _clean_output(result.stdout)
 
     @pytest.mark.parametrize("use_override", [False, True], ids=["inferred", "explicit"])
     def test_cli_with_mocked_intact_generators_passes(self, tmp_path, monkeypatch, use_override):
