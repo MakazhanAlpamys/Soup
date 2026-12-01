@@ -300,6 +300,7 @@ def infer(
         try:
             model_obj, tokenizer = load_native_model(
                 model_ref, base, trust_remote_code=trust_remote_code,
+                allow_vocab_expansion=True,
             )
         except (ImportError, OSError, ValueError) as exc:
             console.print(f"[red]{for_terminal(str(exc))}[/]")

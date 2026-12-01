@@ -128,6 +128,14 @@ optimizer updates; a triggering report stops further updates and saves the last
 adapter with the actual completed work and termination reason in
 `adapter_config.json`. Recovery and watchdogs on preference tasks remain refused.
 
+Explicit `training.lora.target_modules` names must all match the native model.
+MLX SFT, native preference trainers and GRPO refuse an unmatched name before
+adapter conversion or any optimizer update and list every missing target. Correct
+or remove those names; training no longer silently uses only the matching subset.
+Valid targets and the existing supported conversion types are unchanged. Implicit
+requests (`auto`, `[auto]`, an empty string or an empty list) keep the existing
+default Q/V matching behavior.
+
 For unquantized Llama text SFT, `training.lora.r: 0` selects
 [dense full fine-tuning](training.md#dense-llama-training-on-mlx), including bottom-layer
 freezing and standalone model checkpoints. Trainable weights and AdamW moments use
@@ -230,9 +238,14 @@ embedding matrix in-place:
   $\Delta V \times D \times \text{sizeof(dtype)}$ bytes for tied embeddings (doubled for untied models).
   For example, adding 100 tokens to a 4096-dim bf16 model takes only 800 KB of parameters.
 - **Artifacts:** Checkpoints save adapter weights in standard `adapters.safetensors` (cleaned
-  of new vocabulary weights) alongside `added_tokens.safetensors` and `added_tokens_info.json`.
-  Downstream inference (`soup infer`, `soup chat`) and merge (`soup merge`) currently refuse
-  expanded vocabulary MLX checkpoints until consumer loading is unified ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
+  of new vocabulary weights) alongside `added_tokens.safetensors`, `added_tokens_info.json`
+  and tokenizer files. `soup chat --backend mlx`, `soup infer --backend mlx` (text), and
+  `soup merge --backend mlx` can read those files for dense tied and untied Llama bases
+  trained with ordinary linear LoRA. Keep the complete adapter directory. The merged model
+  contains the enlarged embeddings and tokenizer and reloads independently of the adapter.
+  Expanded adapters remain unsupported in serve, export and evaluation.
+  Quantized bases, DoRA and adaptation of the vocabulary modules themselves are outside this
+  loading path ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
 
 #### DPO on MLX
 

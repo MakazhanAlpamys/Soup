@@ -21,10 +21,21 @@ def policy_hash(policy: dict[str, Any]) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def loop_gate_payload_sha256(payload: dict[str, Any] | Any) -> str:
+    """Canonical SHA-256 over the serialized gated (``--gate loop-v2``) evidence blocks."""
+    gate_payload = {
+        key: payload[key]
+        for key in ("gate", "canary_decides", "corrections", "held_out")
+    }
+    encoded = json.dumps(gate_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def make_binding(
     *, adapter: str | None, task_eval_sha256: str | None,
     source_data_sha256: str | None, data_sha256: str | None,
     suites: list[str], policy: dict[str, Any],
+    loop_gate_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Bind known inputs; unknown inputs stay explicit for ordinary emit flows."""
     from soup_cli.eval.gate import current_baseline_stamp
@@ -46,7 +57,7 @@ def make_binding(
             # Opt-in verification refuses unknowns; default emission stays compatible.
             pass
     stamp = current_baseline_stamp()
-    return {
+    binding: dict[str, Any] = {
         "schema_version": 1,
         "adapter_merkle_root": root,
         "task_eval_sha256": task_eval_sha256,
@@ -57,6 +68,9 @@ def make_binding(
         "policy": policy,
         "policy_sha256": policy_hash(policy),
     }
+    if loop_gate_sha256 is not None:
+        binding["loop_gate_sha256"] = loop_gate_sha256
+    return binding
 
 
 def check_binding(payload: dict[str, Any], expected: dict[str, Any]) -> None:
@@ -82,6 +96,17 @@ def check_binding(payload: dict[str, Any], expected: dict[str, Any]) -> None:
     if (expected["policy"]["task_mode"] in {"judge_score", "pairwise"}
             and expected["policy"]["judge_model_sha256"] is None):
         raise ValueError("provenance for judge modes needs a declared --judge-model")
+    if "gate" in expected["policy"]:
+        got_gate_sha = got.get("loop_gate_sha256")
+        if (
+            not isinstance(got_gate_sha, str)
+            or not _SHA256.fullmatch(got_gate_sha)
+            or got_gate_sha != expected.get("loop_gate_sha256")
+        ):
+            raise ValueError(
+                "stale provenance: gated evidence differs from "
+                "provenance.binding.loop_gate_sha256"
+            )
     if got != expected:
         raise ValueError(
             "stale provenance: artifact, task, training source, suites or policy differs"
@@ -90,10 +115,14 @@ def check_binding(payload: dict[str, Any], expected: dict[str, Any]) -> None:
     # compare equal to an independent block the caller attached to other scores.
     task = payload.get("task")
     benchmarks = payload.get("benchmarks")
-    if (not isinstance(task, dict) or task.get("mode") != expected["policy"]["task_mode"]
-            or not isinstance(benchmarks, dict)
-            or set(benchmarks) != set(expected["suites"]["names"])):
+    if (
+        not isinstance(task, dict) or task.get("mode") != expected["policy"]["task_mode"]
+        or not isinstance(benchmarks, dict)
+        or set(benchmarks) != set(expected["suites"]["names"])
+    ):
         raise ValueError("provenance does not describe the evidence task mode or benchmark set")
+    if "gate" in expected["policy"] and payload.get("gate") != expected["policy"]["gate"]:
+        raise ValueError("provenance does not describe the evidence gate")
     # The reward function the scores name (``task.reward``: what the evidence's reader and its
     # replay print) must be the one the binding recorded: the binding is hash-checked above, the
     # task block is not, and a hand-edited ``fn`` or ``sha256`` would otherwise pass.

@@ -299,7 +299,9 @@ soup export --model ./merged --format onnx --validate-onnx \
 ```
 
 The prompt file is UTF-8, one text per line, or `.jsonl` with one
-`{"prompt": "..."}` object per line. The check uses the same token IDs for the source
+`{"prompt": "..."}` object per line. Convert a JSON array to one of these formats.
+If you previously used a plain-text file named `prompts.json`, rename it to `prompts.txt`.
+The check uses the same token IDs for the source
 model and ONNX Runtime, compares **all logits**, and prints maximum absolute error,
 element-weighted mean absolute error, the tolerance and PASS/FAIL. It runs both models
 on CPU in float32, one prompt at a time, without a chat template, padding or truncation.
@@ -332,8 +334,9 @@ validation arguments print `ONNX validation input error` and exit 3; an unusable
 comparison prints `ONNX validation could not run` and exits 3. These existing export
 option-conflict codes are unchanged with or without the validation flag.
 
-A failed check leaves the exported files for inspection,
-does not print the completion panel and does not register the export. For an adapter,
+If the numerical check fails or cannot run after export, the diagnostic names the
+output directory and says validation did not pass. The exported files remain for
+inspection. The command skips the completion panel and registry attachment. For an adapter,
 the reference is its freshly merged model, checked before the temporary merge is removed.
 Without `--validate-onnx`, export behaviour is unchanged; `--prompts` and `--atol` require
 the flag.
@@ -1184,7 +1187,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 186 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 187 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1193,7 +1196,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (186 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (187 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false
