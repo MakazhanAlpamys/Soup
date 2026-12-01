@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from pydantic import ValidationError
@@ -841,3 +842,126 @@ def test_the_model_check_refuses_a_bad_component_list(components):
     config = SimpleNamespace(model_type="llama", pretraining_tp=1, hidden_act="silu")
     with pytest.raises(ValueError, match="must be unique rms_norm and/or swiglu"):
         validate_streaming_liger_model_config(config, components)
+
+
+def _stub_liger(monkeypatch, *, missing=False):
+    """Upstream operations that only record their forward; returns Soup's two subclasses."""
+    import sys
+    from types import ModuleType
+
+    import torch
+
+    from soup_cli.utils.liger_streaming import _load_liger_ops
+
+    class LigerRMSNormFunction(torch.autograd.Function):
+        @staticmethod
+        def forward(ctx, hidden, *_args):
+            return ("upstream", tuple(hidden.shape))
+
+    modules = {name: ModuleType(name) for name in (
+        "liger_kernel", "liger_kernel.ops", "liger_kernel.ops.rms_norm",
+        "liger_kernel.ops.swiglu",
+    )}
+    modules["liger_kernel.ops.rms_norm"].LigerRMSNormFunction = LigerRMSNormFunction
+    modules["liger_kernel.ops.swiglu"].LigerSiLUMulFunction = type(
+        "LigerSiLUMulFunction", (torch.autograd.Function,), {}
+    )
+    if missing:
+        del modules["liger_kernel.ops.swiglu"].LigerSiLUMulFunction
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    return _load_liger_ops()
+
+
+def test_a_liger_without_the_operations_is_refused(monkeypatch):
+    with pytest.raises(ValueError, match="requires working Liger/Triton CUDA imports"):
+        _stub_liger(monkeypatch, missing=True)
+
+
+def test_width_4096_uses_the_compatibility_kernel_and_other_widths_the_upstream_one(monkeypatch):
+    import torch
+
+    from soup_cli.utils import _liger_streaming_kernels
+
+    rms, _swiglu = _stub_liger(monkeypatch)
+    calls = []
+
+    def normalized(hidden, eps):
+        calls.append((tuple(hidden.shape), eps))
+        return "result", "flat", "inverse"
+
+    monkeypatch.setattr(_liger_streaming_kernels, "normalized_forward", normalized)
+    saved = []
+    ctx = SimpleNamespace(save_for_backward=lambda *tensors: saved.append(tensors))
+    assert rms.forward(ctx, torch.zeros(2, 4096), None, 1e-5, 0.0, "llama", False) == "result"
+    assert calls == [((2, 4096), 1e-5)] and saved == [("flat", "inverse")]
+    assert (ctx.epsilon, ctx.elementwise_affine, ctx.in_place) == (1e-5, False, False)
+    for width in (4095, 8192):
+        assert rms.forward(ctx, torch.zeros(1, width), None, 1e-5, 0.0, "llama", False) == (
+            "upstream", (1, width)
+        )
+    assert len(calls) == 1
+    for changed in (
+        ("weight", 0.0, "llama", False), (None, 1.0, "llama", False),
+        (None, 0.0, "gemma", False), (None, 0.0, "llama", True),
+    ):
+        weight, offset, mode, in_place = changed
+        with pytest.raises(ValueError, match="streamed RMS compatibility core must be unweighted"):
+            rms.forward(ctx, torch.zeros(1, 4096), weight, 1e-5, offset, mode, in_place)
+
+
+@pytest.mark.parametrize(("affine", "in_place"), [(True, False), (False, True)])
+def test_the_rms_backward_refuses_a_weighted_or_in_place_core(monkeypatch, affine, in_place):
+    import torch
+
+    rms, _swiglu = _stub_liger(monkeypatch)
+    ctx = SimpleNamespace(
+        elementwise_affine=affine, in_place=in_place, epsilon=1e-5,
+        saved_tensors=(torch.ones(1, 4), torch.ones(1)),
+    )
+    with pytest.raises(ValueError, match="requires an unweighted out-of-place core"):
+        rms.backward(ctx, torch.ones(1, 4))
+
+
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ({"dtensor_metadata": object()}, "streamed SwiGLU requires local tensors"),
+        ({"gate_multiplier": 2}, "streamed SwiGLU requires unit multipliers"),
+        ({"down_multiplier": 2}, "streamed SwiGLU requires unit multipliers"),
+        ({}, None),
+    ],
+)
+def test_the_swiglu_backward_refuses_what_it_does_not_differentiate(monkeypatch, change, message):
+    import torch
+
+    _rms, swiglu = _stub_liger(monkeypatch)
+    gate, up = torch.tensor([[0.5, -1.0]]), torch.tensor([[2.0, 3.0]])
+    ctx = SimpleNamespace(**{
+        "dtensor_metadata": None, "saved_tensors": (gate, up), "gate_multiplier": 1,
+        "down_multiplier": 1, **change,
+    })
+    if message is not None:
+        with pytest.raises(ValueError, match=message):
+            swiglu.backward(ctx, torch.ones(1, 2))
+        return
+    gate.requires_grad_(True)
+    up.requires_grad_(True)
+    expected = torch.autograd.grad(
+        (torch.nn.functional.silu(gate) * up).sum(), (gate, up)
+    )
+    actual = swiglu.backward(ctx, torch.ones(1, 2))
+    assert all(torch.allclose(got, want) for got, want in zip(actual[:2], expected))
+
+
+@pytest.mark.parametrize("shape", [(1, 4095), (1, 8192), (0, 4096)])
+def test_the_compatibility_kernel_refuses_rows_it_was_not_built_for(monkeypatch, shape):
+    import torch
+
+    from soup_cli.utils import _liger_streaming_kernels
+
+    monkeypatch.setattr(_liger_streaming_kernels, "_kernel", lambda: pytest.fail("kernel built"))
+    with pytest.raises(ValueError, match="requires nonempty FP32 rows of width 4096"):
+        _liger_streaming_kernels.normalized_forward(torch.zeros(shape), 1e-5)
+    with pytest.raises(ValueError, match="requires nonempty FP32 rows of width 4096"):
+        _liger_streaming_kernels.normalized_forward(torch.zeros(1, 4096).bfloat16(), 1e-5)
