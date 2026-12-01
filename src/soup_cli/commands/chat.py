@@ -123,6 +123,7 @@ def chat(
         try:
             model_obj, tokenizer = load_native_model(
                 str(model_path), base_model, trust_remote_code=trust_remote_code,
+                allow_vocab_expansion=True,
             )
         except (ImportError, OSError, ValueError) as exc:
             console.print(terminal_text(exc, "red"))

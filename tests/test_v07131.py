@@ -1632,6 +1632,32 @@ class TestEvolveCli:
         finally:
             os.remove(path)
 
+    def test_plan_only_keeps_both_seeds_with_a_utf8_bom(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from soup_cli.commands.data import _evolve_load_prompts, app
+
+        monkeypatch.chdir(tmp_path)
+        rows = '{"prompt": "write a poem"}\n{"instruction": "sort a list"}\n'
+        plain = tmp_path / "plain.jsonl"
+        with_bom = tmp_path / "with-bom.jsonl"
+        plain.write_text(rows, encoding="utf-8")
+        with_bom.write_text(rows, encoding="utf-8-sig")
+
+        runner = CliRunner()
+        for path in (plain, with_bom):
+            result = runner.invoke(
+                app,
+                ["evolve", "--input", str(path), "--provider", "ollama", "--model", "m",
+                 "--plan-only"],
+            )
+            assert result.exit_code == 0, (result.output, repr(result.exception))
+            assert "Seeds: 2" in _plain(result.output)
+
+        assert _evolve_load_prompts(str(with_bom)) == _evolve_load_prompts(str(plain)) == [
+            "write a poem", "sort a list",
+        ]
+
     def test_reject_output_outside_cwd(self):
         import os
 

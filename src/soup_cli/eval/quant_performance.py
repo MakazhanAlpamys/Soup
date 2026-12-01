@@ -21,6 +21,7 @@ class ModelPerformance:
     repeat_latency_ms: list[float]
     latency_samples_ms: list[list[float]]
     generated_token_samples: list[list[int]]
+    max_new_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -33,7 +34,7 @@ class PerformanceComparison:
     latency_ranges_overlap: bool | None
     warmup: int
     repeats: int
-    max_new_tokens: int = 256
+    max_new_tokens: int | None = None
     timing_scope: str = (
         "synchronized prompt generation including tokenize/copy/decode; excludes load"
     )
@@ -144,6 +145,9 @@ def measure_model(
             tokens.append(task_tokens)
         total_ms = sum(sum(row) for row in latencies)
         total_tokens = sum(sum(row) for row in tokens)
+        token_budget = getattr(generator, "max_new_tokens", None)
+        if type(token_budget) is not int or token_budget < 1:
+            token_budget = None
         metrics = ModelPerformance(
             device=str(generator.device), dtype=str(generator.dtype),
             latency_ms=total_ms / (len(tasks) * repeats),
@@ -152,6 +156,7 @@ def measure_model(
             repeat_latency_ms=[sum(row[i] for row in latencies) / len(tasks)
                                for i in range(repeats)],
             latency_samples_ms=latencies, generated_token_samples=tokens,
+            max_new_tokens=token_budget,
         )
         return score / len(tasks), metrics
     finally:
@@ -175,6 +180,7 @@ def percent_change(before: float | None, after: float | None) -> float | None:
 def compare_performance(
     before: ModelPerformance, after: ModelPerformance, *, warmup: int, repeats: int,
 ) -> PerformanceComparison:
+    shared_budget = before.max_new_tokens if before.max_new_tokens == after.max_new_tokens else None
     overlap = None
     if repeats > 1:
         # A descriptive observed range, not a confidence interval/significance test.
@@ -191,6 +197,7 @@ def compare_performance(
             before.peak_gpu_memory_bytes, after.peak_gpu_memory_bytes,
         ),
         latency_ranges_overlap=overlap, warmup=warmup, repeats=repeats,
+        max_new_tokens=shared_budget,
     )
 
 
@@ -212,6 +219,10 @@ def performance_rows(performance: PerformanceComparison) -> list[tuple[str, str,
 
 def performance_note(performance: PerformanceComparison) -> str:
     a, b = performance.before, performance.after
+    if performance.max_new_tokens is None:
+        budget = f"before:{a.max_new_tokens or 'unknown'}, after:{b.max_new_tokens or 'unknown'}"
+    else:
+        budget = str(performance.max_new_tokens)
     if performance.latency_ranges_overlap is None:
         noise = "one repeat: noise cannot be estimated"
     elif performance.latency_ranges_overlap:
@@ -228,6 +239,6 @@ def performance_note(performance: PerformanceComparison) -> str:
     return (
         f"Informational performance; {a.device}/{a.dtype} -> {b.device}/{b.dtype}; "
         f"warmup={performance.warmup}, repeats={performance.repeats}, "
-        f"max_new_tokens={performance.max_new_tokens}; {ranges}; {noise}. "
+        f"max_new_tokens={budget}; {ranges}; {noise}. "
         f"{token_note}Quality alone determines the exit code."
     )

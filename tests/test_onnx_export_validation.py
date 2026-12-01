@@ -3,6 +3,7 @@
 import importlib
 import json
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock
 
@@ -98,6 +99,44 @@ def test_requested_gate_controls_completion_and_registry(tmp_path, monkeypatch, 
                         "texts": ["Hello world"], "atol": 0.001, "trust": False}
 
 
+@pytest.mark.parametrize("numerical_failure,code", [(True, 2), (False, 3)])
+def test_failed_validation_names_the_output_left_on_disk(
+    tmp_path, monkeypatch, numerical_failure, code,
+):
+    monkeypatch.chdir(tmp_path)
+    export = importlib.import_module("soup_cli.commands.export")
+    checker = _checker()
+    output_dir = Path("exported")
+    output_dir.mkdir()
+    existing = output_dir / "keep.txt"
+    existing.write_bytes(b"existing")
+    prompts = Path("prompts.txt")
+    prompts.write_text("Hello world\n", encoding="utf-8")
+
+    def write_graph(**kwargs):
+        (Path(kwargs["output"]) / "model.onnx").write_bytes(b"fake ONNX")
+
+    _fake_exporter(monkeypatch, write_graph)
+
+    def validate(source, output, texts, *, atol, trust_remote_code):
+        if not numerical_failure:
+            raise checker.OnnxValidationError("unsupported graph")
+        return checker.OnnxValidationResult(1.0, 0.25, 8, 1, atol)
+
+    monkeypatch.setattr(checker, "validate_onnx_export", validate)
+    attach = Mock()
+    monkeypatch.setattr(export, "_maybe_attach_export", attach)
+    result = _invoke(tmp_path, ["--validate-onnx", "--prompts", str(prompts),
+                                "--output", str(output_dir)])
+    assert result.exit_code == code, result.output
+    output = _plain(result.output)
+    assert (output_dir / "model.onnx").read_bytes() == b"fake ONNX"
+    assert existing.read_bytes() == b"existing"
+    assert "ONNX Export Complete" not in output
+    attach.assert_not_called()
+    assert "ONNX output remains at exported. Validation did not pass." in output
+
+
 @pytest.mark.parametrize("args,message", [
     (["--validate-onnx"], "--validate-onnx requires an explicit --prompts file."),
     (["--atol", "0.1"], _ONNX_ONLY_MESSAGE),
@@ -114,6 +153,19 @@ def test_bad_validation_options_stop_before_export(tmp_path, monkeypatch, args, 
     assert f"ONNX validation input error: {message}" in _plain(result.output)
     exporter.assert_not_called()
     assert "ONNX Export Complete" not in result.output
+
+
+@pytest.mark.parametrize("suffix", [".json", ".JSON"])
+def test_json_prompt_file_is_refused_before_export(tmp_path, monkeypatch, suffix):
+    exporter = _fake_exporter(monkeypatch, action=AssertionError("unexpected export"))
+    prompts = tmp_path / f"prompts{suffix}"
+    prompts.write_text('["first", "second"]\n', encoding="utf-8")
+
+    result = _invoke(tmp_path, ["--validate-onnx", "--prompts", str(prompts)])
+
+    assert result.exit_code == 3, result.output
+    assert "--prompts does not support .json" in _plain(result.output)
+    exporter.assert_not_called()
 
 
 @pytest.mark.parametrize("flag", ["--verbose", "--no-install-deps"])

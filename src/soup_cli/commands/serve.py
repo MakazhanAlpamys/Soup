@@ -1323,6 +1323,22 @@ def serve(
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
+def _recorded_serve_base_revision(model_path: Path, base_model: str) -> str | None:
+    from soup_cli.utils.run_provenance import recorded_adapter_base, recorded_base_kwargs
+
+    adapter = str(model_path)
+    if recorded_adapter_base(adapter) != base_model:
+        return None
+    return recorded_base_kwargs(adapter, base_model).get("revision")
+
+
+def _report_serve_base_revision(revision: str | None) -> None:
+    if revision is None:
+        console.print("[dim]Base revision: unknown (legacy, local source or base override)[/]")
+    else:
+        console.print(f"[dim]Base revision: {revision} (recorded run)[/]")
+
+
 def _serve_vllm(
     model_path: Path,
     base_model: Optional[str],
@@ -1345,6 +1361,16 @@ def _serve_vllm(
     """
     from soup_cli.utils.vllm import create_vllm_app, create_vllm_engine
 
+    base_revision = None
+    if is_adapter and base_model:
+        base_revision = _recorded_serve_base_revision(model_path, base_model)
+        if base_revision is not None:
+            from vllm import envs
+
+            if envs.VLLM_USE_MODELSCOPE:
+                base_revision = None
+        _report_serve_base_revision(base_revision)
+
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(
         model_path=str(model_path),
@@ -1358,6 +1384,7 @@ def _serve_vllm(
         quantization=quantization,
         trust_remote_code=trust_remote_code,
         max_model_len=max_model_len,
+        base_revision=base_revision,
     )
     console.print("[bold green]vLLM engine ready![/]")
 
@@ -1371,6 +1398,7 @@ def _serve_vllm(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     if tokenizer is None:
         console.print(
@@ -1404,6 +1432,8 @@ def _load_serve_tokenizer(
     model_path: Path,
     base_model: Optional[str],
     trust_remote_code: bool = False,
+    *,
+    base_revision: Optional[str] = None,
 ):
     """Load the tokenizer whose chat template the vLLM backend applies (#332).
 
@@ -1418,8 +1448,12 @@ def _load_serve_tokenizer(
 
     for candidate in candidates:
         try:
+            revision_kwargs = (
+                {"revision": base_revision}
+                if base_revision is not None and candidate != str(model_path) else {}
+            )
             return AutoTokenizer.from_pretrained(
-                candidate, trust_remote_code=trust_remote_code
+                candidate, trust_remote_code=trust_remote_code, **revision_kwargs
             )
         except Exception as exc:  # noqa: BLE001 — any load failure is a fallback
             logger.debug("tokenizer load failed for %s: %s", candidate, exc)
@@ -1586,6 +1620,14 @@ def _serve_sglang(
     """
     from soup_cli.utils.sglang import create_sglang_app, create_sglang_runtime
 
+    base_revision = None
+    if is_adapter and base_model:
+        # Cover ModelScope settings recognized by the old loader and the newer server args.
+        use_modelscope = os.getenv("SGLANG_USE_MODELSCOPE", "").lower() in ("true", "1", "yes", "y")
+        if not use_modelscope:
+            base_revision = _recorded_serve_base_revision(model_path, base_model)
+        _report_serve_base_revision(base_revision)
+
     if trust_remote_code:
         console.print(
             Panel(
@@ -1617,6 +1659,7 @@ def _serve_sglang(
         tensor_parallel_size=tensor_parallel,
         mem_fraction_static=gpu_memory_utilization,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     console.print("[bold green]SGLang runtime ready![/]")
 
@@ -1631,6 +1674,7 @@ def _serve_sglang(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
 
     # A failure here is announced, never silent -- the same three-branch
