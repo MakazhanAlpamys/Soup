@@ -760,3 +760,84 @@ def test_resident_liger_is_still_priced_as_a_fused_loss(monkeypatch):
 
 def test_streamed_cut_ce_is_still_priced_as_a_fused_loss(monkeypatch):
     assert _fused_loss_of(monkeypatch, use_cut_ce=True) == ("use_cut_ce",)
+
+
+def _streamed_llama(layers=2):
+    """A bare Llama behind Soup's wrappers: enough structure for the install checks."""
+    import torch
+    from transformers import LlamaConfig, LlamaForCausalLM
+
+    from soup_cli.utils.layer_stream_runtime import _streamed_layer_class
+
+    base = LlamaForCausalLM(
+        LlamaConfig(
+            hidden_size=8, intermediate_size=16, num_hidden_layers=layers, vocab_size=16,
+            num_attention_heads=2, num_key_value_heads=2,
+        )
+    ).requires_grad_(False)
+    cls, wrapped = _streamed_layer_class(), []
+    for inner in base.model.layers:
+        layer = cls.__new__(cls)
+        torch.nn.Module.__init__(layer)
+        layer.inner, layer.use_checkpoint = inner, True
+        wrapped.append(layer)
+    base.model.layers = torch.nn.ModuleList(wrapped)
+    model = torch.nn.Module()
+    model.get_base_model = lambda: base
+    return model, base
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        ("no_layers", "requires Soup's checkpointed decoder wrappers"),
+        ("unwrapped", "requires Soup's checkpointed decoder wrappers"),
+        ("no_checkpoint", "requires Soup's checkpointed decoder wrappers"),
+        ("norm", "requires unpatched LlamaRMSNorm instances"),
+        ("mlp", "requires unpatched LlamaMLP instances"),
+        ("trainable_norm", "requires frozen base norms"),
+        (None, None),
+    ],
+)
+def test_the_install_checks_the_structure_before_any_forward(monkeypatch, case, message):
+    import torch
+
+    from soup_cli.utils import liger_streaming
+
+    loaded = []
+    monkeypatch.setattr(liger_streaming, "_assert_no_global_liger", lambda: None)
+    monkeypatch.setattr(
+        liger_streaming, "_load_liger_ops", lambda: loaded.append(1) or (None, None)
+    )
+    model, base = _streamed_llama()
+    inner = base.model.layers[1].inner
+    if case == "no_layers":
+        base.model.layers = torch.nn.ModuleList()
+    elif case == "unwrapped":
+        base.model.layers[1] = inner
+    elif case == "no_checkpoint":
+        base.model.layers[1].use_checkpoint = False
+    elif case == "norm":
+        inner.input_layernorm = torch.nn.LayerNorm(8).requires_grad_(False)
+    elif case == "mlp":
+        inner.mlp = torch.nn.Identity()
+    elif case == "trainable_norm":
+        base.model.norm.weight.requires_grad_(True)
+    if case is None:
+        counts = liger_streaming.apply_streaming_liger(model, ["rms_norm", "swiglu"])
+        assert counts == {"rms_norm": 5, "swiglu": 2}
+        return
+    with pytest.raises(ValueError, match=message):
+        liger_streaming.apply_streaming_liger(model, ["rms_norm", "swiglu"])
+    assert loaded == [] and "forward" not in vars(base.model.norm)
+
+
+@pytest.mark.parametrize("components", [[], ["swiglu", "swiglu"], ["rope"], ["rms_norm", "x"]])
+def test_the_model_check_refuses_a_bad_component_list(components):
+    from types import SimpleNamespace
+
+    from soup_cli.utils.liger_streaming import validate_streaming_liger_model_config
+
+    config = SimpleNamespace(model_type="llama", pretraining_tp=1, hidden_act="silu")
+    with pytest.raises(ValueError, match="must be unique rms_norm and/or swiglu"):
+        validate_streaming_liger_model_config(config, components)
