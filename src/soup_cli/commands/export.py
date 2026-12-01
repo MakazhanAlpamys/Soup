@@ -178,6 +178,10 @@ def export(
 
     # v0.53.10 #152 — pre-fetch the base model from a non-HF hub. ``model``
     # is typically a local merged dir / adapter dir; only ``base`` is rewritten.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base)
+
     if hub and hub != "hf":
         from soup_cli.utils.hubs import apply_hub_to_cli_model
 

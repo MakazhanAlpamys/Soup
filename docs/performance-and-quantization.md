@@ -852,6 +852,30 @@ Set while `stream_layers: false` the key is rejected as a footgun, like the othe
 
 ### Sizing a streaming run (v0.72.3)
 
+**Early adapter memory check.** With `training.stream_layers` on CUDA, Soup resolves the
+LoRA targets and ranks on a model skeleton before loading checkpoint weights or preparing
+layer shards. The estimate uses the shapes of the resulting adapters, including per-module
+ranks and expert projections. Soup compares the persistent adapter tensors with free VRAM
+plus PyTorch's unused memory reserve, or with the byte limit set by
+`training.stream_vram_override`. This check also runs when `training.stream_vram_probe`
+is enabled.
+
+If the adapter exceeds the limit, Soup reports the required and available bytes. For a
+supported optimizer profile, the message breaks down the adapter weights, gradients and
+optimizer tensors. The estimate covers ordinary FP32 AdamW, SGD without momentum, Adagrad,
+RMSprop without momentum or centering, Adafactor without a first moment, and standard
+LoRA-FA. The non-paged 8-bit AdamW estimate is specific to bitsandbytes 0.50.2. Optimizer
+step counters stored on the CPU count toward host memory. When the optimizer cost is
+unknown, adapter weights alone can still trigger a refusal.
+
+Soup may suggest an attention-only target pattern or one that also includes shared experts
+if the smaller adapter fits. To use a suggestion, copy its
+`training.lora.target_modules` pattern and set `training.moe_lora: false`. Lowering the
+LoRA rank also reduces the adapter budget.
+
+A fitting adapter proceeds to the usual streaming setup. The later peak VRAM forecast still
+accounts for the memory needed by base buffers and activations.
+
 Streaming bounds the **weights**. It does nothing for activations or for the logits
 tensor, and both scale with `batch × seq`. On a large-vocabulary model that second term
 dominates everything else: measured on Qwen2.5-0.5B (vocab 151 936) at batch 8, S=512,
@@ -2144,7 +2168,7 @@ training:
     enabled: true
     gpu_budget_mib: 7000     # a target for torch's peak allocated memory; unset = whatever fits stays resident
     activations: auto        # auto | resident | offload
-    int8_backward: auto      # auto | on | stash | off (off = exact mode)
+    int8_backward: auto      # auto | auto_forward | on | stash | off (off = exact mode)
     int8_rounding: grad      # grad = stochastic rounding of the gradients (default) | stochastic | nearest
     on_unsupported: error    # error | stock
 ```
@@ -2152,6 +2176,7 @@ training:
 - **What `soup train` does.** Before it loads anything it checks the machine (Linux or WSL2, Triton, one visible CUDA GPU of compute capability 8.0 or newer with bf16), the model's config and the settings, and prints the memory plan. A run the kernels cannot take stops with every reason and the way out (`on_unsupported: error`, the default), or says why and trains the stock step (`on_unsupported: stock`). Pinned host RAM or GPU memory that is not free right now is refused unless `--allow-oom-attempt`. The generic hardware-fit estimate prices a run that checkpoints its activations and builds its logits, so it is skipped for a run the kernels take: the planner's estimate is the one checked against the card (`soup profile` still prices the stock step). `training.batch_size: auto` is refused, because the plan is made for the batch.
 - **While it trains.** The log carries `[packed_lora]` lines (the model it read, the int8 start-up check, the plan) and, at the end, `steps: N packed, M stock`. A step is stock when the kernels cannot take that batch, for example one that is not right-padded; the reason is counted and printed once. The trainer's `entropy`, `mean_token_accuracy` and `num_tokens` columns and the rewind log are fed as usual. Evaluation, generation, merge and save use the stock forward, with any table that was parked in host memory put back on the GPU first. The hook is on the model only while `trainer.train()` runs.
 - **Numerics.** `int8_backward: auto` runs the three MLP input-gradient GEMMs in int8 when a start-up check on the first layer passes (cosine of `d_x` against the compute-dtype path of at least 0.998 with stochastic rounding, 0.999 with round-to-nearest). `int8_rounding: grad` rounds the two gradient quantisers stochastically, which is unbiased; round-to-nearest zeroes every entry below half a step of its row's largest value, a bias that showed as a training loss drifting above plain Soup's in the challenge runs the kernels come from. `int8_backward: off` is the exact mode. Historical comparisons against the stock step before #2609 / #2683 are in [`benchmarks/packed-lora-gpu-tests-2026-11-08.md`](../benchmarks/packed-lora-gpu-tests-2026-11-08.md) (layers) and [`benchmarks/packed-lora-wired-2026-11-08.md`](../benchmarks/packed-lora-wired-2026-11-08.md) (a whole `soup train` run). Agreement with the current stock step on Qwen3-1.7B (three seeds, 500 steps, held-out loss included) is in [`benchmarks/packed-lora-qwen3-2026-12-01.md`](../benchmarks/packed-lora-qwen3-2026-12-01.md); Qwen2.5 still needs that run.
+- **Int8 forward (`int8_backward: auto_forward`, off by default).** As `auto`, and the forward's gate and up products run in int8 too, with the 64 input columns of largest mean magnitude (chosen on each layer's first batch; chosen again if a run is resumed) multiplied in the compute dtype. The result is approximate. Faster on a wide model: Qwen2.5-7B (hidden size 3584) on an RTX 5070 Laptop trained at 1.117 times the tokens per second of `auto` (one seed on this code; 1.115 to 1.127 with three seeds of its prototype), held-out loss within 0.036 % (bar: 0.1 %), torch peak allocated +0.11 %, reserved not higher. Slower on a narrow one: 0.95 times on Qwen3-0.6B (1024) on an RTX 3050 Laptop (12 steps). Below a hidden size of 1536 a line in the log says so. It is refused by name, not skipped, when the start-up gradient check fails, the start-up comparison with the plain arithmetic fails, the hidden size is under 128 or a step holds 16 tokens or fewer. Record, clocks and the mid-width row: [`benchmarks/packed-lora-int8-forward-2026-12-01.md`](../benchmarks/packed-lora-int8-forward-2026-12-01.md).
 - **Budget.** `gpu_budget_mib` is a target for torch's peak allocated memory, planned from a fit to measurements: an estimate with a margin (2 % of the budget plus 64 MiB) and a per-step guard that lowers the number of resident layers after a step that went over, not a guarantee. The planner keeps every 4-bit weight on the GPU and spends the rest on the saved activations of the last layers, then on the lm_head and the embedding; the others go to pinned host memory, which is the price of a small budget (`soup train` checks it against the free RAM). A budget below the floor of the model and batch is refused with the smallest budget that works.
 - **Scope.** `task: sft`, `backend: transformers`, text, `quantization: 4bit` with double quantisation, `lora.dropout: 0`, one GPU, Linux (WSL2 included), compute capability 8.0 or newer. Qwen2 and dense Qwen3 (`qwen3`; the whole-run record is on Qwen3-1.7B on one card, so other Qwen3 sizes rest on the layer tests). Qwen3 MoE and every other architecture are refused. Refused with the reason beside the other kernel switches: other architectures and tasks, DoRA, VeRA, `use_liger`, `use_cut_ce`, `fast_lora`, `use_flash_attn`, `packing`, `multipack`, `neftune_alpha`, `stream_layers`, `activation_offloading`, GaLore, LoRA-FA, LISA, Spectrum, `quantization_aware: fp8`, RAFT rows. fp16 on a T4 is not validated with the current kernels.
 - **Support is probed, not tabulated.** At start-up the kernels run on tiny inputs against PyTorch, the NF4 decoder is compared with bitsandbytes on the first weight, and the signature of torch's private memory-efficient attention ops is read from the installed torch.
