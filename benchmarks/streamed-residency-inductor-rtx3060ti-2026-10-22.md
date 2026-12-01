@@ -66,8 +66,8 @@ stopped at staging admission.
 
 ## 4. Commands
 
-The executed setup, worker, model-preparation script and benchmark live at the evidence
-commit. The archived setup invokes the worker below. It generates the per-arm
+The executed setup, worker, model-preparation script and benchmark are not published
+with this record. The archived setup invokes the worker below. It generates the per-arm
 `entry.py` invocations, including the selected Inductor modes and native capacity repeat.
 
 ```bash

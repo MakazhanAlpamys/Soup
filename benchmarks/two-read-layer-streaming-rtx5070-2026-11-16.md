@@ -76,4 +76,4 @@ and should travel together. `training.l2l`, `training.l2l_grouped_expert_routes`
 
 Evidence: benchmarks/evidence/two-read-layer-streaming-rtx5070-2026-11-16/
 
-5 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+5 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

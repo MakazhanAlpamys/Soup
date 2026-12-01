@@ -79,4 +79,4 @@ layer-to-layer throughput evidence. `training.stream_partial_ram` and
 
 Evidence: benchmarks/evidence/streamed-partial-ram-nvme-rtx4090-2026-10-31/
 
-6 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+6 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

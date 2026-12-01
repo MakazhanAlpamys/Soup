@@ -76,4 +76,4 @@ The step gate excludes setup, export and saving. The measured overlay predates p
 
 Evidence: benchmarks/evidence/streamed-weight-activation-cache-rtx4060-2026-10-22/
 
-4 of the 6 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+4 of the 6 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

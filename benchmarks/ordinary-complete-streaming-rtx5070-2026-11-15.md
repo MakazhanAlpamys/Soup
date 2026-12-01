@@ -77,4 +77,4 @@ evidence for k=4 and k=8 is absent. `training.l2l`, `training.l2l_grouped_expert
 
 Evidence: benchmarks/evidence/ordinary-complete-streaming-rtx5070-2026-11-15/
 
-6 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+6 of the 9 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
