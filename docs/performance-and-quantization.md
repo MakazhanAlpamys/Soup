@@ -1271,16 +1271,25 @@ training:
 | `l2l_spill_dir` | `null` | Where activations that do not fit the host-RAM budget are spilled. Default: `_l2l_spill` in the run's output directory. |
 | `l2l_activation_codec` | `none` | How activations are stored between layers. Only `none` launches. |
 | `l2l_auto_k` | `false` | Let a memory planner choose k. Refused for now: it plans the window of a MoE model. |
+| `l2l_two_read_experts` | `false` | Experimental. Replay routing during recompute. |
+| `l2l_grouped_expert_routes` | `false` | Experimental. Gather expert routes in one `nonzero`. |
 
-- **Scope.** Llama and Mistral models on a single GPU, bf16 or fp32 (not fp16: the step runs backward itself, so the grad scaler would never see the loss). A MoE model is refused with `L2L on a MoE model needs per-expert streaming parity (not yet in this version)`. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`. With `stream_loss_chunk` (task `sft`) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; `use_cut_ce` is refused beside `l2l`.
+Both settings require `stream_expert_layout: per_expert` with L2L. Routing replay reads a routed
+expert in the forward pass and again in its backward pass. Grouped routing gathers the hit
+experts and their token rows together. The tiny DeepSeek-V3 CPU tests found bit-equal losses and
+LoRA gradients with FP32 and BF16 autocast for the tested settings. CUDA parity is unverified.
+
+- **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
 - **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
 - **`fp8_e4m3` is closed.** The activation store has an FP8 codec, but it is lossy and its gradients are not yet checked against the accumulation baseline, so `soup train` refuses it before the model loads: `training.l2l_activation_codec='fp8_e4m3' is not available yet: the launch supports 'none'. Set it to 'none'.`
-- **Recipe and resume.** L2L writes `l2l_recipe.json` with the requested and effective k
-  and activation codec. In an output directory used for L2L, each new checkpoint records
+- **Recipe and resume.** L2L writes `l2l_recipe.json` with the requested and effective k,
+  activation codec and expert settings. In an output directory used for L2L, each new checkpoint records
   its own recipe or that it was saved with L2L off. Retained checkpoints keep their
   provenance when a new run updates the output recipe. Resuming an L2L checkpoint
-  requires L2L to be on with the checkpoint's effective k and codec.
+  requires L2L to be on with the checkpoint's effective k, codec and expert settings.
+- **Host RAM.** The expert pool's persistent staging counts against the RAM budget in both
+  tiers. With `stream_source: auto`, staging can push the run to the NVMe disk tier.
 - **k = 1** behaves like plain streaming.
 
 #### L2L for DPO
