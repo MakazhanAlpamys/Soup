@@ -23,7 +23,7 @@ import torch
 COLUMNS = 64
 #: Fewer input columns than this and the exact columns are most of the matrix.
 MIN_HIDDEN = 2 * COLUMNS
-#: Below this hidden size the mode was slower (or not measured to be faster) end to end.
+#: Below this hidden size the mode was not measured to be faster end to end.
 NOTICE_BELOW = 1536
 
 
@@ -88,5 +88,5 @@ def width_notice(hidden: int) -> Optional[str]:
     """One line for a model narrower than the mode was measured to pay on."""
     if hidden >= NOTICE_BELOW:
         return None
-    return (f"int8 forward was slower than the default below a hidden size of {NOTICE_BELOW} on "
-            f"the cards measured; this model has {hidden} (int8_backward: auto is the default)")
+    return (f"int8 forward was not measured to be faster than the default below a hidden size of "
+            f"{NOTICE_BELOW}; this model has {hidden} (int8_backward: auto is the default)")

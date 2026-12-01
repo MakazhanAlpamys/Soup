@@ -107,7 +107,8 @@ class TestProblem:
 
     def test_a_narrow_model_is_a_notice_not_a_refusal(self):
         assert int8forward.problem(True, 2048, 1024) is None
-        assert "below a hidden size of 1536" in int8forward.width_notice(1024)
+        assert ("was not measured to be faster than the default below a hidden size of 1536"
+                in int8forward.width_notice(1024))
         assert "this model has 1535" in int8forward.width_notice(1535)
         assert int8forward.width_notice(1536) is None
 

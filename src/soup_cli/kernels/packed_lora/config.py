@@ -66,7 +66,7 @@ class PackedLoraConfig(BaseModel):
         description=(
             "The MLP input-gradient GEMMs of the backward in int8. 'auto' keeps them on "
             "when a start-up gradient check passes, 'auto_forward' does that and also runs the "
-            "forward's gate and up products in int8 (approximate; wide models only, see the "
+            "forward's gate and up products in int8 (approximate; meant for wide models, see the "
             "docs), 'on' always, 'stash' only stores the "
             "gate/up activations as int8, 'off' is the exact mode (no int8 anywhere, about "
             "21-24% slower)."
