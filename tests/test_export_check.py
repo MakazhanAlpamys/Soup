@@ -567,8 +567,8 @@ class TestExportCheckCLI:
         with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
             loader.side_effect = OSError("model unavailable")
             result = runner.invoke(app, [
-                "eval", "export-check", "--adapter", str(adapter_dir),
-                "--exported", str(exported_dir), "--prompts", str(prompts), "--allow-stub",
+                "eval", "export-check", "--adapter", adapter_dir.name,
+                "--exported", exported_dir.name, "--prompts", prompts.name, "--allow-stub",
             ])
 
         assert result.exit_code == EXIT_USAGE_ERROR, result.output
