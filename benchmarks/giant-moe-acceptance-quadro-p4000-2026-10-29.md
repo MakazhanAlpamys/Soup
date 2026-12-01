@@ -92,7 +92,7 @@ benchmarks/evidence/b6-20261029/real-giant/{events.jsonl,evaluation-summary.json
 
 ## 4. Commands
 
-The historical scripts and protocol live at the evidence commit. The October 29 scope
+The historical scripts and protocol are not published with this record. The October 29 scope
 wrapped the retained `runner.sh`, which invoked the RAM monitor around `experiment.sh`.
 The latter runs the header planner, downloads the pinned snapshot and trains with the
 original protocol and evaluation files. It sets the execution environment in the script.
@@ -177,4 +177,6 @@ python -m benchmarks.harness.giant_moe_acceptance_verdict \
   adapter and source manifests. The temporary weights and cache are required for a new
   hardware run.
 
-Evidence: benchmarks/evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/giant-moe-acceptance-quadro-p4000-2026-10-29/
+
+18 of the 21 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

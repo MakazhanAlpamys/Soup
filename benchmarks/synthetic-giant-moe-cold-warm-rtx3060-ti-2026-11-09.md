@@ -71,7 +71,7 @@ parameter digest. The cold and warm journals, gate outputs and store record are 
 
 ## 4. Commands
 
-The scripts and config live at the evidence commit. The preflight-only wrapper runs the
+The scripts and config are not published with this record. The preflight-only wrapper runs the
 size plan and refusal test. The writer command was followed by the same command with
 `--resume`, as recorded in `remote-resume.sh`. The training commands expand the two
 invocations of `remote-run.sh` with separate outputs.
@@ -112,4 +112,6 @@ python benchmarks/harness/b5_cold_acceptance.py --journal /root/b5/results/warm1
   and 32 GiB RAM fit remain unmeasured. CUDA peaks are allocator counters, and model
   process RSS does not include the full filesystem page cache.
 
-Evidence: benchmarks/evidence/synthetic-giant-moe-cold-warm-rtx3060-ti-2026-11-09/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/synthetic-giant-moe-cold-warm-rtx3060-ti-2026-11-09/
+
+10 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

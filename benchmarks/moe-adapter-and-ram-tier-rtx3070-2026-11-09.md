@@ -79,7 +79,7 @@ benchmarks/evidence/b5-qwen35-20261109/{qwen35_plan.json,qwen35_tier.out}
 
 ## 4. Commands
 
-The scripts, configs and data below live at the evidence commit. For Moonlight the
+The scripts, configs and data below are not published with this record. For Moonlight the
 recorded `remote-run.sh` sets the environment, downloads the pinned snapshot and runs
 the following training invocation. The second command replays the journal gate.
 
@@ -122,4 +122,6 @@ python -I benchmarks/evidence/b5-qwen35-20261109/qwen35_tier.py qwen35_plan.json
   RAM selection because actual-store-size validation runs before tier selection. No
   GPU run was superseded by that correction.
 
-Evidence: benchmarks/evidence/moe-adapter-and-ram-tier-rtx3070-2026-11-09/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/moe-adapter-and-ram-tier-rtx3070-2026-11-09/
+
+7 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
