@@ -1089,7 +1089,9 @@ def test_public_cli_and_real_sweep_dispatch(trained, tmp_path, monkeypatch):
     assert swept["total_steps"] == 1
     assert swept["train_pairs"] == 3
     assert len(swept["evaluations"]) == 1
-    assert len(score_completions(load_reward_scorer(values["output"]), [("Q", "good t8")])) == 1
+    arm_directory = Path(values["output"]) / "reward-test"
+    assert Path(swept["output_dir"]) == arm_directory
+    assert len(score_completions(load_reward_scorer(arm_directory), [("Q", "good t8")])) == 1
 
 
 @pytest.mark.usefixtures("native_stack")
