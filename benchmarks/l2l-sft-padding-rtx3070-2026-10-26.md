@@ -26,7 +26,7 @@ Full-window layer loads were 62 for L2L at all three window sizes, versus 62, 12
 
 ## 3. Commands
 
-The harness lives at the evidence commit. Each archived run report prints its complete command. The two commands below reproduce the original successful launches. The repeat and equal-length control used the same driver with the recorded `--data-seed` values and `--equal-length 230` where applicable.
+The harness is not published with this record. Each archived run report prints its complete command. The two commands below reproduce the original successful launches. The repeat and equal-length control used the same driver with the recorded `--data-seed` values and `--equal-length 230` where applicable.
 
 ```bash
 /root/soup/.venv/bin/python benchmarks/harness/l2l_fwdbwd.py --card 8gb --out /root/runs/fwdbwd-8gb-bf16-run2
@@ -37,4 +37,6 @@ The harness lives at the evidence commit. Each archived run report prints its co
 
 A device mismatch invalidated the first launch on the 8 GB host. The successful launch used a harness that placed the GA rows on CUDA. The corrected restore counter supersedes interpretation of the initial zero delta. The padding control localizes sensitivity to the tested execution on equal versus mixed lengths. It leaves the responsible CUDA operation unresolved. The study recorded BF16 results only and did not measure training throughput or model quality.
 
-Evidence: benchmarks/evidence/l2l-sft-padding-rtx3070-2026-10-26/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-sft-padding-rtx3070-2026-10-26/
+
+9 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

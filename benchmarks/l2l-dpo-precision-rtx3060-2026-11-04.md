@@ -24,7 +24,7 @@ The first session ran duplicate gradient accumulation (GA) and L2L with pinned S
 
 ## 3. Commands
 
-The harness and launcher live at the evidence commit. The two measured source revisions used the same driver command.
+The harness and launcher are not published with this record. The two measured source revisions used the same driver command.
 
 ```bash
 python benchmarks/harness/l2l_pref_diagnose.py run --device cuda --out /root/results/a8 \
@@ -35,4 +35,6 @@ python benchmarks/harness/l2l_pref_diagnose.py run --device cuda --out /root/res
 
 The second session reproduced the first and extended it with default-SDPA controls. The first session retains its results. The fixture supports a precision-sensitive discrepancy, with later steps reflecting already divergent adapter updates. Equal outputs from multiple kernels leave their identities unresolved. The experiment did not identify the first divergent layer or qualify production FP32, default BF16 tolerance, full-run quality or other preference losses.
 
-Evidence: benchmarks/evidence/l2l-dpo-precision-rtx3060-2026-11-04/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-dpo-precision-rtx3060-2026-11-04/
+
+4 of the 5 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

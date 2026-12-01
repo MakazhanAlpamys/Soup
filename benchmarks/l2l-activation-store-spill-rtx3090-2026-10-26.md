@@ -26,7 +26,7 @@ The planned store bytes include pinned chunks, rounding and I/O staging rings. T
 
 ## 3. Commands
 
-The harness lives at the evidence commit. Set the spill and weight-drive directories and prepare the pinned model and NF4 cache using the study runbook. The measured child commands and arguments are in the archived protocol.
+The harness is not published with this record. Set the spill and weight-drive directories and prepare the pinned model and NF4 cache using the study runbook. The measured child commands and arguments are in the archived protocol.
 
 ```bash
 A0_PYTHON=python3.12 bash benchmarks/a0-bootstrap.sh
@@ -47,4 +47,6 @@ The first scoring rule failed RAM on 280 arms because it charged a 4 B allocatio
 
 The same-drive result favors separating weight reads and spill writes for this setup. Separate-drive throughput, whole-trainer behavior, hard-kill recovery and model quality were outside this experiment.
 
-Evidence: benchmarks/evidence/l2l-activation-store-spill-rtx3090-2026-10-26/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-activation-store-spill-rtx3090-2026-10-26/
+
+5 of the 7 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

@@ -35,7 +35,7 @@ On the earlier run's RTX 4090 hardware, PCIe Gen 4 x16 and driver 580.95.05, the
 
 ## 3. Commands
 
-The harness scripts live at the evidence commit. The spill protocol records every child argv with sanitized path placeholders. The follow-up command repeats the original diagnostic phase. The adaptive arms require the wrapper behavior recorded with the follow-up.
+The harness scripts are not published with this record. The spill protocol records every child argv with sanitized path placeholders. The follow-up command repeats the original diagnostic phase. The adaptive arms require the wrapper behavior recorded with the follow-up.
 
 ```bash
 benchmarks/harness/a3_signal_preflight.py
@@ -46,10 +46,10 @@ python benchmarks/harness/a3_spill_rule.py <out> --out verdict.json
 
 ```bash
 python benchmarks/harness/a3_1b_diagnose.py session \
-  --baseline-path /work/baseline-ec795ef1 --weights /work/mistral-7b \
+  --baseline-path /work/baseline --weights /work/mistral-7b \
   --shards /work/nf4-shards --out /work/new-diagnostic --execute
 python benchmarks/harness/a3_1b_analyze.py /work/new-diagnostic \
-  --baseline /work/baseline-ec795ef1 --out /work/new-analysis.json
+  --baseline /work/baseline --out /work/new-analysis.json
 ```
 
 ## 4. Limits and earlier runs
@@ -58,4 +58,6 @@ The first protocol stopped at an in-training calibration OOM and left the scored
 
 Cleanup after SIGKILL depends on a subsequent start using the same directory. The chosen reserve and overhead estimate describe this fixture and host. The diagnostic leaves the internal cast or kernel and earliest backward divergence unresolved. Its matched-input pass answers a different comparison from the original GA gate. The public diagnostic contains derived tensor comparisons and hashes. Full tensor replay requires the retained private files.
 
-Evidence: benchmarks/evidence/l2l-trainer-spill-rtx4090-2026-10-28/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-trainer-spill-rtx4090-2026-10-28/
+
+7 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

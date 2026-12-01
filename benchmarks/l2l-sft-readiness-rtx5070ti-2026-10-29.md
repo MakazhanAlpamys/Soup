@@ -33,7 +33,7 @@ Readiness required loss within the gradient-accumulation (GA) tolerance at every
 
 ## 3. Commands
 
-The campaign launcher, configurations, comparator and per-run commands live at the evidence commit. The remote launcher expects the model cache and working data on the mounted local volume. The decision command reads saved results on CPU.
+The campaign launcher, configurations, comparator and per-run commands are not published with this record. The remote launcher expects the model cache and working data on the mounted local volume. The decision command reads saved results on CPU.
 
 ```bash
 CARD=5070ti-16gb MAXBLOCKS04=16 SKIP_T11=1 bash benchmarks/harness/l2l_ticket06_valid/remote.sh
@@ -48,4 +48,6 @@ The final campaign replaced the seven-block local-volume pilot for readiness. It
 
 The loss gate qualifies this one real model on one measured timing host. Cold weight reads and trainer spill were outside this campaign. The RAM over-limit probe refused before allocation. This is adapter training on a frozen NF4 base. The study did not measure downstream quality or larger real models.
 
-Evidence: benchmarks/evidence/l2l-sft-readiness-rtx5070ti-2026-10-29/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-sft-readiness-rtx5070ti-2026-10-29/
+
+13 of the 15 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

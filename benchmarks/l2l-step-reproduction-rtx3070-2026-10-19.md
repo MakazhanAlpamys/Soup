@@ -33,7 +33,7 @@ The stand required repeatable gradient accumulation (GA), matching per-microbatc
 
 ## 3. Commands
 
-The harness, saved runner and complete per-arm commands live at the evidence commit. The reproduction guide provides the setup for creating the local long-control runner from the archived template and binding it to the new parent session.
+The harness, saved runner and complete per-arm commands are not published with this record. The reproduction guide provides the setup for creating the local long-control runner from the archived template and binding it to the new parent session.
 
 ```bash
 bash benchmarks/a0-bootstrap.sh
@@ -53,4 +53,6 @@ The long control supplies the batch bound and leaves the original short ordinary
 
 Power was operator-declared and telemetry visibility was limited to exposed container interfaces. Storage-path variation remains unexplained. Throughput and capacity describe the synthetic dense shape. Model quality and routed experts were outside the measurement.
 
-Evidence: benchmarks/evidence/l2l-step-reproduction-rtx3070-2026-10-19/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-step-reproduction-rtx3070-2026-10-19/
+
+18 of the 21 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

@@ -33,7 +33,7 @@ The rerun required bit-equal FP32 losses and gradients throughout, and native BF
 
 ## 3. Commands
 
-The launchers and per-arm commands live at the evidence commit. The first driver ran all four methods once per window size. The readiness driver tested both precision modes.
+The launchers and per-arm commands are not published with this record. The first driver ran all four methods once per window size. The readiness driver tested both precision modes.
 
 ```bash
 python benchmarks/harness/l2l_pref_check.py run --device cuda --out /root/results/a6 \
@@ -46,4 +46,6 @@ python benchmarks/harness/l2l_pref_diagnose.py ready --device cuda --out /root/r
 
 The narrower readiness gate adds evidence and preserves the original all-window exactness failures. It qualifies DPO on this fixture with the stated comparators. The BF16 tolerance applies to the first step with pinned SDPA. Later BF16 updates, default-kernel tolerance, other datasets and models, throughput and training quality remain outside the qualification.
 
-Evidence: benchmarks/evidence/l2l-preference-readiness-rtx3060-2026-11-04/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-preference-readiness-rtx3060-2026-11-04/
+
+13 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

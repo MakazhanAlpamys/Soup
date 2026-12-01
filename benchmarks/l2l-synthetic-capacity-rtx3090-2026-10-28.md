@@ -29,7 +29,7 @@ Within the repeatability campaign, the difference between identical arms was +0.
 
 ## 3. Commands
 
-The launch scripts and training configurations live at the evidence commit. They prepare the data, build the synthetic checkpoint, install the tokenizer and invoke the saved benchmark driver.
+The launch scripts and training configurations are not published with this record. They prepare the data, build the synthetic checkpoint, install the tokenizer and invoke the saved benchmark driver.
 
 ```bash
 benchmarks/harness/l2l_synth70b/remote.sh
@@ -40,4 +40,6 @@ benchmarks/harness/l2l_synth70b/remote_campaign.sh
 
 The repeated campaign added a repeatability estimate and validity sensors. The earlier single run remains a separate descriptive measurement. Process I/O counters do not independently verify physical drive traffic or an uncontended drive. The study recorded no trainer spill, left cache-drop success unverified and measured neither a real 70B nor model quality.
 
-Evidence: benchmarks/evidence/l2l-synthetic-capacity-rtx3090-2026-10-28/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-synthetic-capacity-rtx3090-2026-10-28/
+
+9 of the 10 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
