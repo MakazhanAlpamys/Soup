@@ -43,12 +43,9 @@ Main harness and plan
 
 ## 3. Commands
 
-The calibration harness lives at execution commit
-`5ab786249abc732cf5ce911d3d8eb24def702a7d`. With the verified data root,
-split manifests and run directory prepared, the runbook uses these commands.
-The fallback command documents the attempted stage. The fixed reporter lives
-at the linked runbook revision.
-Calibration runbook
+The calibration harness, the reporter and the runbook are not published with this
+record. With the verified data root, split manifests and run directory prepared, the
+runbook uses these commands. The fallback command documents the attempted stage.
 
 ```bash
 H=benchmarks/harness/e4_part2_calibration.py
@@ -99,4 +96,6 @@ python $H report --out $RUN
   loading, evaluation, controls and retries. The safety mini-suite was already
   at its floor, leaving refusal behavior unverified.
 
-Evidence: benchmarks/evidence/adapter-double-quant-a100-2026-10-25/ (source commit fc75a5156984)
+Evidence: benchmarks/evidence/adapter-double-quant-a100-2026-10-25/
+
+5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

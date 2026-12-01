@@ -40,9 +40,9 @@ updates. The synthetic fixture used five fresh-process ABBA blocks with
 Mistral screen used one ABBA block with 5 warm-up and 20 timed updates per
 arm, after its numerical check passed.
 
-The evidence commit retains the original archive, audit summaries and
-replay scripts. The archived `run.sh` scripts in the streaming run packets
-contain the exact GPU launches. These are the published quality launcher and
+The original archive, audit summaries and replay scripts are not published with
+this record. The archived `run.sh` scripts in the streaming run packets
+contain the exact GPU launches. These are the quality launcher and
 the separate CPU replay commands, run from their respective evidence folders.
 
 ```bash
@@ -130,4 +130,6 @@ The preparation and the separate profiling harness established no real
   physical SSD throughput or long-run quality was established.
   Earlier GPU cache comparison
 
-Evidence: benchmarks/evidence/quant-streaming-and-expert-cache-2026-10-19/ (source commit 33a68aac8c6f)
+Evidence: benchmarks/evidence/quant-streaming-and-expert-cache-2026-10-19/
+
+None of the 9 source files listed in its `SOURCES.md` is published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

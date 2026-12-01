@@ -38,10 +38,9 @@ route-weight gradient with the resident layer.
 
 ## 3. Commands
 
-The harness and captured launcher scripts live at the evidence commit
-(the harness is under `benchmarks/harness/`). The first rental ran harness
-revision `c103d6d1`. The second used `7aa1c4ac`, which sized the
-activation budget from the largest bucket. Run the following after unpacking
+The harness and captured launcher scripts are not published with this record
+(the harness is under `benchmarks/harness/`). The second rental used a later
+harness revision than the first; it sized the activation budget from the largest bucket. Run the following after unpacking
 the respective source snapshot and installing the recorded stack.
 
 ```bash
@@ -109,4 +108,6 @@ against sequential execution, with bitwise equality and medians of
   or a torchvision mismatch. The working PyTorch 2.11.0 runs replaced those
   attempts, and the second valid run extended the first.
 
-Evidence: benchmarks/evidence/grouped-expert-compute-rtx3070-2026-11-07/ (source commit 8bd47cfbe94b)
+Evidence: benchmarks/evidence/grouped-expert-compute-rtx3070-2026-11-07/
+
+3 of the 4 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

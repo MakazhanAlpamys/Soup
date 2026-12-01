@@ -37,10 +37,9 @@ and the outer dimensions of the split key and value factors.
 
 ## 3. Commands
 
-The harnesses live under `benchmarks/harness/` at the evidence commit. The
-executed revisions were `4552ce82` for the tiny fixture, `c4c09b43` for
-configuration export, `f4375fa3` for the BF16 attempt and `c46ab90b` for the
-FP32 rerun. The probe report also gives the local build and patched rerun commands.
+The harnesses are not published with this record. The tiny fixture, the
+configuration export, the BF16 attempt and the FP32 rerun each ran a different
+harness revision. The probe report also gives the local build and patched rerun commands.
 
 ```bash
 python benchmarks/harness/lora_hook_parity.py \
@@ -88,4 +87,6 @@ residuals outside the FP32 rule. The full MLA checkpoint was never executed.
 The real Qwen3.5 result covers one prompt and two synthetic adapters. SSD
 serving, expert prefetch, GPU inference and quantized serving remained unmeasured.
 
-Evidence: benchmarks/evidence/moe-serving-adapter-cpu-2026-10-08/ (source commit d647cefb695d)
+Evidence: benchmarks/evidence/moe-serving-adapter-cpu-2026-10-08/
+
+6 of the 14 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
