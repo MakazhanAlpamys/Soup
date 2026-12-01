@@ -5,6 +5,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import Mock
 
 import pytest
 
@@ -248,7 +249,6 @@ def test_l2l_trainer_dispatches_mbr_settings_to_the_step(
 @pytest.fixture
 def window(tmp_path, request):
     from soup_cli.utils import l2l_rng
-    from soup_cli.utils.l2l_step import L2LStep, capture_layer_call
     from soup_cli.utils.layer_stream_runtime import decoder_owner
 
     options = getattr(request, "param", {})
@@ -267,16 +267,23 @@ def window(tmp_path, request):
                 if dropout:
                     assert projection.lora_dropout["default"].p == dropout
         lengths = (5,) * 5 if dropout else (3, 6, 4, 5, 3)
-        batches = [
-            ids[:, :length].contiguous()
-            for ids, length in zip(_micro_batches(5), lengths)
-        ]
-        calls = [capture_layer_call(model, ids) for ids in batches]
+        captured = _capture_window(model, runtime, lengths=lengths)
         if dropout:
-            assert l2l_rng.has_draws(calls[0].draws)
-        yield model, L2LStep(model, runtime, calls[0]), batches, calls
+            assert l2l_rng.has_draws(captured[3][0].draws)
+        yield captured
     finally:
         runtime.close()
+
+
+def _capture_window(model, runtime, device="cpu", lengths=(3, 6, 4, 5, 3)):
+    from soup_cli.utils.l2l_step import L2LStep, capture_layer_call
+
+    batches = [
+        ids[:, :length].contiguous().to(device)
+        for ids, length in zip(_micro_batches(5), lengths)
+    ]
+    calls = [capture_layer_call(model, ids) for ids in batches]
+    return model, L2LStep(model, runtime, calls[0]), batches, calls
 
 
 def _run(
@@ -288,11 +295,12 @@ def _run(
 
     model, stepper, batches, calls = window
     model.zero_grad(set_to_none=True)
-    context = torch.autocast("cpu", dtype=torch.bfloat16) if bf16 else nullcontext()
+    device = batches[0].device
+    context = torch.autocast(device.type, dtype=torch.bfloat16) if bf16 else nullcontext()
     store = ActivationStore(
         n_layers=len(stepper.layers), k=len(batches), chunk_shape=(1, SEQ, HIDDEN),
         mb_shapes=[(*ids.shape, HIDDEN) for ids in batches],
-        dtype=stepper.owner.embed_tokens.weight.dtype, device="cpu", pin=False,
+        dtype=stepper.owner.embed_tokens.weight.dtype, device=device, pin=False,
         **(store_options or {}),
     )
     try:
@@ -329,6 +337,54 @@ def test_mbr_matches_every_plain_l2l_loss_and_lora_gradient(
         assert stats["recompute_forward"]["expert_fetches"] == 0
     if mode != "plain":
         assert 0 < stepper.counters.expert_fetches < baseline_reads
+
+
+def _expert_operations(window, monkeypatch, **options: Any) -> Any:
+    """(rows, inside a backward) of every routed expert operation of one step, sorted.
+
+    ``expert_mlp`` is a closure, so its activation is what a test can watch: routed experts
+    run on 2-D rows, the shared experts of the decoder on 3-D hidden states.
+    """
+    import inspect
+
+    import torch
+
+    calls = []
+    real = torch.nn.functional.silu
+
+    def recorded(value, *args, **kwargs):
+        if value.dim() == 2:
+            names = {frame.function for frame in inspect.stack()}
+            calls.append((int(value.shape[0]), "vjp" in names))
+        return real(value, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.nn.functional, "silu", recorded)
+        _run(window, **options)
+    return sorted(calls)
+
+
+@pytest.mark.parametrize("mode", ["split", "ordered"])
+def test_split_and_ordered_mbr_keep_each_micro_batch_expert_shape(
+    window, monkeypatch, mode: str,
+) -> None:
+    plain = _expert_operations(window, monkeypatch)
+    assert any(backward for _, backward in plain)
+    assert any(not backward for _, backward in plain)
+    grouped = _expert_operations(
+        window, monkeypatch, route_preserving_mbr=True, mbr_group_size=3,
+        mbr_split_backward=mode == "split", mbr_ordered_backward=mode == "ordered",
+    )
+    assert grouped == plain
+
+
+def test_grouped_mbr_without_a_backward_switch_joins_micro_batches(window, monkeypatch) -> None:
+    plain = _expert_operations(window, monkeypatch)
+    joined = _expert_operations(
+        window, monkeypatch, route_preserving_mbr=True, mbr_group_size=3
+    )
+    assert len(joined) < len(plain)
+    assert sum(rows for rows, _ in joined) == sum(rows for rows, _ in plain)
 
 
 def test_split_backward_refuses_deferred_decoder_hooks(window) -> None:
@@ -455,7 +511,7 @@ def test_decoupled_backward_requires_a_positive_integer_subwindow(window, size) 
     ("setting", "value", "error"),
     [
         ("expert_gemm", "batch_invariant", "requires native expert GEMM"),
-        ("group_compute", object(), "does not support grouped expert compute"),
+        ("group_compute", Mock(), "does not support grouped expert compute"),
     ],
 )
 def test_decoupled_backward_refuses_non_native_expert_compute(

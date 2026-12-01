@@ -123,6 +123,12 @@ def read_native_adapter(
     allow_vocab_expansion: bool = False,
 ) -> dict | None:
     """Validate metadata and the selected base spelling before announcing or loading it."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    for reward_path in (path, base):
+        if isinstance(reward_path, (str, Path)):
+            refuse_reward_artifact(reward_path)
+
     config, _ = _read_native_adapter_details(
         path, base, announce=announce, validate_base=validate_base,
         allow_vocab_expansion=allow_vocab_expansion,
@@ -256,6 +262,12 @@ def load_native_model(
     allow_vocab_expansion: bool = False,
 ) -> tuple[Any, Any] | tuple[Any, Any, dict]:
     """Load a base and strictly apply every saved ordinary linear LoRA tensor."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    for reward_path in (model_path, base_model):
+        if isinstance(reward_path, (str, Path)):
+            refuse_reward_artifact(reward_path)
+
     path = Path(model_path)
     config, vocab_info = _read_native_adapter_details(
         path, base_model, allow_vocab_expansion=allow_vocab_expansion,
@@ -268,6 +280,7 @@ def load_native_model(
     )
 
     base = config["model"] if config else model_path
+    refuse_reward_artifact(base)
     trust_remote_code = resolve_trust_remote_code(
         base, requested=trust_remote_code, console=Console(),
         requires_remote_code=bool(model_requires_trust_remote_code(base)),

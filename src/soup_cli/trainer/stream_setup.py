@@ -351,7 +351,7 @@ def _validate_stream_staging_ram_fit(
     )
 
 
-def _expert_buffer_requirements(shard_dir, index, *, device="cpu"):
+def _expert_buffer_requirements(shard_dir, index, *, device="cpu", stream_experts=None):
     """(arena bytes on the compute device, host staging bytes) of the expert buffer pool.
 
     Reads the expert files' headers only: no expert is read and no arena is allocated. The
@@ -381,9 +381,18 @@ def _expert_buffer_requirements(shard_dir, index, *, device="cpu"):
             dtype=index.dtype,
         )
         try:
-            plan = plan_expert_buffer(reader, dtype=index.dtype)
-            weight_bytes = max(weight_bytes, expert_allocation_budget(plan, device=device))
-            staging_bytes = max(staging_bytes, plan.host_staging_bytes)
+            if stream_experts is None:
+                plan = plan_expert_buffer(reader, dtype=index.dtype)
+                weight = expert_allocation_budget(plan, device=device)
+                staging = plan.host_staging_bytes
+            else:
+                from soup_cli.utils.expert_training import expert_training_reservations
+
+                weight, staging = expert_training_reservations(
+                    reader, stream_experts, dtype=index.dtype, device=device,
+                )
+            weight_bytes = max(weight_bytes, weight)
+            staging_bytes = max(staging_bytes, staging)
         finally:
             reader.close()
     return weight_bytes, staging_bytes
@@ -950,7 +959,10 @@ class StreamingSetupMixin:
 
     #: Set by :meth:`_setup_streaming_transformers`; absent on a resident run.
     _stream_runtime = None
-    # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set.
+    # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set, or with
+    # `use_cut_ce` (Cut Cross-Entropy under streaming). Under `l2l` the window runs its own
+    # chunked head (utils/l2l_step.py); the hook is for the forwards outside the window
+    # (evaluation), which would otherwise build the full logits.
     _stream_loss_chunk_hook = None
     #: Set by :meth:`_stream_budget_lines` when the dense-retaining NF4 backward is
     #: predicted not to fit and the packed-state one is: the setup then routes the
@@ -1056,6 +1068,24 @@ class StreamingSetupMixin:
         # load, a weight resolve or a shard write.
         refuse_if_distributed_launch()
 
+        expert_gemm = getattr(tcfg, "stream_expert_gemm", "native")
+        expert_gemm_dtype = None
+        if expert_gemm == "batch_invariant":
+            import torch
+
+            from soup_cli.utils.invariant_gemm import check_supported
+            from soup_cli.utils.layer_stream import resolve_stream_dtype
+
+            expert_gemm_dtype = resolve_stream_dtype(str(self.device))
+            check_supported(self.device, getattr(torch, expert_gemm_dtype))
+            if not torch.are_deterministic_algorithms_enabled():
+                console.print(
+                    "[yellow]training.stream_expert_gemm='batch_invariant':[/] bitwise "
+                    "L2L parity also requires deterministic kernels outside the routed "
+                    "expert matmuls. Enable PyTorch deterministic algorithms and set "
+                    "CUBLAS_WORKSPACE_CONFIG=:4096:8 before starting the process."
+                )
+
         from dataclasses import replace
 
         from peft import TaskType
@@ -1072,6 +1102,26 @@ class StreamingSetupMixin:
         # this configuration cannot work, and finding out minutes into disk I/O
         # is worse than finding out now.
         refuse_if_data_parallel(self.device)
+        if getattr(tcfg, "use_cut_ce", False):
+            # Also before the sharding: the kernel is first imported at the first labelled
+            # forward, and a missing package must not cost a shard write.
+            from soup_cli.utils.cut_ce import check_cut_ce_available
+
+            if not check_cut_ce_available():
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers needs the "
+                    "cut_cross_entropy package, which is not importable. Install it "
+                    "(pip install cut-cross-entropy) or set use_cut_ce=false."
+                )
+            targets = getattr(tcfg.lora, "target_modules", None)
+            names = [targets] if isinstance(targets, str) else list(targets or ())
+            if "lm_head" in names:
+                raise ValueError(
+                    "training.use_cut_ce cannot train the streamed output head: "
+                    "training.lora.target_modules includes 'lm_head', and the kernel reads "
+                    "only the base weight, so the adapter would get no gradient. Remove "
+                    "'lm_head' from lora.target_modules or set use_cut_ce=false."
+                )
 
         from soup_cli.utils.expert_stream import EXPERT_LAYOUT_PER_EXPERT
         from soup_cli.utils.fp8_block import (
@@ -1173,6 +1223,12 @@ class StreamingSetupMixin:
         # Allowlist, not a heuristic — a half-supported architecture streams
         # weights into the wrong module and mis-trains silently.
         arch = stream_arch_of(model_config)
+        stream_experts = getattr(tcfg, "stream_experts", None)
+        if arch == "olmoe":
+            if stream_experts is None:
+                raise ValueError("OLMoE streaming requires training.stream_experts")
+            if getattr(tcfg, "l2l_two_read_experts", False):
+                raise ValueError("OLMoE streaming requires training.l2l_two_read_experts=false")
         # training.stream_expert_layout, in the sharder's spelling ("" = fused).
         # Refused here for an architecture the layout is not gated on: before any
         # weight is resolved, downloaded or sharded.
@@ -1200,6 +1256,8 @@ class StreamingSetupMixin:
                 n_gpu=0,
                 expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
                 task=cfg.task,
+                stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+                **({"stream_experts": stream_experts} if stream_experts is not None else {}),
             )
         two_read_experts = bool(getattr(tcfg, "l2l_two_read_experts", False))
         grouped_expert_routes = bool(getattr(tcfg, "l2l_grouped_expert_routes", False))
@@ -1233,7 +1291,11 @@ class StreamingSetupMixin:
         # (Kaggle), a V100 or a GTX 16xx does not have it. Hardcoding bf16 here
         # made the entire free tier unsupported without saying so, and could not
         # fail on the Ampere card every published measurement came from.
-        dtype = resolve_stream_dtype(str(self.device))
+        dtype = expert_gemm_dtype or resolve_stream_dtype(str(self.device))
+        if stream_experts is not None:
+            from soup_cli.utils.expert_training import validate_expert_training
+
+            validate_expert_training(stream_experts, device=str(self.device), dtype=dtype)
         if fp8_block is not None:
             console.print(
                 f"[dim]FP8 block-quantised base ({fp8_block[0]}x{fp8_block[1]} blocks): "
@@ -1551,7 +1613,8 @@ class StreamingSetupMixin:
         expert_pool_bytes = expert_staging_bytes = 0
         if l2l_experts:
             expert_pool_bytes, expert_staging_bytes = _expert_buffer_requirements(
-                shard_dir, index, device=str(self.device)
+                shard_dir, index, device=str(self.device),
+                **({"stream_experts": stream_experts} if stream_experts is not None else {}),
             )
         large_buffer_bytes = large_layer_buffer_bytes(shard_dir, index)
         large_budget_bytes = self._stream_large_budget_bytes(
@@ -1561,6 +1624,15 @@ class StreamingSetupMixin:
 
         free_ram = free_ram_bytes()
         total_ram = total_ram_bytes()
+        if stream_experts is not None and not on_cuda:
+            # On CPU the arena lies in host RAM too. The staging is charged below,
+            # as for every per_expert cache.
+            if free_ram is not None:
+                if expert_staging_bytes + expert_pool_bytes >= free_ram:
+                    raise ValueError("training.stream_experts exceeds available host RAM")
+                free_ram -= expert_pool_bytes
+            if total_ram is not None:
+                total_ram -= expert_pool_bytes
         if free_ram is None:
             console.print(
                 "[yellow]psutil unavailable — cannot size the RAM tier; "
@@ -1815,6 +1887,8 @@ class StreamingSetupMixin:
                     "expert_pool": True,
                     "two_read_experts": two_read_experts,
                     "grouped_expert_routes": grouped_expert_routes,
+                    **({"expert_gemm": expert_gemm} if expert_gemm != "native" else {}),
+                    **({"stream_experts": stream_experts} if stream_experts is not None else {}),
                 }
                 if l2l_experts
                 else {}
@@ -1837,13 +1911,17 @@ class StreamingSetupMixin:
             raise
         if fast_lora_counts is not None:
             console.print(f"[green]{fast_lora_summary(fast_lora_counts)}[/]")
-        loss_chunk = getattr(tcfg, "stream_loss_chunk", None)
-        if loss_chunk is not None:
+        from soup_cli.utils.stream_loss_chunk import stream_loss_impl
+
+        loss_impl = stream_loss_impl(tcfg)
+        if loss_impl is not None:
             # #1693 -- before the probe, so that it measures the step that runs.
             from soup_cli.utils.stream_loss_chunk import ChunkedHeadLoss, causal_lm_of
 
             try:
-                self._stream_loss_chunk_hook = ChunkedHeadLoss(causal_lm_of(model), loss_chunk)
+                self._stream_loss_chunk_hook = ChunkedHeadLoss(
+                    causal_lm_of(model), getattr(tcfg, "stream_loss_chunk", None), loss_impl
+                )
             except Exception:
                 # As for #792's patch above: training's cleanup context has
                 # not started yet, so release the runtime here.
@@ -2064,6 +2142,7 @@ class StreamingSetupMixin:
             attach_l2l_state,
             make_l2l_trainer_class,
             refuse_unsupported_l2l,
+            sft_chunked_window_loss,
             unready_task_warning,
         )
         from soup_cli.utils.l2l_recipe import AVAILABLE_CODECS, refuse_distributed_l2l
@@ -2072,7 +2151,8 @@ class StreamingSetupMixin:
         # `_distributed_stream` is set by the data-parallel layer stream (#3267); absent
         # until that lands, so this is a no-op here.
         refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
-        tcfg = self.config.training
+        cfg = self.config
+        tcfg = cfg.training
         codec = str(tcfg.l2l_activation_codec)
         if codec not in AVAILABLE_CODECS:
             raise ValueError(
@@ -2085,9 +2165,12 @@ class StreamingSetupMixin:
             n_gpu=int(training_args.n_gpu),
             fp16=bool(training_args.fp16),
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
-            task=self.config.task,
+            task=getattr(cfg, "task", None),
+            stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+            **({"stream_experts": tcfg.stream_experts}
+               if getattr(tcfg, "stream_experts", None) is not None else {}),
         )
-        warning = unready_task_warning(getattr(self.config, "task", None))
+        warning = unready_task_warning(getattr(cfg, "task", None))
         if warning is not None:
             console.print(f"[yellow]Warning:[/] {warning}")
         recipe = getattr(self, "_l2l_recipe", None)
@@ -2100,6 +2183,8 @@ class StreamingSetupMixin:
                 "gradient_accumulation_steps must equal the L2L recipe's effective k; "
                 "L2L does not resize the optimizer schedule or trim batches"
             )
+        if loss is None and getattr(tcfg, "stream_loss_chunk", None) is not None:
+            loss = sft_chunked_window_loss(int(tcfg.stream_loss_chunk))
         trainer = make_l2l_trainer_class(base_cls)(**trainer_kwargs)
         attach_l2l_state(
             trainer,
@@ -2116,6 +2201,7 @@ class StreamingSetupMixin:
             mbr_group_size=getattr(tcfg, "l2l_mbr_group_size", None),
             mbr_split_backward=getattr(tcfg, "l2l_mbr_split_backward", False),
             mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
+            expert_gemm=getattr(tcfg, "stream_expert_gemm", "native"),
         )
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "
@@ -2265,6 +2351,12 @@ class StreamingSetupMixin:
         # at one chunk. (`getattr`: the stand-in configs of #348 and #349 name
         # only the fields this method read when they were written.)
         loss_chunk = getattr(tcfg, "stream_loss_chunk", None)
+        cce_loss = loss_chunk is None and getattr(tcfg, "use_cut_ce", False)
+        if cce_loss:
+            # Cut Cross-Entropy never builds the logits; one chunk's worth is charged.
+            from soup_cli.utils.stream_loss_chunk import CCE_CHARGE_CHUNK
+
+            loss_chunk = CCE_CHARGE_CHUNK
         batch = tcfg.batch_size if isinstance(tcfg.batch_size, int) else 1
         # v0.72.4 — a paired loss concatenates chosen and rejected into ONE
         # tensor, so twice the rows reach the model per configured batch. The
@@ -2356,6 +2448,8 @@ class StreamingSetupMixin:
             "" if rows == batch else f" ({rows} rows — chosen+rejected are one concatenated tensor)"
         )
         chunked = "" if loss_chunk is None else f" in chunks of {loss_chunk} tokens"
+        if cce_loss:
+            chunked = f", Cut Cross-Entropy charged as {loss_chunk} tokens"
 
         def peak_line(value: int) -> str:
             return (

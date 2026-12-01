@@ -57,6 +57,7 @@ from soup_cli.utils.l2l_step import (
     LossHead,
     ReferencePass,
     as_passes,
+    sft_chunked_head,
     sft_head,
 )
 
@@ -64,12 +65,12 @@ if TYPE_CHECKING:
     from soup_cli.utils.moe_l2l_budget import MoEL2LMemoryPlan
 
 #: Architectures ``training.l2l`` admits at launch with any weight layout.
-PUBLIC_ARCHS = ("llama", "mistral")
+PUBLIC_ARCHS = ("llama", "mistral", "qwen3_5", "qwen3_5_text")
 
 #: Architectures ``training.l2l`` admits only with ``training.stream_expert_layout``
 #: set to ``EXPERT_LAYOUT_PER_EXPERT``: the DeepSeek-V3 step reads each routed expert from its
 #: own cache entry, which a fused layer cache does not have.
-PER_EXPERT_ARCHS = ("deepseek_v3",)
+PER_EXPERT_ARCHS = ("deepseek_v3", "olmoe")
 
 logger = logging.getLogger(__name__)
 
@@ -123,14 +124,24 @@ def refuse_unsupported_l2l(
     n_gpu: int,
     fp16: bool = False,
     expert_layout: str = "fused",
-    task: str = "sft",
+    task: Optional[str] = "sft",
+    stream_loss_chunk: Optional[int] = None,
+    stream_experts: Any = None,
 ) -> None:
-    """Refuse at launch what the schema cannot see: the model, the GPU count, fp16.
+    """Refuse unsupported models, expert layouts and GPU counts at launch.
 
     ``expert_layout`` is ``training.stream_expert_layout``; DeepSeek-V3 needs ``per_expert``
     and ``task`` sft: no other window loss has been checked on an MoE model.
+    A per-expert model refuses ``stream_loss_chunk``: the chunked head is untested there.
+    Dense models can use fp16 with Accelerate's GradScaler. The per-expert
+    path still refuses fp16 because it has not been validated under loss scaling.
     """
     arch = str(getattr(model_config, "model_type", ""))
+    if arch == "olmoe":
+        if stream_experts is None:
+            raise ValueError("training.l2l on OLMoE requires training.stream_experts")
+        if getattr(model_config, "output_router_logits", False):
+            raise ValueError("training.l2l on OLMoE requires output_router_logits=false")
     if arch in PER_EXPERT_ARCHS:
         if expert_layout != EXPERT_LAYOUT_PER_EXPERT:
             raise ValueError(
@@ -142,6 +153,16 @@ def refuse_unsupported_l2l(
             raise ValueError(
                 f"training.l2l with model_type {arch!r} supports task 'sft' only; got {task!r}."
             )
+        if stream_loss_chunk is not None:
+            raise ValueError(
+                f"training.l2l with model_type {arch!r} does not support "
+                f"training.stream_loss_chunk; got {stream_loss_chunk!r}. Set it to null."
+            )
+        if fp16:
+            raise ValueError(
+                f"training.l2l does not support fp16 for model_type {arch!r}: the per-expert "
+                "path is not validated under the fp16 loss scale. Use bf16 or fp32."
+            )
     elif arch not in PUBLIC_ARCHS:
         raise ValueError(
             f"training.l2l does not support model_type {arch!r}: it is enabled for "
@@ -152,11 +173,6 @@ def refuse_unsupported_l2l(
         raise ValueError(
             f"training.l2l is single-GPU, but {n_gpu} GPUs are visible. Re-run with "
             f"one card visible, e.g. CUDA_VISIBLE_DEVICES=0."
-        )
-    if fp16:
-        raise ValueError(
-            "training.l2l does not support fp16: the L2L step runs backward itself, "
-            "so the fp16 grad scaler would never scale the loss. Use bf16 or fp32."
         )
 
 
@@ -205,6 +221,7 @@ class L2LState:
     mbr_group_size: Optional[int] = None
     mbr_split_backward: bool = False
     mbr_ordered_backward: bool = False
+    expert_gemm: str = "native"
 
     def __post_init__(self) -> None:
         if self.loss is None:
@@ -269,6 +286,7 @@ class L2LState:
             fields["l2l_expert_bytes_read"] = self.totals.expert_bytes_read
             fields["l2l_two_read_experts"] = self.two_read_experts
             fields["l2l_grouped_expert_routes"] = self.grouped_expert_routes
+            fields["l2l_expert_gemm"] = self.expert_gemm
         if self.route_preserving_mbr:
             fields["l2l_route_preserving_mbr"] = True
             fields["l2l_mbr_group_size"] = self.mbr_group_size or self.effective_k
@@ -407,7 +425,7 @@ class WindowLoss:
     #: what the layers walk; ``extras`` is handed to ``make_head``.
     read_window: Callable[..., Tuple[List[Any], Any]]
     #: ``(extras, divisor) -> LossHead``; the head returns the loss already scaled.
-    make_head: Callable[[Any, int], LossHead]
+    make_head: Callable[[Any, Any], LossHead]
     #: ``extras -> ReferencePass`` or a sequence of them, for a loss that needs gradient-free
     #: passes: a reference model (DPO, KTO) or an estimate from the policy itself (KTO's KL);
     #: ``None`` for a loss that does not. The policy head reads the passes' ``outputs`` after
@@ -416,7 +434,7 @@ class WindowLoss:
         Callable[[Any], Union[ReferencePass, Sequence[ReferencePass]]]
     ] = None
 
-    def divisor(self, k: int, num_items: Optional[int]) -> int:
+    def divisor(self, k: int, num_items: Any, *, preserve_item_tensor: bool = False) -> Any:
         """The number the window's loss is divided by. The one place the scale rule lives."""
         if self.divide_by == "micro_batches":
             return int(k)
@@ -425,12 +443,22 @@ class WindowLoss:
                 "training.l2l needs num_items_in_batch from the HF loop to scale "
                 "the loss over the window; this trainer did not receive one."
             )
-        return int(num_items)
+        return num_items if preserve_item_tensor else int(num_items)
 
 
 SFT_WINDOW_LOSS = WindowLoss(
     divide_by="items", read_window=_window_tensors, make_head=sft_head
 )
+
+
+def sft_chunked_window_loss(chunk: int) -> WindowLoss:
+    """The SFT window with ``training.stream_loss_chunk``: the same reading and scale, and a
+    head that computes the loss ``chunk`` positions at a time."""
+    return WindowLoss(
+        divide_by="items",
+        read_window=_window_tensors,
+        make_head=lambda labels, n_items: sft_chunked_head(labels, n_items, chunk),
+    )
 
 
 def _has_dropout(model: Any) -> bool:
@@ -723,16 +751,23 @@ def run_window(
     model: Any,
     ids_list: List[Any],
     label_list: Any,
-    n_items: Optional[int],
+    n_items: Any,
     device: Any,
+    *,
+    scaler: Any = None,
 ) -> Tuple[List[Any], Any]:
     """One L2L step over the window; returns the losses and the step's load counters.
 
     ``label_list`` is what the state's strategy read from the window besides the ids;
     ``n_items`` is HF's ``num_items_in_batch``, ``None`` for the preference trainers.
+    ``scaler`` is Accelerate's GradScaler for fp16, or ``None``.
     """
     strategy = state.loss
-    divisor = strategy.divisor(len(ids_list), n_items)
+    pool = getattr(state.runtime, "expert_pool", None)
+    divisor = strategy.divisor(
+        len(ids_list), n_items,
+        preserve_item_tensor=getattr(pool, "group_compute", None) is not None,
+    )
     stepper, calls = _l2l_step_for(state, model, ids_list)
     store = _store_for(state, stepper, ids_list, device)
     head = strategy.make_head(label_list, divisor)
@@ -757,6 +792,7 @@ def run_window(
         calls=calls,
         head=head,
         reference=reference,
+        scaler=scaler,
         **routing,
         route_preserving_mbr=state.route_preserving_mbr,
         mbr_group_size=mbr_group_size,
@@ -816,7 +852,9 @@ def make_l2l_trainer_class(base_cls: type) -> type:
             if not first:
                 return torch.zeros((), device=self.args.device)
             # Refuse a missing item count (SFT) before anything runs.
-            state.loss.divisor(len(window), num_items_in_batch)
+            pool = getattr(state.runtime, "expert_pool", None)
+            grouped = getattr(pool, "group_compute", None) is not None
+            state.loss.divisor(len(window), num_items_in_batch, preserve_item_tensor=grouped)
             model.train()
             if state.has_dropout is None:
                 state.has_dropout = _has_dropout(model)
@@ -838,13 +876,17 @@ def make_l2l_trainer_class(base_cls: type) -> type:
             # The step bypasses the wrapped forward, where the Trainer applies its mixed
             # precision; forward, head and the recompute in backward all run inside it.
             with self.accelerator.autocast():
+                n_items = num_items_in_batch
+                if n_items is not None and not grouped:
+                    n_items = int(n_items)
                 losses, counters = run_window(
                     state,
                     model,
                     ids_list,
                     label_list,
-                    None if num_items_in_batch is None else int(num_items_in_batch),
+                    n_items,
                     device,
+                    scaler=getattr(self.accelerator, "scaler", None),
                 )
             state.steps += 1
             state.totals.add(counters)
@@ -878,6 +920,7 @@ def attach_l2l_state(
     mbr_group_size: Optional[int] = None,
     mbr_split_backward: bool = False,
     mbr_ordered_backward: bool = False,
+    expert_gemm: str = "native",
 ) -> L2LState:
     """Give a trainer from :func:`make_l2l_trainer_class` its streaming runtime.
 
@@ -914,6 +957,7 @@ def attach_l2l_state(
         mbr_group_size=mbr_group_size,
         mbr_split_backward=mbr_split_backward,
         mbr_ordered_backward=mbr_ordered_backward,
+        expert_gemm=expert_gemm,
     )
     # The trainer's run directory is the fallback location for activation spill.
     state.output_dir = getattr(args, "output_dir", None)

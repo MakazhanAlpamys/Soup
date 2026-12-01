@@ -17,7 +17,7 @@ from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Dict, List
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import pytest
 import yaml
@@ -140,6 +140,23 @@ def test_the_launch_refuses_a_moe_model_with_another_task_naming_the_task():
             _model_config("deepseek_v3"), n_gpu=1, expert_layout="per_expert", task="dpo"
         )
     refuse_unsupported_l2l(_model_config("llama"), n_gpu=1, task="dpo")
+
+
+def test_the_launch_refuses_the_chunked_loss_on_a_moe_model():
+    from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+    message = (
+        "training.l2l with model_type 'deepseek_v3' does not support "
+        "training.stream_loss_chunk; got 128. Set it to null."
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        refuse_unsupported_l2l(
+            _model_config("deepseek_v3"),
+            n_gpu=1,
+            expert_layout="per_expert",
+            stream_loss_chunk=128,
+        )
+    refuse_unsupported_l2l(_model_config("llama"), n_gpu=1, stream_loss_chunk=128)
 
 
 def test_the_moe_refusal_of_the_earlier_version_is_gone():
@@ -470,7 +487,9 @@ def test_the_setup_reads_the_levers_and_builds_the_pool_only_under_l2l_on_per_ex
     source = Path(__file__).resolve().parent.parent / "src" / "soup_cli" / "trainer"
     text = (source / "stream_setup.py").read_text(encoding="utf-8")
     assert "l2l_experts = bool(getattr(tcfg, \"l2l\", False)) and bool(expert_layout)" in text
-    call = re.search(r"\*\*\(\s*\{\s*\"expert_pool\": True,.*?else \{\}\s*\)", text, re.S)
+    call = re.search(
+        r"\*\*\(\s*\{\s*\"expert_pool\": True,.*?\}\s*if l2l_experts\s*else \{\}\s*\)", text, re.S
+    )
     assert call is not None
     assert "if l2l_experts" in call.group(0)
     assert "two_read_experts" in call.group(0) and "grouped_expert_routes" in call.group(0)
@@ -509,7 +528,10 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
     builder = Mock(side_effect=_ReachedRuntimeBuilderError)
     monkeypatch.setattr(layer_stream_runtime, "build_streamed_model", builder)
 
-    def setup(*, staging_bytes: int | None = None, **training: Any) -> None:
+    def setup(
+        *, staging_bytes: int | None = None, pool_bytes: int = 0, device: str = "cpu",
+        **training: Any
+    ) -> None:
         if staging_bytes is not None:
             # Synthetic header sizes, with no matching allocations. A 6 GB decoder store
             # fits 7 GB of headroom by itself. Disk staging uses two 2 GB decoder layers.
@@ -520,14 +542,15 @@ def expert_setup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, 
             monkeypatch.setattr(layer_stream_runtime, "extras_resident_bytes", lambda _dir: 0)
             monkeypatch.setattr(layer_stream_runtime, "large_layer_store_bytes", lambda *_a: 0)
             monkeypatch.setattr(
-                stream_setup, "_expert_buffer_requirements", lambda *_a, **_k: (0, staging_bytes)
+                stream_setup, "_expert_buffer_requirements",
+                lambda *_a, **_k: (pool_bytes, staging_bytes),
             )
         cfg = load_config_from_string(
             _yaml(base=weights, stream_expert_layout="per_expert", **training)
         )
         wrapper = SFTTrainerWrapper.__new__(SFTTrainerWrapper)
         wrapper._trust_remote_code = False
-        wrapper.device = "cpu"
+        wrapper.device = device
         wrapper._setup_streaming_transformers(cfg, cfg.training)
 
     return setup, builder
@@ -537,6 +560,13 @@ def test_streaming_setup_refuses_dpo_on_a_moe_model_before_the_runtime_is_built(
     setup, builder = expert_setup
     with pytest.raises(ValueError, match="supports task 'sft' only; got 'dpo'"):
         setup(task="dpo", l2l=True)
+    builder.assert_not_called()
+
+
+def test_streaming_setup_refuses_the_chunked_loss_on_a_moe_model(expert_setup):
+    setup, builder = expert_setup
+    with pytest.raises(ValueError, match="'deepseek_v3' does not support training.stream_loss"):
+        setup(l2l=True, stream_loss_chunk=128)
     builder.assert_not_called()
 
 
@@ -641,7 +671,7 @@ def _micro_batches(count: int) -> List[Any]:
 
 
 def _build(
-    tmp_path: Any, *, dtype: str = "float32", quant: str = "none",
+    tmp_path: Any, *, device: str = "cpu", dtype: str = "float32", quant: str = "none",
     dropout: float = 0.0, shared_adapters: bool = False, **levers: Any,
 ) -> Any:
     pytest.importorskip("peft")
@@ -667,18 +697,27 @@ def _build(
     index = _shard(tmp_path, weights, dtype=dtype, expert_layout="per_expert", **shard_options)
     lora = _lora()
     lora.lora_dropout = dropout
+    keep_names: Any = nullcontext()
     if shared_adapters:
+        # Bare projection names also match fused routed-expert parameters in PEFT.
         # Bare projection names also match fused routed-expert parameters in PEFT.
         lora.target_modules = set(lora.target_modules) | {
             "shared_experts.gate_proj",
             "shared_experts.up_proj",
             "shared_experts.down_proj",
         }
-    model, runtime = build_streamed_model(
-        model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
-        lora_config=lora, device="cpu", dtype=dtype, quant=quant, buffers=2, pin=False, seed=3,
-        **levers,
-    )
+        # PEFT 0.20 and later rewrite these names to the routed experts' fused parameters.
+        # This fixture adapts the shared experts only, as PEFT 0.19 does with the same list.
+        from peft.utils import transformers_weight_conversion as conversion
+
+        if hasattr(conversion, "_convert_peft_config_moe"):
+            keep_names = patch.object(conversion, "_convert_peft_config_moe", lambda *_a: None)
+    with keep_names:
+        model, runtime = build_streamed_model(
+            model_id=weights, shard_dir=str(tmp_path / "shards"), index=index,
+            lora_config=lora, device=device, dtype=dtype, quant=quant, buffers=2, pin=False, seed=3,
+            **levers,
+        )
     with torch.no_grad():  # integer-arithmetic adapter values: every lora_B is non-zero
         for name, parameter in model.named_parameters():
             if "lora_B" in name:
