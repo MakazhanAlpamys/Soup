@@ -67,7 +67,7 @@ def make_bert(config: dict) -> Any:
     import mlx.core as mx
     import mlx.nn as nn
 
-    from soup_cli.utils.mlx_embedding_native import restore_rng, rng_snapshot
+    from soup_cli.utils.mlx import restore_rng, rng_snapshot
 
     hidden = cfg["hidden_size"]
     heads = cfg["num_attention_heads"]

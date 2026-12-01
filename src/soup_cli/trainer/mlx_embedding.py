@@ -59,7 +59,7 @@ def accumulated_gradients(model: Any, chunks: list[list[dict]], pad_id: int,
 
 def evaluate_rows(model: Any, rows: list[dict], groups: list[list[int]], pad_id: int,
                   training: Any, kind: str) -> dict:
-    from soup_cli.utils.mlx_embedding_native import restore_rng, rng_snapshot
+    from soup_cli.utils.mlx import restore_rng, rng_snapshot
 
     was_training = model.training
     random_state = rng_snapshot()
@@ -188,8 +188,8 @@ class MLXEmbeddingTrainerWrapper:
             _LossWatchdog,
             scheduled_eval_updates,
         )
+        from soup_cli.utils.mlx import restore_rng, rng_snapshot
         from soup_cli.utils.mlx_embedding_io import save_embedding_encoder
-        from soup_cli.utils.mlx_embedding_native import restore_rng, rng_snapshot
         from soup_cli.utils.seeding import resolve_training_seed
 
         tcfg = self.config.training

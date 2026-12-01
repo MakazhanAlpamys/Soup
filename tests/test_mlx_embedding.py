@@ -789,7 +789,7 @@ def test_public_cli_refuses_unapplied_options_early(tmp_path, args, expected):
 
 
 def test_rng_restore_uses_the_actual_generator_in_both_stacks(native):
-    from soup_cli.utils.mlx_embedding_native import restore_rng, rng_snapshot
+    from soup_cli.utils.mlx import restore_rng, rng_snapshot
 
     native.random.seed(124)
     state_object = native.random.state

@@ -5,21 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 
-def rng_snapshot() -> list:
-    import mlx.core as mx
-
-    return [mx.array(value) for value in mx.random.state]
-
-
-def restore_rng(state: list) -> None:
-    import mlx.core as mx
-
-    # 0.31 exposes a list; 0.32 exposes a read-only RandomState view. Rebinding
-    # mx.random.state does NOT restore MLX's internal generator in either case.
-    for current, saved in zip(mx.random.state, state, strict=True):
-        current[:] = saved
-
-
 def pool_embeddings(hidden: Any, mask: Any, pooling: str) -> Any:
     """Pool right-padded BERT hidden states, then match Torch L2 normalization."""
     import mlx.core as mx

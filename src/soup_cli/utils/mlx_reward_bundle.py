@@ -724,13 +724,13 @@ def _write_json(path: Path, value: dict) -> None:
 
 def publish_bundle(root: Path, model: Any, tokenizer: Any, contract: dict) -> dict:
     """Save without moving the training RNG, including validation of an old bundle."""
-    import mlx.core as mx
+    from soup_cli.utils.mlx import restore_rng, rng_snapshot
 
-    state = list(mx.random.state)
+    state = rng_snapshot()
     try:
         return _publish_bundle(root, model, tokenizer, contract)
     finally:
-        mx.random.state = state
+        restore_rng(state)
 
 
 def _publish_bundle(root: Path, model: Any, tokenizer: Any, contract: dict) -> dict:

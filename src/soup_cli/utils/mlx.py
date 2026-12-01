@@ -15,6 +15,23 @@ from typing import Any, Optional
 _MACOS_SYSCTL = "/usr/sbin/sysctl"
 
 
+def rng_snapshot() -> list:
+    """Copy the keys held by MLX's actual random generator."""
+    import mlx.core as mx
+
+    return [mx.array(value) for value in mx.random.state]
+
+
+def restore_rng(state: list) -> None:
+    """Restore the generator's keys without replacing its state object."""
+    import mlx.core as mx
+
+    # 0.31 exposes a list; 0.32 exposes a read-only RandomState view. Rebinding
+    # mx.random.state does NOT restore MLX's internal generator in either case.
+    for current, saved in zip(mx.random.state, state, strict=True):
+        current[:] = saved
+
+
 def detect_mlx() -> bool:
     """Return True if the ``mlx`` package is importable on this machine.
 

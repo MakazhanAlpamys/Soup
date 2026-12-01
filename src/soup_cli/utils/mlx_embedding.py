@@ -28,8 +28,9 @@ def encode_texts(encoder: Any, texts: list[str], *, batch_size: int = 8) -> Any:
             raise ValueError(f"MLX embedding input {index}: expected a non-blank string.")
     import mlx.core as mx
 
+    from soup_cli.utils.mlx import restore_rng, rng_snapshot
     from soup_cli.utils.mlx_embedding_data import pad_batch, tokenize_texts
-    from soup_cli.utils.mlx_embedding_native import pool_embeddings, restore_rng, rng_snapshot
+    from soup_cli.utils.mlx_embedding_native import pool_embeddings
 
     if not texts:
         return mx.zeros((0, encoder.model.config["hidden_size"]), dtype=mx.float32)
