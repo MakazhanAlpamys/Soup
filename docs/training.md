@@ -1064,6 +1064,14 @@ dense weights are **not** saved. Each configured save interval and the final
 update publish a complete generation; the final update is not saved twice.
 A failed publication preserves the preceding complete generation.
 
+Each successful save adds one copy of the adapter tensors and tokenizer
+files. In the E5-small-v2 rank-8 example, that is about 1.31 MB per
+generation (594,544 bytes for the adapter plus the tokenizer files).
+Older payloads stay under `embedding_bundles/`, including payloads from
+earlier runs that used the same output directory. When the output is idle,
+you can manually remove old payload directories other than the one named
+by the `bundle` field in `embedding_model.json`.
+
 ```python
 from soup_cli.utils.mlx_embedding import encode_texts, load_embedding_encoder
 
@@ -1074,7 +1082,10 @@ vectors = encode_texts(encoder, ["query: a scientific claim"], batch_size=8)
 
 Reload needs the identical base. If it moved, pass
 `load_embedding_encoder(output, base="/new/base/location")`; file identities
-must match. Reload does not implicitly download a missing base. Empty input
+must match. Loading stages a copy of the base weight shards, configuration,
+and any shard index in the system temporary directory. Allow enough free
+space there for that copy, which the loader removes after loading.
+Reload does not implicitly download a missing base. Empty input
 returns `[0, hidden_size]`. Similarities are dot products of the encoded vectors.
 Do not pass this artifact to LM chat/infer/serve/merge/export/push commands;
 they refuse its marker and point to this API. Training-state resume and HF

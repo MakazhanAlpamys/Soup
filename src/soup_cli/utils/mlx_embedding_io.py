@@ -222,7 +222,10 @@ def load_tensors(path: Path, *, expected: dict | None = None, cache: bool = Fals
         length = int.from_bytes(stream.read(8), "little")
         if not 2 <= length <= min(MAX_JSON, size - 8):
             raise fail(path.name, "invalid safetensors header length")
-        header = decode_json(stream.read(length))
+        try:
+            header = decode_json(stream.read(length))
+        except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+            raise fail(path.name, "unreadable or invalid bounded safetensors header") from exc
         intervals = []
         widths = {"F32": 4, "F16": 2, "BF16": 2, "I64": 8}
         for key, item in header.items():

@@ -443,6 +443,24 @@ def test_safetensors_optional_metadata_and_invalid_values(native, tmp_path):
         load_tensors(path)
 
 
+@pytest.mark.parametrize(("header", "cause"), [
+    pytest.param(b'{"tensor":', json.JSONDecodeError, id="malformed-json"),
+    pytest.param(b'{"tensor":"\xff"}', UnicodeDecodeError, id="invalid-utf8"),
+    pytest.param(None, RecursionError, id="deeply-nested"),
+])
+def test_invalid_safetensors_header_names_the_file(native, tmp_path, header, cause):
+    from soup_cli.utils.mlx_embedding_io import load_tensors
+
+    if header is None:
+        depth = sys.getrecursionlimit() + 100
+        header = b'{"tensor":' + b"[" * depth + b"0" + b"]" * depth + b"}"
+    path = tmp_path / "weights.safetensors"
+    path.write_bytes(len(header).to_bytes(8, "little") + header)
+    with pytest.raises(ValueError, match=r"weights\.safetensors.*safetensors header") as error:
+        load_tensors(path)
+    assert isinstance(error.value.__cause__, cause)
+
+
 @pytest.mark.parametrize("field", ["base", "adapter", "tokenizer_files", "lora", "targets",
                                    "pooling", "normalization", "max_length"])
 def test_missing_contract_fields_refused_before_base_loading(
