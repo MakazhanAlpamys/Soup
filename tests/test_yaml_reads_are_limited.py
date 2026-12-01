@@ -576,6 +576,7 @@ def test_every_routed_reader_has_a_case():
         "commands/deploy.py",
         "commands/push.py",
         "utils/license_matrix.py",
+        "utils/mlx_rope.py",  # JSON reads: tests/test_mlx_rope_checkpoint_config.py
     }
     assert importers == set(_RAISING_READERS) | covered_elsewhere
 
@@ -745,6 +746,7 @@ _CAP_NAMES = {
     "utils/expectations.py": {"_MAX_FILE_BYTES"},
     "utils/license_matrix.py": {"_MAX_FRONTMATTER_BYTES"},
     "utils/mix_proxy.py": {"MAX_CONFIG_BYTES"},
+    "utils/mlx_rope.py": {"_MAX_CHECKPOINT_CONFIG_BYTES"},
     "utils/ra_dit_run.py": {"_MAX_YAML_BYTES"},
     "utils/recipe_dag.py": {"_MAX_FILE_BYTES"},
     "utils/save_formats.py": {"_MAX_QUANT_CONFIG_BYTES"},
