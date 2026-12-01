@@ -94,6 +94,7 @@ from soup_cli.utils.ship_loop_gate import (
 )
 from soup_cli.utils.ship_loop_gate import scoring as _loop_gate_scoring
 from soup_cli.utils.terminal import strip_control as for_terminal
+from soup_cli.utils.terminal import terminal_text
 
 if TYPE_CHECKING:  # typing only: the row module imports this one
     from soup_cli.utils.ship_task_rows import TaskRow
@@ -1676,7 +1677,7 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
         for item in verdict.benchmark_deltas:
             flag = "[red]REGRESSED[/]" if item.regressed else "[green]ok[/]"
             table.add_row(
-                escape(for_terminal(item.name)),
+                terminal_text(item.name),
                 f"{item.base:.4f}",
                 f"{item.tuned:.4f}",
                 f"{item.delta:+.4f}",
@@ -1686,8 +1687,8 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
         table.add_row("[dim](none measured)[/]", "-", "-", "-", "[red]missing[/]")
 
     # The explanation names regressed benchmarks, which come from evidence
-    # files: strip control characters as well as escaping markup.
-    footer = f"[dim]{escape(for_terminal(_failed_rule_explanation(verdict)))}[/]"
+    # files, so render it as literal terminal text.
+    footer = terminal_text(_failed_rule_explanation(verdict), "dim")
     parts = [header, "", table, ""]
     if verdict.noise_floor is not None:
         parts.extend([
