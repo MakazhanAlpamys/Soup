@@ -320,3 +320,111 @@ def test_default_optimizer_reserve_counts_only_trainable_parameters():
         memory=memory, measure=measure, reserve_bytes=100,
     )
     assert plan.optimizer_reserve_bytes == 6 * 12
+
+
+@pytest.mark.parametrize("size", [0, -1, 1.5, True])
+def test_a_layer_without_a_byte_size_is_refused(size):
+    with pytest.raises(ValueError, match="each resident layer must occupy a positive"):
+        plan_centered_layers([100, size, 100], 1000)
+
+
+@pytest.mark.parametrize("budget", [-1, 1.5, True])
+def test_a_bad_budget_is_refused(budget):
+    with pytest.raises(ValueError, match="budget_bytes must be a non-negative integer"):
+        plan_centered_layers([100, 100], budget)
+
+
+@pytest.mark.parametrize(
+    ("mode", "message"),
+    [
+        ("all", "must be a non-negative integer or 'auto'"),
+        (True, "must be a non-negative integer or 'auto'"),
+        (None, "must be a non-negative integer or 'auto'"),
+        (-1, "must be non-negative$"),
+        (7, "requested 7 resident layers but the decoder has 6"),
+    ],
+)
+def test_a_bad_mode_is_refused_before_the_probe(mode, message):
+    model, runtime, memory, calls, measure = fixture()
+    with pytest.raises(ValueError, match=message):
+        configure(model, runtime, memory, measure, mode=mode)
+    assert calls == []
+
+
+def test_a_second_configuration_is_refused_before_the_probe():
+    model, runtime, memory, calls, measure = fixture()
+    assert configure(model, runtime, memory, measure).enabled
+    calls.clear()
+    with pytest.raises(ValueError, match="stream residency is already configured"):
+        configure(model, runtime, memory, measure)
+    assert calls == []
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("cpu pool", "no CUDA pool to measure"),
+        ("no rows", "no configured batch/context/vocabulary to measure"),
+        ("no layers", "no decoder layers"),
+        ("odd layers", "no decoder layers"),
+        ("no peak", "baseline peak could not be measured"),
+        ("oom peak", "baseline probe ran out of memory"),
+    ],
+)
+def test_auto_keeps_ordinary_streaming_and_a_count_refuses(case, reason):
+    from soup_cli.utils.layer_stream_runtime import StepPeak
+
+    model, runtime, memory, _calls, measure = fixture()
+    shape = {"rows": 2, "seq_len": 128, "vocab_size": 10}
+    if case == "cpu pool":
+        runtime.pool.is_cuda = False
+    elif case == "no rows":
+        shape["rows"] = 0
+    elif case in ("no layers", "odd layers"):
+        runtime.n_layers = 0 if case == "no layers" else None
+    elif case == "no peak":
+        def measure(model, **_shape):
+            return None
+    else:
+        def measure(model, **shape):
+            return StepPeak(
+                peak_bytes=1, reserved_bytes=1, seconds=1, rows=shape["rows"],
+                seq_len=shape["seq_len"], oom=True,
+            )
+
+    def run(mode):
+        return configure_stream_residency(
+            model, runtime, mode, memory=memory, measure=measure, reserve_bytes=100,
+            optimizer_reserve_bytes=300, **shape,
+        )
+
+    plan = run("auto")
+    assert not plan.enabled
+    assert plan.reason == f"ordinary streaming kept: {reason}"
+    with pytest.raises(ValueError, match=f"stream_resident_layers=1: .*{reason}"):
+        run(1)
+    assert runtime.pool.resident_slots == {}
+
+
+@pytest.mark.parametrize(("device", "devices"), [("cuda:0", [0]), ("cuda", [3]), ("cpu", [])])
+def test_the_probe_forks_the_rng_of_its_own_device(monkeypatch, device, devices):
+    import contextlib
+
+    import torch
+
+    from soup_cli.utils import stream_residency
+
+    forked = []
+
+    @contextlib.contextmanager
+    def fork_rng(*, devices):
+        forked.append(list(devices))
+        yield
+
+    monkeypatch.setattr(torch.random, "fork_rng", fork_rng)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 3)
+    stream_residency._measure_preserving_state(
+        torch.nn.Linear(2, 2), lambda *_args, **_kwargs: None,
+        rows=1, seq_len=1, vocab_size=1, device=device,
+    )
+    assert forked == [devices]
