@@ -368,3 +368,55 @@ def test_cuda_grouped_backend_equals_native_linear_and_restores_the_policy(backe
         compute.close()
     assert policy() == before
     assert not expert_training._MATH_LOCK.locked()
+
+
+def test_fused_olmoe_on_sm_86_takes_the_hybrid_route_and_owns_the_policy(capability, monkeypatch):
+    released = []
+    monkeypatch.setattr(expert_training.sys, "platform", "linux")
+    monkeypatch.setattr(expert_training, "find_spec", lambda name: None)
+    monkeypatch.setattr(
+        expert_training, "_math_policy", lambda stack: stack.callback(released.append, 1)
+    )
+    capability(8, 6)
+    compute = _compute("fused_nf4", device="cuda:0", call_budget_bytes=4096)
+    assert (compute.gemm.backend, compute.gemm.call_budget_bytes) == ("hybrid_wmma", 4096)
+    assert compute.packed and compute.reference_policy
+    compute.close()
+    assert released == [1]
+
+
+def test_other_fused_geometries_use_triton_and_leave_the_policy_alone(capability, monkeypatch):
+    monkeypatch.setattr(expert_training, "find_spec", lambda name: object())
+    monkeypatch.setattr(
+        expert_training, "_math_policy", lambda stack: pytest.fail("policy was changed")
+    )
+    small = {"gate_up": (64, 32), "down": (32, 32)}
+    compute = _compute("fused_nf4", device="cuda:0", shapes=small)
+    assert compute.gemm.backend == "triton" and not compute.reference_policy
+    with pytest.raises(ValueError, match="32-aligned"):
+        _compute("fused_nf4", device="cuda:0", shapes={"gate_up": (64, 40), "down": (32, 32)})
+
+
+@pytest.mark.parametrize("backend", ["grouped", "triton"])
+def test_only_the_triton_backend_uses_the_fused_activation(monkeypatch, backend):
+    import torch
+
+    from soup_cli.utils import expert_group_activation
+
+    budgets = []
+    act = torch.nn.SiLU()
+
+    def fused(matrix, *, output_budget_bytes):
+        budgets.append(output_budget_bytes)
+        gate, up = matrix.chunk(2, dim=-1)
+        return act(gate) * up
+
+    monkeypatch.setattr(expert_group_activation, "fused_swiglu", fused)
+    compute = _compute("grouped", activation_budget_bytes=4096)
+    compute.options = compute.options.model_copy(update={"backend": backend})
+    torch.manual_seed(1)
+    states, gate_up, down = torch.randn(3, 8), torch.randn(12, 8), torch.randn(8, 6)
+    (output,) = compute.forward([states], [(gate_up, down)], act)
+    gate, up = (states @ gate_up.T).chunk(2, dim=-1)
+    torch.testing.assert_close(output, (act(gate) * up) @ down.T)
+    assert budgets == ([4096] if backend == "triton" else [])
