@@ -33,6 +33,7 @@ try:
     from triton.language.extra import libdevice
 except ImportError:  # CPU-only hosts: the layout, input and saved-state tests
     # stub both launches and never execute the Triton bodies (#3455 review).
+    _TRITON_AVAILABLE = False
     triton = SimpleNamespace(cdiv=lambda a, b: (a + b - 1) // b)
     tl = SimpleNamespace(constexpr=object())
     libdevice = None
@@ -41,6 +42,7 @@ except ImportError:  # CPU-only hosts: the layout, input and saved-state tests
         return fn
 
 else:
+    _TRITON_AVAILABLE = True
     _jit = triton.jit
 
 from soup_cli.kernels.packed_lora.nf4_layout import (
@@ -121,6 +123,20 @@ def _nf4_grad_x_kernel(GY, Packed, QScale, Scale2, Offset, Code2, NF4, Out,
              mask=(rm[:, None] < M) & ((rk0 + tl.arange(0, BLOCK_K))[None, :] < K))
 
 
+# With Triton absent the decorated kernels are plain functions, not launchable
+# objects. Remember them so a CPU test that replaces a kernel with a stub can
+# still exercise the launch wrapper, while a real launch fails loudly (#3455).
+_FALLBACK_FORWARD = _nf4_forward_kernel if not _TRITON_AVAILABLE else None
+_FALLBACK_GRAD_X = _nf4_grad_x_kernel if not _TRITON_AVAILABLE else None
+
+
+def _require_triton(kernel, fallback, name: str) -> None:
+    if not _TRITON_AVAILABLE and kernel is fallback:
+        raise ImportError(
+            f"fused NF4 {name} needs Triton; install triton to use the fused kernel"
+        )
+
+
 def _state_tensors(quant_state):
     absmax = quant_state.absmax
     if quant_state.nested:
@@ -138,6 +154,7 @@ def fused_nf4_linear(x, packed, quant_state) -> torch.Tensor:
     validate_supported(packed, quant_state)
     n, k = quant_state.shape
     validate_input(x, k, "fused NF4 forward input")
+    _require_triton(_nf4_forward_kernel, _FALLBACK_FORWARD, "forward")
     m = x.shape[0]
     absmax, state2_absmax, state2_code, offset = _state_tensors(quant_state)
     out = torch.empty((m, n), device=x.device, dtype=x.dtype)
@@ -154,6 +171,7 @@ def fused_nf4_grad_x(grad_out, packed, quant_state) -> torch.Tensor:
     validate_supported(packed, quant_state)
     n, k = quant_state.shape
     validate_input(grad_out, n, "fused NF4 grad_x input")
+    _require_triton(_nf4_grad_x_kernel, _FALLBACK_GRAD_X, "grad_x")
     m = grad_out.shape[0]
     absmax, state2_absmax, state2_code, offset = _state_tensors(quant_state)
     out = torch.empty((m, k), device=grad_out.device, dtype=grad_out.dtype)
@@ -214,7 +232,9 @@ class FusedNF4Linear(torch.autograd.Function):
             offset=offset,
             code=code,
         )
-        return fused_nf4_grad_x(grad_out, packed, saved_state), None, None
+        # Autograd can hand us an expanded (non-contiguous) gradient, e.g.
+        # from ``out.sum().backward()``. The check stays in fused_nf4_grad_x.
+        return fused_nf4_grad_x(grad_out.contiguous(), packed, saved_state), None, None
 
 
 def fused_nf4_apply(x, packed, quant_state):

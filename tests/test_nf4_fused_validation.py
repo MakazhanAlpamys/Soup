@@ -184,12 +184,19 @@ def test_backward_uses_the_saved_state_not_the_live_quant_state(monkeypatch):
     state, packed = _state(), _packed()
     forward_calls: list = []
     backward_calls: list = []
+    original_forward = nf4_fused._nf4_forward_kernel
+    original_grad_x = nf4_fused._nf4_grad_x_kernel
     monkeypatch.setattr(
         nf4_fused, "_nf4_forward_kernel", _StubLaunch(forward_calls)
     )
     monkeypatch.setattr(
         nf4_fused, "_nf4_grad_x_kernel", _StubLaunch(backward_calls)
     )
+    # Simulate a host without Triton: the replaced kernels must still be
+    # usable, while the unreplaced ones would raise (tested separately).
+    monkeypatch.setattr(nf4_fused, "_TRITON_AVAILABLE", False)
+    monkeypatch.setattr(nf4_fused, "_FALLBACK_FORWARD", original_forward)
+    monkeypatch.setattr(nf4_fused, "_FALLBACK_GRAD_X", original_grad_x)
     x = torch.zeros(3, 256, requires_grad=True)
 
     original = (
@@ -231,3 +238,37 @@ def test_backward_uses_the_saved_state_not_the_live_quant_state(monkeypatch):
     for index, tensor in expected.items():
         assert got[index] is tensor
     assert got[1] is packed
+
+
+def test_backward_accepts_an_expanded_gradient(monkeypatch):
+    """Autograd may pass a non-contiguous grad; the launch check stays inside."""
+    from soup_cli.kernels.packed_lora.triton import nf4_fused
+
+    calls: list = []
+    monkeypatch.setattr(nf4_fused, "_nf4_forward_kernel", _StubLaunch([]))
+    monkeypatch.setattr(nf4_fused, "_nf4_grad_x_kernel", _StubLaunch(calls))
+    x = torch.zeros(3, 256, requires_grad=True)
+    out = nf4_fused.FusedNF4Linear.apply(x, _packed(), _state())
+    grad = torch.ones(3, 1).expand(3, 256)
+    assert not grad.is_contiguous()
+    out.backward(grad)
+    assert calls[0][0].is_contiguous()
+    assert calls[0][0].shape == (3, 256)
+
+
+def test_a_real_launch_names_triton_when_it_is_absent(monkeypatch):
+    """Without Triton and without a stub, both launches fail with ImportError."""
+    from soup_cli.kernels.packed_lora.triton import nf4_fused
+
+    monkeypatch.setattr(nf4_fused, "_TRITON_AVAILABLE", False)
+    monkeypatch.setattr(
+        nf4_fused, "_FALLBACK_FORWARD", nf4_fused._nf4_forward_kernel
+    )
+    monkeypatch.setattr(
+        nf4_fused, "_FALLBACK_GRAD_X", nf4_fused._nf4_grad_x_kernel
+    )
+    state, packed = _state(), _packed()
+    with pytest.raises(ImportError, match="Triton"):
+        nf4_fused.fused_nf4_linear(torch.zeros(3, 256), packed, state)
+    with pytest.raises(ImportError, match="Triton"):
+        nf4_fused.fused_nf4_grad_x(torch.zeros(3, 256), packed, state)
