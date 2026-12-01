@@ -424,6 +424,15 @@ def test_packed_run_close_releases_host_buffers(fake_cuda, monkeypatch, fail_res
     run.device = CPU
     monkeypatch.setattr(run, "_tables_args", lambda: params)
     assert len(fake_cuda.locked) == 3
+    close_order = []
+    for name, resource in (("tables", tables), ("stash", stash), ("pool", run.pool)):
+        close = resource.close
+
+        def record_close(name=name, close=close):
+            close_order.append(name)
+            close()
+
+        monkeypatch.setattr(resource, "close", record_close)
 
     if fail_restore:
         def refuse_head(*args):
@@ -444,6 +453,7 @@ def test_packed_run_close_releases_host_buffers(fake_cuda, monkeypatch, fail_res
     for param, expected in zip(params, original, strict=True):
         torch.testing.assert_close(param.detach(), expected)
     run.close()
+    assert close_order == ["tables", "stash", "pool"]
 
 
 def test_park_can_leave_one_table_where_it_is(pool, monkeypatch):
