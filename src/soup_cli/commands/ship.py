@@ -579,11 +579,25 @@ def _bind_reward(
     return {**binding, "policy": with_reward, "policy_sha256": policy_hash(with_reward)}
 
 
+def _bind_loop_gate(
+    binding: Dict[str, object], verdict: ShipVerdict,
+) -> Dict[str, object]:
+    """Attach ``loop_gate_sha256`` to ``binding`` when ``verdict`` carries ``loop_gate``."""
+    if verdict.loop_gate is None:
+        return binding
+    from soup_cli.utils.ship_provenance import loop_gate_payload_sha256
+
+    gate_evidence = verdict_to_evidence(verdict)
+    return {**binding, "loop_gate_sha256": loop_gate_payload_sha256(gate_evidence)}
+
+
 def _compute_ship_binding(
     cfg: Optional["SoupConfig"], *, adapter: Optional[str], task_eval: Optional[str],
     suite_names: List[str], task_mode: str, judge_model: Optional[str],
     threshold: float, noise_floor_runs: Optional[int], data_sha256: Optional[str],
     reward: Optional[RewardSpec] = None,
+    gate: Optional[str] = None,
+    loop_gate_sha256: Optional[str] = None,
 ) -> Dict[str, object]:
     """Capture source bytes and the effective verdict policy separately from config_sha.
 
@@ -600,7 +614,7 @@ def _compute_ship_binding(
                 and not data.replay and not data.forget_set and not data.retain_set
                 and data.interleave is None and not data.streaming):
             source_sha = _safe_hash_file(data.train, _MAX_DATA_SHA_BYTES)
-    policy = {
+    policy: Dict[str, object] = {
         "task_mode": task_mode,
         "forgetting_threshold": threshold,
         "general_suite": suite_names,
@@ -610,11 +624,14 @@ def _compute_ship_binding(
     }
     if task_mode == MODE_REWARD and reward is not None:
         policy["reward"] = {"fn": reward.fn, "sha256": reward.sha256}
+    if gate is not None:
+        policy["gate"] = gate
     return make_binding(
         adapter=adapter,
         task_eval_sha256=_safe_hash_file(task_eval, _MAX_EVIDENCE_BYTES) if task_eval else None,
         source_data_sha256=source_sha, data_sha256=data_sha256,
         suites=suite_names, policy=policy,
+        loop_gate_sha256=loop_gate_sha256,
     )
 
 
@@ -640,17 +657,6 @@ def _flag_is_default(ctx: typer.Context, name: str) -> bool:
 # --gate loop-v2 — the corrections and held-out files
 # ---------------------------------------------------------------------------
 
-# What each offline flag cannot do with the gate. The gate asks the two models its own questions, so
-# it is a live run; evidence replays scores, and a replay of a gated run would be the plain verdict.
-_GATE_OFFLINE_FLAGS = {
-    "--evidence": "offline evidence has no models to ask the corrections and held-out questions",
-    "--emit-evidence": (
-        "evidence holds the scores only and replays as the plain verdict, not the gate's"
-    ),
-    "--require-provenance": "it checks offline evidence",
-}
-
-
 def _read_gate_file(path: str, flag: str) -> str:
     """Read a ``--corrections`` / ``--held-out`` file: cwd-contained, not a symlink, size-capped."""
     try:
@@ -672,13 +678,15 @@ def _prepare_loop_gate(
     corrections: Optional[str],
     held_out: Optional[str],
     *,
-    offline_flags: Mapping[str, bool],
+    is_evidence: bool = False,
 ) -> Optional[GateInputs]:
-    """Validate ``--gate`` and read its two files; every refusal is exit 3, before any model loads.
+    """Validate ``--gate`` and read its two live-run files; every refusal is exit 3.
 
     Returns ``None`` without ``--gate`` (a ``--corrections`` / ``--held-out`` file without the gate
-    is refused rather than silently ignored). An absent file is an empty one: no corrections means
-    check 1 is ``not_applicable``, no held-out edits means check 2 is ``not_measured``.
+    is refused rather than silently ignored), or for an offline ``--evidence`` replay (which
+    carries no models and reads its gate inputs from the evidence file). An absent live file is an
+    empty one: no corrections means check 1 is ``not_applicable``, no held-out edits means check 2
+    is ``not_measured``.
     """
     if gate is None:
         for flag, given in (("--corrections", corrections), ("--held-out", held_out)):
@@ -687,9 +695,15 @@ def _prepare_loop_gate(
         return None
     if gate not in GATES:
         _fail(f"--gate must be {', '.join(GATES)}; got {gate!r}", _EXIT_USAGE)
-    for flag, why in _GATE_OFFLINE_FLAGS.items():
-        if offline_flags.get(flag):
-            _fail(f"--gate {gate} cannot be used with {flag}: {why} (live run only)", _EXIT_USAGE)
+    if is_evidence:
+        for flag, given in (("--corrections", corrections), ("--held-out", held_out)):
+            if given is not None:
+                _fail(
+                    f"{flag} applies only to a live run, not --evidence "
+                    "(the evidence carries the gate results)",
+                    _EXIT_USAGE,
+                )
+        return None
     parsed_corrections: tuple = ()
     parsed_held_out: tuple = ()
     try:
@@ -719,11 +733,13 @@ def _load_evidence(path: str) -> dict:
     return payload
 
 
-def _verdict_from_evidence(payload: dict, *, forgetting_threshold: float) -> ShipVerdict:
+def _verdict_from_evidence(
+    payload: dict, *, forgetting_threshold: float, gate: Optional[str] = None,
+) -> ShipVerdict:
     """Build a verdict from an already-loaded evidence payload (no model load)."""
     try:
         verdict = verdict_from_evidence(
-            payload, forgetting_threshold=forgetting_threshold
+            payload, forgetting_threshold=forgetting_threshold, gate=gate,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         _fail(str(exc), _EXIT_USAGE)
@@ -2823,9 +2839,9 @@ def ship(
     gate: Optional[str] = typer.Option(
         None,
         "--gate",
-        help="Decision gate: loop-v2 = SHIP needs the --corrections learned, the --held-out edits "
-        "not significantly worse and the suites holding; the task win is information only. "
-        "Live run only.",
+        help="Decision gate: loop-v2 = SHIP needs --corrections learned, --held-out edits not "
+        "significantly worse and the suites holding (live runs check inputs; --evidence replays "
+        "stored gate results; task win is information only).",
     ),
     corrections: Optional[str] = typer.Option(
         None,
@@ -2863,16 +2879,15 @@ def ship(
             },
         )
     gate_inputs = _prepare_loop_gate(
-        gate, corrections, held_out,
-        offline_flags={
-            "--evidence": bool(evidence),
-            "--emit-evidence": bool(emit_evidence),
-            "--require-provenance": require_provenance,
-        },
+        gate, corrections, held_out, is_evidence=bool(evidence),
     )
     soup_config = None
     from soup_cli.utils.run_provenance import warn_stopped_inputs
-    from soup_cli.utils.ship_provenance import check_binding, validate_data_identity
+    from soup_cli.utils.ship_provenance import (
+        check_binding,
+        loop_gate_payload_sha256,
+        validate_data_identity,
+    )
 
     try:
         validate_data_identity(data_sha256)
@@ -2979,11 +2994,13 @@ def ship(
     def capture_binding(
         mode: str, names: List[str], floor_runs: Optional[int],
         reward: Optional[RewardSpec] = None,
+        loop_gate_sha256: Optional[str] = None,
     ) -> Dict[str, object]:
         return _compute_ship_binding(
             soup_config, adapter=adapter, task_eval=task_eval, suite_names=names,
             task_mode=mode, judge_model=judge_model, threshold=threshold,
             noise_floor_runs=floor_runs, data_sha256=data_sha256, reward=reward,
+            gate=gate, loop_gate_sha256=loop_gate_sha256,
         )
 
     if evidence:
@@ -3016,8 +3033,13 @@ def ship(
             )
         # Decode/validate the complete evidence before its floor enters the
         # canonical policy encoder. Raw JSON may contain non-finite numbers.
-        verdict = _verdict_from_evidence(payload, forgetting_threshold=threshold)
+        verdict = _verdict_from_evidence(payload, forgetting_threshold=threshold, gate=gate)
         recorded_runs = verdict.noise_floor.runs if verdict.noise_floor is not None else None
+        gate_sha = (
+            loop_gate_payload_sha256(verdict_to_evidence(verdict))
+            if verdict.loop_gate is not None
+            else None
+        )
         if require_provenance:
             if task_mode == MODE_REWARD and reward_fn is None:
                 _fail(
@@ -3027,6 +3049,7 @@ def ship(
                 )
             binding = capture_binding(
                 task_mode, _parse_suite(general_suite), recorded_runs, current_reward(),
+                loop_gate_sha256=gate_sha,
             )
             try:
                 check_binding(payload, binding)
@@ -3039,6 +3062,7 @@ def ship(
             binding = capture_binding(
                 verdict.task_win.mode, [item.name for item in verdict.benchmark_deltas],
                 recorded_runs, verdict.task_win.reward,
+                loop_gate_sha256=gate_sha,
             )
         recorded = payload.get("provenance")
         stopped_input = warn_stopped_inputs(
@@ -3086,6 +3110,7 @@ def ship(
                 )
             # the function the verdict records is the one the binding names (one source of truth)
             binding = _bind_reward(binding, verdict.task_win.reward)
+            binding = _bind_loop_gate(binding, verdict)
     else:
         _fail(
             "provide --evidence <json> for an offline verdict, or "

@@ -314,8 +314,33 @@ def load_model_and_tokenizer(
     ``quantization_config`` can reuse a preflighted BitsAndBytesConfig; its
     load family must match ``quantization``.
     """
+    from pathlib import Path
+
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    refuse_embedding_artifact(model_id)
+    refuse_embedding_artifact(adapter)
+    for reward_path in (model_id, adapter):
+        if isinstance(reward_path, (str, Path)):
+            refuse_reward_artifact(reward_path)
+
     if not isinstance(model_id, str) or not model_id.strip():
         raise ValueError("model_id must be a non-empty string")
+    if adapter is not None and (not isinstance(adapter, str) or not adapter.strip()):
+        raise ValueError("adapter must be a non-empty string or None")
+    from soup_cli.utils.run_provenance import (
+        base_revision_kwargs,
+        recorded_adapter_base,
+        recorded_base_kwargs,
+    )
+
+    tokenizer_id = model_id
+    if adapter is None:
+        saved_base = recorded_adapter_base(model_id)
+        if saved_base is not None:
+            adapter, model_id = model_id, saved_base
+    refuse_reward_artifact(model_id)
     import torch  # noqa: F401 — ensures torch present
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -330,17 +355,6 @@ def load_model_and_tokenizer(
             raise ValueError("quantization_config must match the requested quantization")
 
     dev = resolve_device(device)
-    from soup_cli.utils.run_provenance import (
-        base_revision_kwargs,
-        recorded_adapter_base,
-        recorded_base_kwargs,
-    )
-
-    tokenizer_id = model_id
-    if adapter is None:
-        saved_base = recorded_adapter_base(model_id)
-        if saved_base is not None:
-            adapter, model_id = model_id, saved_base
     revision_kwargs = base_revision_kwargs(model_id) or recorded_base_kwargs(adapter, model_id)
     tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_id, trust_remote_code=trust_remote_code,
@@ -364,10 +378,19 @@ def load_model_and_tokenizer(
         model_kwargs["device_map"] = _device_map_value(dev)
     model = AutoModelForCausalLM.from_pretrained(model_id, **model_kwargs)
     if adapter is not None:
-        if not isinstance(adapter, str) or not adapter.strip():
-            raise ValueError("adapter must be a non-empty string or None")
         from peft import PeftModel
 
+        from soup_cli.utils.adapter_vocab import prepare_adapter_vocab
+
+        tokenizer = prepare_adapter_vocab(
+            model, adapter, model_id,
+            tokenizer=tokenizer if tokenizer_id != model_id else None,
+            base_tokenizer=tokenizer if tokenizer_id == model_id else None,
+            trust_remote_code=trust_remote_code, revision_kwargs=revision_kwargs,
+            quantization=quantization,
+        )
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
         model = PeftModel.from_pretrained(model, adapter)
     if quant_config is None:
         model = model.to(dev)

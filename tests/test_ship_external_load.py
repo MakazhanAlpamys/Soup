@@ -22,6 +22,7 @@ def engines(tmp_path, monkeypatch):
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     monkeypatch.chdir(tmp_path)
+    (tmp_path / "adapter").mkdir()
     Path("tasks.jsonl").write_text(
         '{"prompt":"say hi","expected":"hi","scoring":"contains"}\n'
     )
