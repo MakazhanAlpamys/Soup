@@ -196,6 +196,51 @@ class TestLoadPromptsFile:
 # Unit tests: run_export_check core logic
 # ---------------------------------------------------------------------------
 
+def _check_agreement_threshold(use_factories, threshold, calls):
+    def generator(text):
+        def generate(_prompt):
+            calls.append("generate")
+            return text
+
+        return generate
+
+    def factory(text):
+        def make_evaluator():
+            calls.append("load")
+            return FunctionModelEvaluator(generator(text))
+
+        return make_evaluator
+
+    texts = ("zzzz", "abcd", "abqq")
+    options = {"prompts": ["question"], "min_agreement": threshold, "compute_nll": False}
+    if use_factories:
+        return run_export_check_from_factories(
+            base_factory=factory(texts[0]), ref_factory=factory(texts[1]),
+            exported_factory=factory(texts[2]), **options,
+        )
+    return run_export_check(
+        base_gen=generator(texts[0]), ref_gen=generator(texts[1]),
+        exported_gen=generator(texts[2]), **options,
+    )
+
+
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+@pytest.mark.parametrize("threshold", [float("nan"), float("-inf"), float("inf"), -0.1, 1.1])
+def test_export_check_refuses_invalid_agreement_threshold(use_factories, threshold):
+    calls = []
+    with pytest.raises(ValueError, match=r"min_agreement must be between 0 and 1"):
+        _check_agreement_threshold(use_factories, threshold, calls)
+    assert calls == []
+
+
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+@pytest.mark.parametrize("threshold,verdict", [(0.0, "PASS"), (0.8, "LOW_AGREEMENT"),
+                                               (1.0, "LOW_AGREEMENT")])
+def test_export_check_agreement_threshold_accepts_valid_range(use_factories, threshold, verdict):
+    result = _check_agreement_threshold(use_factories, threshold, [])
+    assert result.verdict == verdict
+
+
 class TestRunExportCheck:
     def test_intact_adapter_passes(self):
         def base_gen(_prompt: str) -> str:
