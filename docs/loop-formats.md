@@ -317,9 +317,10 @@ junction or a hard link in the way is refused. A line that cannot be written is 
 and a note on the iteration, and never stops the loop.
 
 **Several writers, no lock.** A desktop application may append to the same files. Soup
-decides from `.soup/loop.yaml`. On startup `loop watch` reads the iteration and version
-lines back only to finish a half-done promotion (`utils/loop_reconcile.py`); a line it
-did not write cannot otherwise change a decision. But two `soup loop watch` processes
+decides from `.soup/loop.yaml`. Lines are read back by `loop watch` on startup to finish
+a half-done promotion (`loop_reconcile.finish`) and by `soup loop status` to name a
+mismatch (`loop_reconcile.detect`, read-only); a line it did not write cannot otherwise
+change a decision. But two `soup loop watch` processes
 on one project would both change the version counter, and nothing prevents that. Run one.
 
 **Iteration ids.** `soup loop` already names an iteration

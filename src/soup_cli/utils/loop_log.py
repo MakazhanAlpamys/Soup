@@ -12,8 +12,9 @@ serve`` writes the other two). Each is an append-only JSONL file under ``.soup-l
 Other programs (a desktop application) may append to the same files, so no lock is
 taken: every line is written by ONE ``write`` call on a file opened in append mode, and
 an earlier line is never touched. The state the loop decides from lives in
-``.soup/loop.yaml``; lines are read back only by ``utils.loop_reconcile`` at startup to
-finish a half-done promotion.
+``.soup/loop.yaml``; lines are read back by ``utils.loop_reconcile.finish`` when
+``loop watch`` starts, to finish a half-done promotion, and by
+``loop_reconcile.detect`` for ``soup loop status`` (read-only).
 
 A failing write never stops the loop: :class:`LoopLog` logs a warning and keeps a short note
 (the exception's class, never a path) for the iteration's notes.
