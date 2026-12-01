@@ -30,7 +30,7 @@ With autocast disabled in both arms the MPS difference was zero. Two of five CPU
 
 ## 3. Commands
 
-The harness, configs and test live at the evidence commit. The CUDA probe runs the saved GA and layer-major YAMLs against the pre-intervention and corrected checkouts. Its default `--grad-steps 4` saves full gradient and parameter tensors for the first four updates. For the repeat, use the work directory containing `data/` from the recorded fixture preparation and choose a new output directory.
+The harness, configs and test are not published with this record. The CUDA probe runs the saved GA and layer-major YAMLs against the pre-intervention and corrected checkouts. Its default `--grad-steps 4` saves full gradient and parameter tensors for the first four updates. For the repeat, use the work directory containing `data/` from the recorded fixture preparation and choose a new output directory.
 
 ```bash
 PYTHONPATH=src python benchmarks/harness/l2l_ticket08_step_isolation.py cpu bfloat16
@@ -48,4 +48,6 @@ The corrected imports superseded the first MPS run, which loaded a different che
 
 The CUDA repeat recorded 165.2 tok/s for GA and 153.0 tok/s for layer-major execution, a difference of 12.2 tok/s (95% interval 10.7 to 13.7). All 20 runs had unknown power and stall validity checks, so these rates are descriptive. Later parameter tensors, quality and the corrected RTX 3090 trajectory remain unverified. The public snapshot retains comparison receipts and hashes in place of the full CUDA tensor files.
 
-Evidence: benchmarks/evidence/l2l-backward-autocast-rtx3070-2026-10-27/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-backward-autocast-rtx3070-2026-10-27/
+
+12 of the 17 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

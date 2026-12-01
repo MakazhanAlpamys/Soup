@@ -24,7 +24,7 @@ Both GA repeat checks passed bitwise. In BF16, GA took the custom NF4 GEMM at M=
 
 ## 3. Commands
 
-The harness and diagnostic wrappers live at the evidence commit.
+The harness and diagnostic wrappers are not published with this record.
 
 ```bash
 export PYTHONPATH=$PWD/src
@@ -41,4 +41,6 @@ The follow-up superseded the first probe for tolerance and path accounting. The 
 
 The BF16 floor changes the attention backend within GA and leaves the projection-path difference unisolated. These synthetic runs establish a finite arithmetic tolerance, with quality and training on real data unmeasured.
 
-Evidence: benchmarks/evidence/l2l-nf4-arithmetic-rtx3060-2026-10-24/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-nf4-arithmetic-rtx3060-2026-10-24/
+
+19 of the 20 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

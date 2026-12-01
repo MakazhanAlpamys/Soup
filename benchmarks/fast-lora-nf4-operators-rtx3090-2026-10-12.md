@@ -37,7 +37,7 @@ Independent CPU replay checked 895 positive quantities from 116 files with zero 
 
 ## 3. Commands
 
-The harness lives at the evidence commit. The pilot's GPU harnesses were `benchmarks/harness/d2_cloud_run.py` and `benchmarks/harness/d2_nf4_probe.py`. The archived handoff preserves GPU commands and source snapshots. Extract the corrected run archive, set `BASE` to its root and run the recorded CPU replay.
+The harness is not published with this record. The pilot's GPU harnesses were `benchmarks/harness/d2_cloud_run.py` and `benchmarks/harness/d2_nf4_probe.py`. The archived handoff preserves GPU commands and source snapshots. Extract the corrected run archive, set `BASE` to its root and run the recorded CPU replay.
 
 ```bash
 python benchmarks/harness/d2_audit_evidence.py "$BASE/run2-acceptance" \
@@ -53,4 +53,6 @@ The corrected matrix superseded the pilot's numerical verdict. The pilot replay 
 
 All 240 raw timing arms per dtype in the corrected run failed the peer-process guard. The pilot timing remains descriptive. The operator fixtures leave pretrained-model quality, full-training performance and standalone memory savings unmeasured.
 
-Evidence: benchmarks/evidence/fast-lora-nf4-operators-rtx3090-2026-10-12/ (source commit b2923981b7cb)
+Evidence: benchmarks/evidence/fast-lora-nf4-operators-rtx3090-2026-10-12/
+
+5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

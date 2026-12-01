@@ -39,7 +39,7 @@ The GA wait per load was 6.6, 4.6 and 1.6 ms at 12.6, 13.1 and 23.4 GB/s of pinn
 
 ## 3. Commands
 
-The three runners and the analysis script live at the evidence commit. Set `CARD` to `24gb` for the two RTX 3090 hosts or `8gb` for the RTX 3070 Ti. The kernel profiler ran only on the EPYC host.
+The three runners and the analysis script are not published with this record. Set `CARD` to `24gb` for the two RTX 3090 hosts or `8gb` for the RTX 3070 Ti. The kernel profiler ran only on the EPYC host.
 
 ```bash
 bash benchmarks/harness/l2l_ticket10/remote.sh
@@ -53,4 +53,6 @@ The CUDA-event pass superseded the first synchronized profile, which missed the 
 
 The repeat rule requested a fifth block on every host. The four observed blocks per host are descriptive, with unknown power and stall validity checks. CPU, GPU and transfer bandwidth varied together, and the earlier 72.3 tok/s GA result was not reproduced. Loss was outside the qualification criteria. Disk, spill and quality were unmeasured.
 
-Evidence: benchmarks/evidence/l2l-accumulation-host-spread-rtx3090-2026-10-27/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-accumulation-host-spread-rtx3090-2026-10-27/
+
+20 of the 28 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

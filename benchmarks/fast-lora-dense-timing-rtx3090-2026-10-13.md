@@ -36,7 +36,7 @@ All 12 pre-timing gates passed. Independent CPU replay of final outputs and requ
 
 ## 3. Commands
 
-The harness lives at the evidence commit. Its recorded GPU launcher is `benchmarks/harness/d2_prefork_timing.py`, with workers in `benchmarks/harness/d2_isolated_timing.py`. The handoff contains the original launch receipts. Reassemble and extract the 50-part evidence ZIP before running the recorded replay commands.
+The harness is not published with this record. Its recorded GPU launcher is `benchmarks/harness/d2_prefork_timing.py`, with workers in `benchmarks/harness/d2_isolated_timing.py`. The handoff contains the original launch receipts. Reassemble and extract the 50-part evidence ZIP before running the recorded replay commands.
 
 ```bash
 python benchmarks/harness/d2_materialize_timing.py /absolute/path/extracted
@@ -49,4 +49,6 @@ The accepted fresh-process run superseded the short-warmup and interrupted slow-
 
 Dropout was zero and optimization was outside the benchmark. Only the final output and gradients of each timed arm were checked. The allocation figures exclude driver overhead, and the fixtures do not measure full-model training, NF4 timing or task quality.
 
-Evidence: benchmarks/evidence/fast-lora-dense-timing-rtx3090-2026-10-13/ (source commit b2923981b7cb)
+Evidence: benchmarks/evidence/fast-lora-dense-timing-rtx3090-2026-10-13/
+
+2 of the 53 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

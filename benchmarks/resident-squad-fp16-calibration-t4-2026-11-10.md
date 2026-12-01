@@ -29,7 +29,7 @@ Fast-LoRA and the LoRA control each matched all 616 tensors bitwise. Fast-LoRA u
 
 ## 3. Commands
 
-The executed launcher and replay script are `source/launch.py` and `source/replay_fp16.py` inside `evidence.zip` at the evidence commit. The launcher prepares the tokenized fixture and model, runs the NoRA audit and issues the following training command once per arm. Replace the shell variables with the arm and directories prepared by the launcher.
+The executed launcher and replay script are `source/launch.py` and `source/replay_fp16.py` inside `evidence.zip`, which is not published with this record. The launcher prepares the tokenized fixture and model, runs the NoRA audit and issues the following training command once per arm. Replace the shell variables with the arm and directories prepared by the launcher.
 
 ```bash
 python -u benchmarks/harness/d2_quality_run.py train --backend "$arm" \
@@ -44,4 +44,6 @@ The recorded arm values are `peft`, `soup`, `nora-control`, `nora`, `liger` and 
 
 No measured arm was superseded. The two hardware requests both yielded T4s, so the planned BF16 calibration remains open. The medians are single-calibration observations without paired timing repeats or a supervisor. The numerical gate stopped the full campaign before convergence training or validation/test scoring. Exact-match and F-score metrics remain unmeasured. The evidence retains snapshot digests and per-update records. Full tensor files are outside the public bundle.
 
-Evidence: benchmarks/evidence/resident-squad-fp16-calibration-t4-2026-11-10/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/resident-squad-fp16-calibration-t4-2026-11-10/
+
+5 of the 8 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

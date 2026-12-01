@@ -34,7 +34,7 @@ Capture time per update, in RTX 3070 / RTX 3090 order, fell from 1.08 / 0.52 s t
 
 ## 3. Commands
 
-These runners live at the evidence commit. Set `CARD` to `8gb` or `24gb`. The runners use the baseline checkout at `0e845e25` and the corrected checkout at `87555475`.
+These runners are not published with this record. Set `CARD` to `8gb` or `24gb`. The runners use the baseline checkout at `0e845e25` and the corrected checkout at `87555475`.
 
 ```bash
 bash benchmarks/harness/l2l_ticket09/remote.sh
@@ -47,4 +47,6 @@ The five-block repeat supersedes the original GA versus early-capture timing for
 
 The effect applies to zero-dropout capture. Bucket padding was dropped after the loss and activation-store changes. Its noise floor was unmeasured. The recipe leaves task quality, disk streaming and spill unmeasured.
 
-Evidence: benchmarks/evidence/l2l-layer-call-capture-rtx3090-2026-10-27/ (source commit 96df4325d422)
+Evidence: benchmarks/evidence/l2l-layer-call-capture-rtx3090-2026-10-27/
+
+18 of the 23 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
