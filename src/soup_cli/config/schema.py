@@ -767,8 +767,8 @@ class DataConfig(BaseModel):
     streaming: bool = Field(
         default=False,
         description=(
-            "Pass-through to HF datasets `streaming=True`. Use for datasets "
-            "that don't fit on disk. Pairs with `buffer_size`. (v0.42.0 Part B)"
+            "Stream a Hub dataset, a remote URI, or interleaved local files or remote URIs. "
+            "Soup materialises the rows before training. Pairs with `buffer_size`."
         ),
     )
     buffer_size: Optional[int] = Field(
@@ -780,10 +780,7 @@ class DataConfig(BaseModel):
     )
     shards: Optional[int] = Field(
         default=None,
-        description=(
-            "Number of shards for HF dataset splits (axolotl `shards`). "
-            "Bounds [1, 1024]. (v0.42.0 Part B)"
-        ),
+        description="Legacy dataset shard count. Non-null values are refused.",
     )
     interleave: Optional[Union[str, Dict]] = Field(
         default=None,
@@ -985,12 +982,15 @@ class DataConfig(BaseModel):
 
         return validate_buffer_size(value)
 
-    @field_validator("shards")
+    @field_validator("shards", mode="before")
     @classmethod
-    def _validate_shards_v042(cls, value: Optional[int]) -> Optional[int]:
-        from soup_cli.utils.data_pipeline import validate_shards
-
-        return validate_shards(value)
+    def _refuse_unused_shards(cls, value: Any) -> None:
+        if value is not None:
+            raise ValueError(
+                "data.shards is refused. A shard count alone does not select "
+                "which shard to keep. Remove data.shards."
+            )
+        return None
 
     @field_validator("image_min_pixels", "image_max_pixels")
     @classmethod
@@ -1153,9 +1153,24 @@ class DataConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_v042_streaming_buffer(self) -> "DataConfig":
-        # buffer_size only meaningful when streaming=True — surface the
-        # mismatch loudly (mirrors v0.32.0 spike-recovery / loss-watchdog
-        # cross-validator policy).
+        streaming_options = [
+            key
+            for key, enabled in (
+                ("data.streaming", self.streaming),
+                ("data.buffer_size", self.buffer_size is not None),
+            )
+            if enabled
+        ]
+        if (
+            streaming_options
+            and isinstance(self.train, str)
+            and _classify_data_train_entry(self.train) == "local"
+        ):
+            raise ValueError(
+                f"{' and '.join(streaming_options)} cannot be used with a single local file "
+                "in data.train. Streaming supports a Hugging Face Hub dataset name, a remote "
+                "URI, or a list of local files or remote URIs with data.interleave."
+            )
         if self.buffer_size is not None and not self.streaming:
             raise ValueError(
                 "buffer_size requires streaming=True (HF datasets only "
@@ -4254,6 +4269,14 @@ class TrainingConfig(BaseModel):
             "micro-batches in L2L order. Excludes l2l_mbr_split_backward."
         ),
     )
+    stream_expert_gemm: Literal["native", "batch_invariant"] = Field(
+        default="native",
+        description=(
+            "EXPERIMENTAL — use a fixed-order CUDA Triton GEMM for routed experts with "
+            "'batch_invariant'. Requires training.l2l=true, stream_expert_layout='per_expert' "
+            "and l2l_route_preserving_mbr=true. The default keeps the native expert matmul."
+        ),
+    )
     stream_source: Literal["auto", "ram", "disk"] = Field(
         default="auto",
         description=(
@@ -6098,11 +6121,11 @@ def _unsloth_flag_clause(training: "TrainingConfig") -> str:
 
 
 #: The tasks with a trainer on ``backend: mlx``: SFT through mlx-lm's tuner;
-#: DPO, ORPO, SimPO, KTO, GRPO and reward_model through Soup's own loops (``trainer/mlx_dpo.py``,
-#: ``trainer/mlx_orpo.py``, ``trainer/mlx_grpo.py``). Validators that defer
-#: to :meth:`SoupConfig._validate_mlx_task_support` read this, not ``"sft"``.
+#: DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model through Soup's own loops.
+#: Validators that defer to :meth:`SoupConfig._validate_mlx_task_support` read this,
+#: not ``"sft"``.
 MLX_TASKS: frozenset[str] = frozenset({
-    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "reward_model",
+    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model",
 })
 
 
@@ -6842,6 +6865,10 @@ class SoupConfig(BaseModel):
     def _validate_peft_variant_backend_and_quantization(self) -> "SoupConfig":
         """Keep advertised PEFT variants on paths that actually implement them."""
         lcfg = self.training.lora
+        if self.backend == "mlx" and self.task == "embedding":
+            from soup_cli.config.mlx_embedding import APPLIED_LORA, _audit
+
+            _audit(lcfg, "training.lora", APPLIED_LORA)
         variant = "vera" if lcfg.use_vera else ("dora" if lcfg.use_dora else lcfg.init_strategy)
         if variant == "random":
             return self
@@ -8339,6 +8366,7 @@ class SoupConfig(BaseModel):
                     ("stream_ram_cache_mb", tcfg.stream_ram_cache_mb != 0),
                     ("stream_partial_ram", tcfg.stream_partial_ram is not None),
                     ("stream_expert_layout", tcfg.stream_expert_layout != "fused"),
+                    ("stream_expert_gemm", tcfg.stream_expert_gemm != "native"),
                     ("stream_disk_kind", tcfg.stream_disk_kind is not None),
                     ("stream_pin", tcfg.stream_pin is not None),
                     ("stream_loss_chunk", tcfg.stream_loss_chunk is not None),
@@ -8772,6 +8800,14 @@ class SoupConfig(BaseModel):
         launch by ``utils/l2l_recipe.AVAILABLE_CODECS``, not here.
         """
         tcfg = self.training
+        if tcfg.stream_expert_gemm == "batch_invariant" and not (
+            tcfg.l2l and tcfg.stream_expert_layout == "per_expert" and tcfg.l2l_route_preserving_mbr
+        ):
+            raise ValueError(
+                "training.stream_expert_gemm='batch_invariant' requires training.l2l=true, "
+                "training.stream_expert_layout='per_expert' and "
+                "training.l2l_route_preserving_mbr=true"
+            )
         mbr_options = {
             "l2l_route_preserving_mbr": tcfg.l2l_route_preserving_mbr,
             "l2l_mbr_group_size": tcfg.l2l_mbr_group_size is not None,
@@ -10062,11 +10098,12 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mlx_task_support(self) -> "SoupConfig":
-        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo and reward_model.
+        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo, embedding and reward_model.
 
-        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO and
-        reward_model through Soup's own loops in ``trainer/mlx_dpo.py`` / ``trainer/mlx_orpo.py`` /
-        ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` / ``trainer/mlx_grpo.py`` /
+        SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO, embedding
+        and reward_model use Soup's own loops in ``trainer/mlx_dpo.py`` /
+        ``trainer/mlx_orpo.py`` / ``trainer/mlx_simpo.py`` / ``trainer/mlx_kto.py`` /
+        ``trainer/mlx_grpo.py`` / ``trainer/mlx_embedding.py`` /
         ``trainer/mlx_reward_model.py``.
         Scalar preference aliases share their native task's scope restrictions.
         Every other task is refused here rather than at ``train()`` time.
@@ -10074,6 +10111,11 @@ class SoupConfig(BaseModel):
         if self.backend != "mlx":
             return self
         task = resolve_mlx_task(self.task, self.training.preference_loss)
+        if task == "embedding":
+            from soup_cli.config.mlx_embedding import validate_embedding_scope
+
+            validate_embedding_scope(self)
+            return self
         task_label = f"task={self.task!r}"
         if self.task == "preference":
             task_label += f" with preference_loss={self.training.preference_loss!r}"
@@ -10115,7 +10157,7 @@ class SoupConfig(BaseModel):
         if task in MLX_TASKS:
             return self
         raise ValueError(
-            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model; "
+            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model; "
             f"task='{self.task}' has "
             "no trainer on backend='mlx'."
             f" Use backend=transformers for task={self.task}."
@@ -10156,7 +10198,8 @@ class SoupConfig(BaseModel):
         SFT, DPO, ORPO, SimPO, KTO, GRPO and reward_model all build the adapter in
         ``MLXSFTTrainerWrapper._apply_lora`` from one scalar ``lora.r`` and
         ``lora.alpha``, so a config that set a pattern trained a uniform-rank adapter
-        without a word. Not part of
+        without a word. The native embedding trainer also uses scalar LoRA
+        and refuses patterns in its own scope validator. Not part of
         :meth:`_validate_peft_variant_backend_and_quantization`, which returns early
         for plain LoRA; defined after :meth:`_validate_mlx_task_support` (and the
         ``lora.r=0`` check) on purpose, so a task MLX cannot run, or a config with no
@@ -10543,11 +10586,11 @@ class SoupConfig(BaseModel):
                     "because MLX does not implement checkpoint rollback or recovery hints"
                 )
             if getattr(tcfg, "loss_watchdog", False) and (
-                self.task != "sft" or self.modality != "text"
+                self.task not in ("sft", "embedding") or self.modality != "text"
             ):
                 raise ValueError(
                     f"training.loss_watchdog is not supported for backend={self.backend!r} "
-                    "because the native watchdog supports only MLX text SFT"
+                    "because the native watchdog supports only MLX text SFT and embedding"
                 )
             if getattr(tcfg, "grad_accum_auto_tune", False):
                 raise ValueError(
@@ -10571,12 +10614,13 @@ class SoupConfig(BaseModel):
 
         if self.training.eval_steps is None:
             return self
-        if self.backend == "mlx" and self.task != "sft":
+        if self.backend == "mlx" and self.task not in ("sft", "embedding"):
             # #1990 honours it for MLX SFT. The native preference loops evaluate
             # once per epoch and do not read it yet.
             raise ValueError(
                 f"training.eval_steps is not supported for task={self.task!r} on "
-                "backend='mlx': only task='sft' honours it there (#1990); the MLX "
+                "backend='mlx': only task='sft' (#1990) and task='embedding' honour it there; "
+                "the MLX "
                 "preference loop evaluates once per epoch"
             )
         reason = EVAL_STEPS_UNSUPPORTED_TASKS.get(self.task)

@@ -286,6 +286,8 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
     """Why ``flag`` (``--resume`` / ``--hf-resume``) cannot run for ``cfg``, or None."""
     if cfg.task in UNSUPPORTED_RESUME_TASKS:
         return f"{flag} is not supported for task {cfg.task!r}"
+    if cfg.task == "embedding" and cfg.backend == "mlx":
+        return f"{flag} is not supported for task 'embedding' on backend 'mlx'"
     if cfg.task == "sft" and cfg.backend == "mlx" and cfg.training.lora.r == 0:
         from soup_cli.trainer.mlx_full import RESUME_REFUSAL as FULL_RESUME_REFUSAL
 
@@ -1781,11 +1783,11 @@ def train(
         console.print(f"[red]Invalid distributed launch:[/] {markup_escape(message)}")
         raise typer.Exit(1) from exc
 
-    from soup_cli.utils.terminal import for_terminal
+    from soup_cli.utils.terminal import for_terminal, terminal_text
 
     config_path = Path(config)
     if not config_path.exists():
-        console.print(f"[red]Config not found: {for_terminal(config_path)}[/]")
+        console.print(terminal_text(f"Config not found: {config_path}", "red"))
         console.print("Run [bold]soup init[/] to create one.")
         if receipt is not None:
             receipt.refuse("soup.config.missing")
@@ -1847,7 +1849,7 @@ def train(
     code_revision = capture_code_revision() if not dry_run else CodeRevision()
 
     # Load & validate config
-    console.print(f"[dim]Loading config from {for_terminal(config_path)}...[/]")
+    console.print(terminal_text(f"Loading config from {config_path}...", "dim"))
     try:
         cfg = load_config(
             config_path,
@@ -1863,6 +1865,24 @@ def train(
         if receipt is not None and exc.code == 1:
             receipt.refuse("soup.config.invalid", exc)
         raise
+
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        for flag, requested in (
+            ("--resume", resume), ("--hf-resume", hf_resume), ("--push-as", push_as),
+            ("--gate", gate), ("--diagnose-gate", diagnose_gate),
+            ("--capture-activations", capture_activations),
+            ("--capture-prompts", capture_prompts), ("--profile", profile_run),
+            ("--trust-remote-code", trust_remote_code),
+            ("--wandb", wandb), ("--tensorboard", tensorboard), ("--tracker", tracker),
+            ("--deepspeed", deepspeed), ("--fsdp", fsdp), ("--gpus", gpus),
+            ("--cloud", cloud), ("--cloud-submit", cloud_submit),
+        ):
+            if requested:
+                message = _resume_refusal(cfg, flag) if flag in ("--resume", "--hf-resume") else (
+                    f"MLX embedding does not support {flag}. Use the native encode API."
+                )
+                console.print(f"[red]{message}[/]")
+                raise typer.Exit(1)
 
     # #2003: resume outranks every incompatible language-model operation.
     if cfg.task == "reward_model" and cfg.backend == "mlx":
@@ -3322,13 +3342,16 @@ def train(
         if cfg.training.relora_steps is not None
         else None
     )
-
     from soup_cli.utils.terminal import for_terminal as _for_terminal
 
     if cfg.task == "reward_model" and cfg.backend == "mlx":
         completion_commands = (
             "Python scoring: [bold]soup_cli.utils.mlx_reward.load_reward_scorer[/] "
             "and [bold]score_completions[/]"
+        )
+    elif cfg.backend == "mlx" and cfg.task == "embedding":
+        completion_commands = (
+            "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)"
         )
     else:
         completion_commands = _completion_commands(
@@ -4079,6 +4102,9 @@ def _live_lr_sweep_from_config(
     # v0.40.1 Part C / G12 — fix broken `load_local` import that previously
     # made the live sweep fail every time. The actual exported symbol
     # is ``load_raw_data`` (path-only loader) — we use that.
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        raise ValueError("MLX embedding does not support --find-lr. Use the native trainer.")
+
     from pathlib import Path as _Path
 
     import torch

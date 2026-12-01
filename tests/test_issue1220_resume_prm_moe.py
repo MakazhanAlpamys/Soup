@@ -86,6 +86,7 @@ def _forwards_resume(func: ast.FunctionDef) -> bool:
 #: one backend only. Keep this list explicit; a new entry needs a reason.
 _BODY_REFUSAL_ALLOWED = frozenset({
     "mlx_grpo.py",  # #1976: MLX GRPO saves the adapter only
+    "mlx_embedding.py",  # #1993: encoder adapters omit optimizer/RNG state
     "mlx_reward_model.py",  # #2003: scoring bundles omit optimizer/RNG state
 })
 
@@ -140,6 +141,7 @@ class TestTrainerScanInvariants:
             "kto.py": "kto",
             "mlx_dpo.py": "dpo",
             "mlx_grpo.py": "grpo",
+            "mlx_embedding.py": "embedding",
             "mlx_reward_model.py": "reward_model",
             "mlx_sft.py": "sft",
             "mole_routing.py": "moe_lora_routing",
@@ -496,7 +498,7 @@ def test_only_the_listed_wrapper_may_refuse_resume_in_its_body():
     """))
     func = tree.body[0]
     assert _refuses_resume(func) and not _forwards_resume(func)
-    assert _BODY_REFUSAL_ALLOWED == {"mlx_grpo.py", "mlx_reward_model.py"}
+    assert _BODY_REFUSAL_ALLOWED == {"mlx_grpo.py", "mlx_embedding.py", "mlx_reward_model.py"}
     assert _handles_resume("mlx_grpo.py", func)
     assert _handles_resume("mlx_reward_model.py", func)
     assert not _handles_resume("mlx_dpo.py", func)

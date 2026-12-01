@@ -2222,7 +2222,7 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
   $$\text{shift\_logits} = \text{logits}[:, :-1, :], \quad \text{shift\_labels} = \text{input\_ids}[:, 1:]$$
   Padding tokens are masked out so mean NLL is weighted by real tokens across the base, reference, and exported models.
 
-  The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2`.
+  The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2` with an aggregate verdict of `NO_EVIDENCE` (`passed: false` in JSON).
 
 ### Prompts File Format
 
@@ -2230,7 +2230,10 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - Plain text: One prompt per non-empty line.
 - JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
 - Alpaca format: `{"instruction": "...", "input": "..."}`
-- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
+- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`.
+  The reader joins text from user and system turns in order. To evaluate a prompt
+  that deliberately includes assistant history or tool output, put that text in
+  the JSONL `"prompt"` field.
 - JSON strings: `"What is 7 * 8?"`
 
 A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`
