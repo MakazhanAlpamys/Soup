@@ -167,7 +167,7 @@ def apply_streaming_liger(model: Any, components: list[str] | None = None) -> di
     """
     from transformers.models.llama.modeling_llama import LlamaMLP, LlamaRMSNorm
 
-    from soup_cli.utils.layer_stream_runtime import StreamedDecoderLayer
+    from soup_cli.utils.layer_stream_runtime import _streamed_layer_class
 
     _assert_no_global_liger()
     base = model.get_base_model()
@@ -178,8 +178,9 @@ def apply_streaming_liger(model: Any, components: list[str] | None = None) -> di
             raise ValueError("cannot change Liger components on an already patched streamed model")
         return dict(previous[1])
     layers = list(base.model.layers)
+    wrapper = _streamed_layer_class()
     if not layers or any(
-        not isinstance(layer, StreamedDecoderLayer) or not layer.use_checkpoint for layer in layers
+        not isinstance(layer, wrapper) or not layer.use_checkpoint for layer in layers
     ):
         raise ValueError("streamed Liger requires Soup's checkpointed decoder wrappers")
     norms = [base.model.norm]
