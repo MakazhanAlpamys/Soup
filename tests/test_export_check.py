@@ -138,6 +138,16 @@ class TestLoadPromptsFile:
         )
         assert load_prompts_file(str(p_file)) == ["Prompt 1", "Prompt 2"]
 
+    @pytest.mark.parametrize(
+        "name,rows",
+        [("prompts.txt", "First\nSecond\n"),
+         ("prompts.jsonl", '{"prompt":"First"}\n{"prompt":"Second"}\n')],
+    )
+    def test_load_utf8_bom_without_altering_the_first_prompt(self, tmp_path, name, rows):
+        p_file = tmp_path / name
+        p_file.write_text(rows, encoding="utf-8-sig")
+        assert load_prompts_file(str(p_file)) == ["First", "Second"]
+
     def test_load_alpaca_format(self, tmp_path):
         p_file = tmp_path / "alpaca.jsonl"
         p_file.write_text(
@@ -163,15 +173,21 @@ class TestLoadPromptsFile:
         p_file.write_text('"Hello world"\n"Second prompt"\n', encoding="utf-8")
         assert load_prompts_file(str(p_file)) == ["Hello world", "Second prompt"]
 
+    def test_load_preserves_nonblank_jsonl_prompt_whitespace(self, tmp_path):
+        p_file = tmp_path / "prompts.jsonl"
+        p_file.write_text('{"prompt":"  padded  "}\n', encoding="utf-8")
+        assert load_prompts_file(str(p_file)) == ["  padded  "]
+
     def test_load_empty_raises(self, tmp_path):
         p_file = tmp_path / "empty.txt"
         p_file.write_text("\n\n", encoding="utf-8")
         with pytest.raises(ValueError, match="contains no prompts"):
             load_prompts_file(str(p_file))
 
-    def test_load_malformed_json_raises(self, tmp_path):
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_load_malformed_json_raises(self, tmp_path, encoding):
         p_file = tmp_path / "bad.jsonl"
-        p_file.write_text("{bad json\n", encoding="utf-8")
+        p_file.write_text("{bad json\n", encoding=encoding)
         with pytest.raises(ValueError, match=r"bad\.jsonl:1:.*invalid JSON"):
             load_prompts_file(str(p_file))
 
@@ -179,6 +195,51 @@ class TestLoadPromptsFile:
 # ---------------------------------------------------------------------------
 # Unit tests: run_export_check core logic
 # ---------------------------------------------------------------------------
+
+def _check_agreement_threshold(use_factories, threshold, calls):
+    def generator(text):
+        def generate(_prompt):
+            calls.append("generate")
+            return text
+
+        return generate
+
+    def factory(text):
+        def make_evaluator():
+            calls.append("load")
+            return FunctionModelEvaluator(generator(text))
+
+        return make_evaluator
+
+    texts = ("zzzz", "abcd", "abqq")
+    options = {"prompts": ["question"], "min_agreement": threshold, "compute_nll": False}
+    if use_factories:
+        return run_export_check_from_factories(
+            base_factory=factory(texts[0]), ref_factory=factory(texts[1]),
+            exported_factory=factory(texts[2]), **options,
+        )
+    return run_export_check(
+        base_gen=generator(texts[0]), ref_gen=generator(texts[1]),
+        exported_gen=generator(texts[2]), **options,
+    )
+
+
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+@pytest.mark.parametrize("threshold", [float("nan"), float("-inf"), float("inf"), -0.1, 1.1])
+def test_export_check_refuses_invalid_agreement_threshold(use_factories, threshold):
+    calls = []
+    with pytest.raises(ValueError, match=r"min_agreement must be between 0 and 1"):
+        _check_agreement_threshold(use_factories, threshold, calls)
+    assert calls == []
+
+
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+@pytest.mark.parametrize("threshold,verdict", [(0.0, "PASS"), (0.8, "LOW_AGREEMENT"),
+                                               (1.0, "LOW_AGREEMENT")])
+def test_export_check_agreement_threshold_accepts_valid_range(use_factories, threshold, verdict):
+    result = _check_agreement_threshold(use_factories, threshold, [])
+    assert result.verdict == verdict
+
 
 class TestRunExportCheck:
     def test_intact_adapter_passes(self):
@@ -517,6 +578,59 @@ class TestExportCheckCLI:
         assert result.exit_code == EXIT_USAGE_ERROR
         assert isinstance(result.exception, SystemExit)
 
+    @pytest.mark.parametrize(
+        "config",
+        [b"[]", b'{"base_model_name_or_path": 17}', b'{"base_model_name_or_path": "  "}', b"\xff"],
+        ids=["non-object", "non-string-base", "blank-base", "invalid-utf8"],
+    )
+    def test_cli_refuses_bad_inferred_base_before_loading(self, tmp_path, monkeypatch, config):
+        monkeypatch.chdir(tmp_path)
+        adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        (adapter_dir / "adapter_config.json").write_bytes(config)
+        prompts = tmp_path / "prompts.txt"
+        prompts.write_text("prompt 1\n", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check",
+                "--adapter", str(adapter_dir),
+                "--exported", str(exported_dir),
+                "--prompts", str(prompts),
+                "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "Cannot detect base model. Supply --base" in _clean_output(result.output)
+        loader.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            '""',
+            '{"prompt":"  "}',
+            '{"instruction":" ", "input":" "}',
+            '{"messages":[{"role":"user","content":"  "},{"role":"system","content":""}]}',
+        ],
+        ids=["json-string", "prompt-object", "alpaca", "chatml"],
+    )
+    def test_cli_refuses_blank_jsonl_prompt_before_loading(self, tmp_path, monkeypatch, row):
+        monkeypatch.chdir(tmp_path)
+        adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text('{"prompt":"valid"}\n' + row + "\n", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", adapter_dir.name,
+                "--exported", exported_dir.name, "--prompts", prompts.name, "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "prompts.jsonl:2: prompt must not be blank" in _clean_output(result.output)
+        loader.assert_not_called()
+
     def test_cli_load_error_exits_runtime_error_without_stub(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         adapter_dir, exported_dir = self._setup_dirs(tmp_path)
@@ -555,9 +669,16 @@ class TestExportCheckCLI:
         ])
         assert result.exit_code == EXIT_GATE_FAILED
 
-    def test_cli_with_mocked_intact_generators_passes(self, tmp_path, monkeypatch):
+    @pytest.mark.parametrize("use_override", [False, True], ids=["inferred", "explicit"])
+    def test_cli_with_mocked_intact_generators_passes(self, tmp_path, monkeypatch, use_override):
         monkeypatch.chdir(tmp_path)
         adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        extra = []
+        expected_base = "mock-base"
+        if use_override:
+            (adapter_dir / "adapter_config.json").write_text("[]", encoding="utf-8")
+            expected_base = "explicit-base"
+            extra = ["--base", expected_base]
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
@@ -575,8 +696,11 @@ class TestExportCheckCLI:
                 "--exported", str(exported_dir),
                 "--prompts", str(prompts),
                 "--format", "json",
+                *extra,
             ])
-            assert result.exit_code == EXIT_OK
+            assert result.exit_code == EXIT_OK, result.output
+            assert mock_hf_eval.call_args_list[0].args == (expected_base,)
+            assert mock_ref_eval.call_args.args == (str(adapter_dir), expected_base)
             data = json.loads(result.output)
             assert data["passed"] is True
             assert data["delta_lost"] is False

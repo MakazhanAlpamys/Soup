@@ -136,6 +136,7 @@ soup data split <path> --val 10 --test 10    Split into train/val/test
 soup data split <path> --val 500 --absolute  Split with absolute counts
 soup data split <path> --val 10 --stratify category  Stratified by field
 soup data split <path> --val 10 --stratify-semantic --num-clusters 5  Semantic stratified split
+soup data split <path> --test 10 --by-time created_at --embargo-days 7  Oldest rows train, newest rows test
 soup data search "code instructions"         Search HuggingFace Hub for datasets
 soup data search --sort likes --limit 10     Sort and paginate search results
 soup data preview teknium/OpenHermes-2.5     Preview remote dataset metadata
@@ -195,7 +196,7 @@ soup migrate --from llamafactory config.yaml  Import config from LLaMA-Factory
 soup migrate --from axolotl config.yml        Import config from Axolotl
 soup migrate --from unsloth notebook.ipynb    Import config from Unsloth notebook
 soup migrate --from llamafactory c.yaml --dry-run  Preview without writing
-soup recipes list                             List all 186 ready-made recipes
+soup recipes list                             List all 187 ready-made recipes
 soup recipes show llama3.1-8b-sft            Print recipe YAML
 soup recipes show qwen3.5-0.8b-dpo           Print the tiny Qwen3.5 text-preference recipe
 soup recipes use llama3.1-8b-sft             Copy recipe to soup.yaml

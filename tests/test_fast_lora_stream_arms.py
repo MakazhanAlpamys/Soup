@@ -56,6 +56,18 @@ mlp_backward_scaling_order
     two (alpha=6 gives 1.5), which would be a separately labelled configuration
     whose baseline is not the recorded row.
 
+mlp_backward_lora_grad_x_order
+    The fused SwiGLU backward forms one ``grad_x`` GEMM for the stacked gate/up
+    LoRA terms; PEFT forms two products and adds them separately.  This arm
+    builds the MLP Function's backward from the PRODUCTION SOURCE with that one
+    GEMM replaced by two, added to ``grad_x`` **gate first, then up**, in the
+    same order in every installed layer.  The dA GEMM stays one call.  It fails
+    closed if the site is not found exactly once.  The arm is installed only in
+    MLP blocks ABOVE layer 0 (which are the ones that can reach layer 0's LoRA
+    gradients through backward); the installed layer names are reported, and
+    layer 0 keeps the unarmed Function.  This is a reading of the production
+    source, not a copy of the backward written by hand here.
+
 Controls
 --------
 * two runs of the same configuration give the same numbers;
@@ -80,7 +92,9 @@ from __future__ import annotations
 import contextlib
 import inspect
 import json
+import re
 import textwrap
+import types
 
 import pytest
 
@@ -108,6 +122,38 @@ ARMS = (
     "per_projection_a",
     "single_projection_forward_dtype",
     "mlp_backward_scaling_order",
+    "mlp_backward_lora_grad_x_order",
+)
+
+#: The production one-GEMM ``grad_x`` LoRA accumulation.  Replaced by two
+#: GEMMs, gate then up.  ``dh_parts`` / ``a_parts`` are appended gate first and
+#: up second in the production backward, so ``zip`` preserves that order in
+#: every installed layer.  The site count is asserted so a source change fails
+#: closed instead of silently dropping the arm.
+_MLP_GRAD_X_ORDER_SITE = (
+    """        if grad_x is not None:
+            grad_x = torch.add(
+                grad_x,
+                torch.matmul(
+                    _as_dtype(dh_gu, grad_x.dtype),
+                    _as_dtype(a_gu, grad_x.dtype),
+                ),
+            )
+""",
+    """        if grad_x is not None:
+            # #792: PEFT forms one product per module and adds them
+            # one after the other, gate first then up.  dh_parts and
+            # a_parts are appended in that order above, so zip keeps
+            # it in every installed layer.  The dA GEMM stays one call.
+            for _dh, _a in zip(dh_parts, a_parts):
+                grad_x = torch.add(
+                    grad_x,
+                    torch.matmul(
+                        _as_dtype(_dh, grad_x.dtype),
+                        _as_dtype(_a, grad_x.dtype),
+                    ),
+                )
+""",
 )
 
 #: The production MLP backward's post-GEMM LoRA scalings.  Each is replaced by
@@ -239,10 +285,86 @@ def _mlp_backward_peft_order(fast_lora_mlp, calls):
     )
 
 
+def _move_mlp_grad_x_add(source: str) -> tuple[str, int]:
+    """Replace the one-GEMM LoRA ``grad_x`` addition with two GEMMs.
+
+    Returns the edited source and the number of sites changed.  The caller
+    requires exactly one; a different count means the production backward
+    changed and this arm must not be trusted (#792 fail-closed).
+    """
+    old, new = _MLP_GRAD_X_ORDER_SITE
+    return source.replace(old, new), source.count(old)
+
+
+def _mlp_backward_lora_grad_x_order(fast_lora_mlp, calls):
+    """Build a new MLP Function from source with PEFT's two ``grad_x`` adds.
+
+    The production backward's forward method is reused unchanged; only the
+    backward body is rebuilt from source with the one-GEMM LoRA addition
+    replaced.  The new Function is handed to the MLP forward factory for the
+    layers above layer 0; layer 0 keeps the unarmed Function.  Nothing is
+    copied by hand into this file, and a missing site refuses to install.
+    """
+    import torch
+    import torch.nn.functional as functional
+
+    function = fast_lora_mlp._mlp_function()
+    # Read the production source through the Function FACTORY, not through
+    # function.backward: another arm (or a user) may already have patched that
+    # attribute, and its wrapper's source is not the production backward.
+    factory = textwrap.dedent(inspect.getsource(fast_lora_mlp._mlp_function))
+    lines = factory.splitlines()
+    start = next(
+        index for index, line in enumerate(lines)
+        if line.lstrip().startswith("def backward(")
+    )
+    base = len(lines[start]) - len(lines[start].lstrip())
+    end = start + 1
+    while end < len(lines):
+        line = lines[end]
+        if line.strip() and len(line) - len(line.lstrip()) < base:
+            break
+        end += 1
+    body = textwrap.dedent("\n".join(lines[start:end]))
+    edited, count = _move_mlp_grad_x_add(body)
+    if count != 1:
+        raise AssertionError(
+            f"#792 grad_x arm found {count} of 1 sites in the production "
+            "backward; refusing to install an untrusted arm"
+        )
+    # The production backward closes over ``torch`` from the factory and reads
+    # the rest from the module globals; neither depends on the runtime patch
+    # another arm may have installed.
+    namespace = dict(fast_lora_mlp.__dict__)
+    namespace["torch"] = torch
+    namespace["functional"] = functional
+    exec(compile(edited, "<#792 mlp grad_x arm>", "exec"), namespace)
+    new_backward = namespace["backward"]
+
+    def armed_backward(ctx, grad_y):
+        calls.append("mlp_backward_lora_grad_x_order")
+        return new_backward(ctx, grad_y)
+
+    # A fresh autograd Function, not a monkeypatch of the shared one: layer 0
+    # must keep the original backward.  The forward is the production function
+    # object itself, so its dtype boundary and saved state are unchanged.
+    armed = type(
+        "_ArmedFastLoraSwiGLU",
+        (torch.autograd.Function,),
+        {
+            "forward": function.forward,
+            "backward": staticmethod(
+                torch.autograd.function.once_differentiable(armed_backward)
+            ),
+        },
+    )
+    return armed
+
+
 @contextlib.contextmanager
 def _arms_enabled(
     arms, monkeypatch, calls: list[str], trace: list[str] | None = None,
-    rows: list[int] | None = None,
+    rows: list[int] | None = None, installed_layers: list[str] | None = None,
 ):
     """Enable the named arms for the duration of the block."""
     import torch
@@ -313,6 +435,39 @@ def _arms_enabled(
     if "mlp_backward_scaling_order" in arms:
         function, armed_backward = _mlp_backward_peft_order(fast_lora_mlp, calls)
         monkeypatch.setattr(function, "backward", armed_backward)
+    if "mlp_backward_lora_grad_x_order" in arms:
+        armed = _mlp_backward_lora_grad_x_order(fast_lora_mlp, calls)
+        original_patch = fast_lora_mlp.patch_fast_lora_mlp
+        target = installed_layers if installed_layers is not None else []
+        factory = fast_lora_mlp._make_mlp_forward
+        marker = "_soup_fast_lora_mlp"
+        original_marker = "_soup_fast_lora_mlp_original_forward"
+
+        def patch_with_arm(model, _original=original_patch):
+            patched = _original(model)
+            saved = fast_lora_mlp._mlp_function
+            # The forward factory asks _mlp_function() for the Function to
+            # apply; hand it the armed one for the layers we install.
+            fast_lora_mlp._mlp_function = lambda: armed
+            try:
+                for path, module in model.named_modules():
+                    match = re.search(r"layers\.(\d+)\.mlp$", path)
+                    if not match or int(match.group(1)) <= 0:
+                        continue
+                    if not getattr(module, marker, False):
+                        continue
+                    original_forward = getattr(module, original_marker, None)
+                    if original_forward is None:
+                        continue
+                    module.forward = types.MethodType(
+                        factory(original_forward), module
+                    )
+                    target.append(path)
+            finally:
+                fast_lora_mlp._mlp_function = saved
+            return patched
+
+        monkeypatch.setattr(fast_lora_mlp, "patch_fast_lora_mlp", patch_with_arm)
     if trace is not None:
         for module in modules:
             original = module._dense_weight
@@ -424,6 +579,97 @@ def test_mlp_arm_builds_a_backward_from_the_installed_source():
     assert calls == []  # counting happens on call, not at build time
 
 
+def test_mlp_grad_x_arm_replaces_exactly_one_site():
+    old, new = _MLP_GRAD_X_ORDER_SITE
+    source = "def backward(ctx, grad_y):\n" + old
+    edited, count = _move_mlp_grad_x_add(source)
+    assert count == 1
+    assert old not in edited
+    assert new in edited
+    assert "zip(dh_parts, a_parts)" in edited  # gate then up, in every layer
+
+
+@pytest.mark.parametrize("source, expected", [
+    ("def backward(ctx, grad_y):\n    pass", 0),
+    (
+        "def backward(ctx, grad_y):\n"
+        + _MLP_GRAD_X_ORDER_SITE[0]
+        + _MLP_GRAD_X_ORDER_SITE[0],
+        2,
+    ),
+])
+def test_mlp_grad_x_arm_fails_closed_when_the_site_count_changed(source, expected):
+    _, count = _move_mlp_grad_x_add(source)
+    assert count == expected != 1
+
+
+def test_mlp_grad_x_arm_fails_closed_at_install_time(monkeypatch):
+    """A missing production site must raise, not install a silent no-op."""
+    import sys
+
+    pytest.importorskip("torch")
+    from soup_cli.utils import fast_lora_mlp
+
+    old, new = _MLP_GRAD_X_ORDER_SITE
+    monkeypatch.setattr(
+        sys.modules[__name__],
+        "_MLP_GRAD_X_ORDER_SITE",
+        (old + "\n# a site that cannot occur", new),
+    )
+    with pytest.raises(AssertionError, match="found 0 of 1"):
+        _mlp_backward_lora_grad_x_order(fast_lora_mlp, [])
+
+
+def test_mlp_grad_x_arm_builds_a_fresh_function_from_installed_source():
+    pytest.importorskip("torch")
+    from soup_cli.utils import fast_lora_mlp
+
+    calls: list[str] = []
+    armed = _mlp_backward_lora_grad_x_order(fast_lora_mlp, calls)
+    assert armed is not fast_lora_mlp._mlp_function()
+    assert callable(armed.apply)
+    assert calls == []  # counting happens on call, not at build time
+
+
+def test_mlp_grad_x_arm_adds_gate_then_up_in_bf16():
+    """The replacement's own body adds the gate product first.
+
+    With bf16 values chosen so the two orders round differently, the result
+    pins the order without asserting anything about speed or quality: adding
+    one ulp then subtracting half an ulp rounds back down, while the reverse
+    order keeps the ulp.
+    """
+    torch = pytest.importorskip("torch")
+    body = textwrap.indent(
+        textwrap.dedent(_MLP_GRAD_X_ORDER_SITE[1]), "    "
+    )
+    source = (
+        "def add(grad_x, dh_parts, a_parts, _as_dtype, torch):\n"
+        + body
+        + "    return grad_x\n"
+    )
+    namespace = {"torch": torch}
+    exec(compile(source, "<#792 grad_x arm body>", "exec"), namespace)
+    add = namespace["add"]
+
+    def t(value):
+        return torch.tensor([[value]], dtype=torch.bfloat16)
+
+    grad_x = t(256.0)
+    # At 256 a bf16 ulp is 2, so 256+1 rounds back to 256 and 256-1 stays
+    # 255: the two addition orders land on different bf16 values.
+    dh_parts = [t(1.0), t(-1.0)]
+    a_parts = [t(1.0), t(1.0)]
+
+    def cast(tensor, dtype):
+        return tensor.to(dtype)
+
+    out = add(grad_x, dh_parts, a_parts, cast, torch)
+    assert float(out) == 255.0  # gate first, then up
+    reversed_out = add(grad_x, dh_parts[::-1], a_parts[::-1], cast, torch)
+    assert float(reversed_out) == 256.0  # the other order differs
+
+
 def test_all_arms_result_reports_inert_arms_instead_of_asserting():
     baseline = {name: 3.0 for name in THE_THREE_NAMES}
     armed = {arm: dict(baseline) for arm in ARMS}
@@ -479,7 +725,9 @@ def _all_arms_result(baseline: dict, armed: dict, every: dict) -> dict:
     }
 
 
-def _row_report(tmp_path, monkeypatch, capsys, arms) -> tuple[dict, list[str], list[str]]:
+def _row_report(
+    tmp_path, monkeypatch, capsys, arms, installed_layers: list[str] | None = None,
+):
     """Run the streamed `4bit` row with the arms on; return the report.
 
     The row prints its whole ``#792 {...}`` line before it raises on a name
@@ -496,7 +744,7 @@ def _row_report(tmp_path, monkeypatch, capsys, arms) -> tuple[dict, list[str], l
     calls: list[str] = []
     rows: list[int] = []
     with monkeypatch.context() as patch:
-        with _arms_enabled(arms, patch, calls, trace, rows):
+        with _arms_enabled(arms, patch, calls, trace, rows, installed_layers):
             try:
                 _run_streamed_row(tmp_path, patch, "4bit")
             except AssertionError as exc:
@@ -597,3 +845,113 @@ def test_the_arms_move_the_three_names(tmp_path, monkeypatch, capsys):
     )
     with capsys.disabled():
         print("#792 all-arms " + json.dumps(all_arms))
+
+
+def _grad_x_row(tmp_path, monkeypatch, capsys, arms, seed, installed, calls):
+    """Run the streamed `4bit` row with the grad_x arm and a wrapped draw.
+
+    ``seed`` is either None (the row's own seed 5) or the value substituted
+    for its single ``torch.manual_seed(5)`` draw; all other seeds are left
+    alone.  Only the row's criterion failure is accepted, as in _row_report.
+    """
+    from tests.test_fast_lora_flag import _run_streamed_row
+
+    torch = pytest.importorskip("torch")
+    capsys.readouterr()
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    trace: list[str] = []
+    rows: list[int] = []
+    with monkeypatch.context() as patch:
+        with _arms_enabled(arms, patch, calls, trace, rows, installed):
+            if seed is not None:
+                real_seed = torch.manual_seed
+
+                def wrapped_seed(value, _real=real_seed, _seed=seed):
+                    return _real(_seed if int(value) == 5 else value)
+
+                patch.setattr(torch, "manual_seed", wrapped_seed)
+            try:
+                _run_streamed_row(tmp_path, patch, "4bit")
+            except AssertionError as exc:
+                message = str(exc)
+                if "#792 criterion violated" not in message or "drifted" in message:
+                    raise
+    printed = capsys.readouterr().out
+    for line in printed.splitlines():
+        if line.startswith("#792 {"):
+            return json.loads(line[len("#792 "):])
+    raise AssertionError(f"the row printed no report:\n{printed[-2000:]}")
+
+
+def _six_layer0_mlp_gradients(report) -> dict:
+    """The six layer-0 MLP LoRA gradients: fast error, peft error and ratio."""
+    errors = report["errors"]
+    ratios = report["ratios"]
+    # The oracle's named_parameters() keys carry the wrapper prefix (e.g.
+    # ``model.layers.0.mlp.gate_proj.lora_A``), so match on the layer segment.
+    names = sorted(
+        name for name in errors
+        if ".layers.0.mlp." in name and ".lora_" in name
+    )
+    assert len(names) == 6, (names, sorted(errors))
+    return {
+        name: {
+            "fast_error": errors[name][0],
+            "peft_error": errors[name][1],
+            "ratio": ratios[name],
+        }
+        for name in names
+    }
+
+
+@pytest.mark.gpu
+def test_mlp_grad_x_arm_reports_six_layer0_gradients(tmp_path, monkeypatch, capsys):
+    """Read the six layer-0 MLP LoRA gradients with the arm above layer 0.
+
+    The row, its seed-5 bounds, its threshold and its expected failures are
+    untouched.  Seed 5 is the recorded row; seed 6 uses the wrapped draw.
+    A null result is printed as unconfirmed, never named as a cause.
+    """
+    pytest.importorskip("torch")
+    arm = "mlp_backward_lora_grad_x_order"
+
+    readings = {}
+    for seed in (5, 6):
+        baseline_installed: list[str] = []
+        armed_installed: list[str] = []
+        baseline_calls: list[str] = []
+        armed_calls: list[str] = []
+        baseline = _grad_x_row(
+            tmp_path / f"seed{seed}-baseline", monkeypatch, capsys, (),
+            None if seed == 5 else seed, baseline_installed, baseline_calls,
+        )
+        armed = _grad_x_row(
+            tmp_path / f"seed{seed}-armed", monkeypatch, capsys, (arm,),
+            None if seed == 5 else seed, armed_installed, armed_calls,
+        )
+        six_baseline = _six_layer0_mlp_gradients(baseline)
+        six_armed = _six_layer0_mlp_gradients(armed)
+        moved = [
+            name for name in six_baseline
+            if six_baseline[name]["ratio"] != six_armed[name]["ratio"]
+        ]
+        readings[seed] = {
+            "baseline": six_baseline,
+            "armed": six_armed,
+            "names_that_moved": sorted(moved),
+            "installed_layers": sorted(armed_installed),
+            "arm_calls": armed_calls.count(arm),
+            "verdict": "moved" if moved else "unconfirmed",
+        }
+        with capsys.disabled():
+            print("#792 grad-x-arm " + json.dumps({"seed": seed, **readings[seed]}))
+
+    # Control: the arm was reached, and exactly the three MLP blocks above
+    # layer 0 carry it; layer 0 and the baseline keep the unarmed Function.
+    for seed in (5, 6):
+        assert readings[seed]["arm_calls"] > 0
+        installed = readings[seed]["installed_layers"]
+        assert len(installed) == 3, installed
+        for path in installed:
+            match = re.search(r"layers\.(\d+)\.mlp$", path)
+            assert match and int(match.group(1)) > 0, path

@@ -39,12 +39,18 @@ def merge_native_adapter(
     dequantize: bool = False, trust_remote_code: bool = False,
 ) -> Path:
     """Write a complete dense model, publishing the staged directory only on success."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    for reward_path in (adapter, base):
+        if isinstance(reward_path, (str, Path)):
+            refuse_reward_artifact(reward_path)
+
     from soup_cli.utils.mlx_generation import load_native_model, read_native_adapter
 
     if dtype not in ("float16", "bfloat16", "float32"):
         raise ValueError("MLX merge dtype must be float16, bfloat16 or float32")
     # load_native_model reads again; announce a legacy resolution only once there.
-    metadata = read_native_adapter(Path(adapter), base, announce=False)
+    metadata = read_native_adapter(Path(adapter), base, announce=False, allow_vocab_expansion=True)
     if metadata is None:
         raise ValueError("MLX merge requires a native MLX adapter, not a base-only model")
     destination = Path(output)
@@ -64,6 +70,7 @@ def merge_native_adapter(
 
     model, tokenizer, config = load_native_model(
         adapter, base, trust_remote_code=trust_remote_code, return_config=True,
+        allow_vocab_expansion=True,
     )
     # Loading has already populated the cache for a Hub identity. Pass the local
     # snapshot to save(), which otherwise downloads a README via ModelCard.load.
