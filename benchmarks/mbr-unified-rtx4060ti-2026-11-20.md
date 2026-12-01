@@ -36,8 +36,7 @@ agreement when it uses FP8 boundary storage?
 
 ## 2. Commands and method
 
-These harnesses live at the evidence commits listed in
-[`SOURCES.md`](evidence/mbr-unified-rtx4060ti-2026-11-20/SOURCES.md). The shell runner
+These harnesses are not published with this record. The shell runner
 documents the baseline configuration. It uses a different arm order and
 default host-cache size from some captured trials, so the matrices below use
 the recorded per-run settings. The stage scripts and complete shell history
@@ -217,4 +216,6 @@ starting checkpoints. The head-only control measures head capacity.
 
 Measured by @kok-o.
 
-Evidence: benchmarks/evidence/mbr-unified-rtx4060ti-2026-11-20/ (source commit e6c4da5b4091)
+Evidence: benchmarks/evidence/mbr-unified-rtx4060ti-2026-11-20/
+
+32 of the 43 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

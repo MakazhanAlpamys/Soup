@@ -38,7 +38,7 @@ start a LoRA update on a physical 8 GB GPU?
 
 ## 2. Commands and method
 
-The following harnesses live at their respective evidence commits. The
+The following harnesses are not published with this record. The
 comparator ran the default arm on the control and all three arms on each
 large checkpoint. The Qwen offload failure used the earlier invocation
 described below. Exact external wrapper invocations were unavailable.
@@ -103,4 +103,6 @@ remains the only measurement for its device-map configuration.
 
 Measured by @kok-o.
 
-Evidence: benchmarks/evidence/mbr-fine-tuning-stacks-rtx4060ti-2026-11-20/ (source commit 250700490d61)
+Evidence: benchmarks/evidence/mbr-fine-tuning-stacks-rtx4060ti-2026-11-20/
+
+7 of the 13 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.

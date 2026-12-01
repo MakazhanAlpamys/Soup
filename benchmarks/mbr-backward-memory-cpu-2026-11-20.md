@@ -23,7 +23,7 @@ pending on main. The decoupled backward step API is also pending.
 
 ## 2. Command and method
 
-The harness lives at the evidence commit. This invocation reconstructs
+The harness is not published with this record. This invocation reconstructs
 the measured grid from the result and the harness defaults.
 
 ```bash
@@ -68,4 +68,6 @@ by digest. No earlier measured run is identified as superseded.
 
 Measured by @kok-o.
 
-Evidence: benchmarks/evidence/mbr-backward-memory-cpu-2026-11-20/ (source commit dc0f0e0a9a5b)
+Evidence: benchmarks/evidence/mbr-backward-memory-cpu-2026-11-20/
+
+The one source file listed in its `SOURCES.md` is not published, so the numbers above cannot be rechecked from this repository. The measurement code is not published with this record.

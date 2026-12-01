@@ -25,7 +25,7 @@ via the step API.
 
 ## 2. Commands and method
 
-The harness lives at the evidence commit. This invocation reconstructs the
+The harness is not published with this record. This invocation reconstructs the
 recorded flags. The source did not preserve the working directory or original
 shell invocation.
 
@@ -67,4 +67,6 @@ No earlier block is identified as superseded.
 
 Measured by @kok-o.
 
-Evidence: benchmarks/evidence/mbr-unified-abba-cpu-2026-11-20/ (source commit dc0f0e0a9a5b)
+Evidence: benchmarks/evidence/mbr-unified-abba-cpu-2026-11-20/
+
+The one source file listed in its `SOURCES.md` is published there. The measurement code is not published with this record.
