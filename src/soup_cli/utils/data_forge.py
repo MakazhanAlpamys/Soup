@@ -421,7 +421,7 @@ def synthesise_forge_rows(
             continue
         if len(text) > _MAX_DOC_CHARS:
             # #3531 — name each dropped document instead of hiding it at DEBUG.
-            _LOG.warning(
+            _LOG.debug(
                 "skipped %s: document exceeds the %d character limit",
                 doc_path,
                 _MAX_DOC_CHARS,

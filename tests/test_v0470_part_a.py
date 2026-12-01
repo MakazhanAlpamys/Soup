@@ -765,7 +765,8 @@ def test_data_forge_cli_names_oversized_doc(tmp_path, monkeypatch):
     # The large document is named in the output with the limit.
     de_spaced = "".join(_plain(result.output).split())
     assert "large.txt" in de_spaced
-    assert "characterlimit" in de_spaced
+    assert "characterlimit." in de_spaced
+    assert "characterlimit.yellow" not in de_spaced
     assert Path("forge.jsonl").is_file()
 
 

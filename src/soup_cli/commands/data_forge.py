@@ -227,8 +227,7 @@ def forge(
             Text.assemble(
                 ("Skipped ", "yellow"),
                 (strip_control(skipped_path), "yellow"),
-                f": document exceeds the {_MAX_DOC_CHARS:,} character limit.",
-                "yellow",
+                (f": document exceeds the {_MAX_DOC_CHARS:,} character limit.", "yellow"),
             )
         )
 
