@@ -113,4 +113,4 @@ remain open.
 
 Evidence: benchmarks/evidence/moe-serving-scope-epyc-2026-10-09/
 
-4 of the 11 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+4 of the 11 source files listed in its `SOURCES.md` are published there. The `t` and `s_ref` columns of the adapter table are in no published file. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.

@@ -137,4 +137,4 @@ DeepSeek-V3 and OLMoE are outside the five-run dataset.
 
 Evidence: benchmarks/evidence/double-quant-prevalence-m5-2026-10-13/
 
-7 of the 18 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
+7 of the 18 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record. Commands above that name the harness, launch scripts or original archives are shown for reference; those files are not published.
