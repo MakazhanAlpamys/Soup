@@ -136,7 +136,9 @@ def test_streaming_liger_config_round_trip(source, quantization, components):
         ),
         (
             {"use_cut_ce": True},
-            "training.stream_layers cannot be combined with training.use_cut_ce",
+            "training.use_cut_ce cannot be combined with training.use_liger under "
+            "training.stream_layers: the pair is not tested on a streamed model. "
+            "Set use_cut_ce=false or use_liger=false.",
         ),
     ],
 )
