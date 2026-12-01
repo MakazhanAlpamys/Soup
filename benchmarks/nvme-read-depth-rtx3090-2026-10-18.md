@@ -94,12 +94,11 @@ medians and means of three steps, for 60 timed steps in total.
 
 ## 4. Commands
 
-The harnesses and command files live at the evidence commit. The accepted
-read arms ran at `e10b7d9aeab0a9ffd86ee4df36a817e0464c0de2`. The accepted
-step arms ran at `a3e3fcddad55cbf1e117e2a2191bd680411a9e92`.
+The harnesses and the admission and preflight scripts are not published with this
+record; the recorded command list is (`commands.sh`). The accepted read arms and
+the accepted step arms ran at two different source revisions.
 The historical output paths identify separate sequences. For a new run, use
-fresh output directories. The evidence preserves the admission sensor script
-and the final preflight script in the Linux host's command files.
+fresh output directories.
 
 ```bash
 cd /workspace/c2
@@ -107,13 +106,13 @@ export OMP_NUM_THREADS=8 TOKENIZERS_PARALLELISM=false
 /venv/main/bin/python benchmarks/harness/synth_checkpoint.py --shape llama-70b --vocab 32768 --seed 1234 --out /workspace/c2-weights
 /venv/main/bin/python benchmarks/harness/c2_linux_campaign.py --prepare-model --weights /workspace/c2-weights --shards /workspace/c2/c2-cache --out /workspace/c2-cache-build.json
 /venv/main/bin/python benchmarks/harness/c2_linux_depth_probe.py --fixture /workspace/c2-fixture.bin --prepare --out /workspace/c2-fixture-prepare.json
-# Admission child, run under the checks in sensor-diagnostic-command.txt.
+# Admission child, run under the admission sensor script.
 /venv/main/bin/python benchmarks/harness/c2_linux_depth_probe.py --fixture /workspace/c2-fixture.bin --admit-only --diagnostic-writes --out /workspace/c2-admission-e2.json
 # Read sequence at the first measurement revision.
 /venv/main/bin/python benchmarks/harness/c2_f1_campaign.py --kind primitive --fixture /workspace/c2-fixture.bin --admission /workspace/c2-admission-e2.json --device nvme0n1 --diagnostic-writes --out /workspace/c2-diag-primitive-e1
 # First step attempt at the same revision.
 /venv/main/bin/python benchmarks/harness/c2_f1_campaign.py --kind step --fixture /workspace/c2-fixture.bin --weights /workspace/c2-weights --shards /workspace/c2/c2-cache --admission /workspace/c2-admission-e2.json --device nvme0n1 --diagnostic-writes --out /workspace/c2-diag-step-e1
-# Second step attempt at 193e433c2c0e851ee3f517f1fdda3f56696bad38.
+# Second step attempt, at a third source revision.
 /venv/main/bin/python benchmarks/harness/c2_f1_campaign.py --kind step --fixture /workspace/c2-fixture.bin --weights /workspace/c2-weights --shards /workspace/c2/c2-cache --admission /workspace/c2-admission-e2.json --device nvme0n1 --diagnostic-writes --out /workspace/c2-diag-step-e2
 # Final retry at the step measurement revision. The preflight script checks
 # cache identity against the retained second step sequence.
@@ -159,4 +158,6 @@ $env:PYTHONPATH = "$PWD\src"
   size and mtime. Synthetic losses only check finiteness here. The evidence
   archive retains the raw journals, arm data and discarded runs.
 
-Evidence: benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/ (source commit 4aee1bf55614)
+Evidence: benchmarks/evidence/nvme-read-depth-rtx3090-2026-10-18/
+
+12 of the 26 source files listed in its `SOURCES.md` are published there. The measurement code is not published with this record.
