@@ -1696,11 +1696,12 @@ def render_ship_panel(verdict: ShipVerdict) -> Panel:
     footer = terminal_text(_failed_rule_explanation(verdict), "dim")
     parts = [header, "", table, ""]
     if verdict.zero_tie_benchmarks:
-        names = ", ".join(
-            escape(for_terminal(name)) for name in verdict.zero_tie_benchmarks
-        )
+        names = ", ".join(verdict.zero_tie_benchmarks)
         parts.extend([
-            f"[yellow]Warning: Both models scored zero on these shared benchmarks: {names}.[/]",
+            terminal_text(
+                f"Warning: Both models scored zero on these shared benchmarks: {names}.",
+                "yellow",
+            ),
             "These rows provide no evidence of absolute performance.",
         ])
     if verdict.noise_floor is not None:
