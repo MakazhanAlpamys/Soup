@@ -373,12 +373,13 @@ def load_prompts_file(path: str) -> list[str]:
     import json
 
     result: list[str] = []
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8-sig") as fh:
         for lineno, raw_line in enumerate(fh, start=1):
             line = raw_line.strip()
             if not line:
                 continue
 
+            prompt = line
             if line.startswith("{"):
                 try:
                     obj = json.loads(line)
@@ -398,7 +399,6 @@ def load_prompts_file(path: str) -> list[str]:
                             f"{path}:{lineno}: 'prompt' field must be a string, "
                             f"got {type(prompt).__name__}"
                         )
-                    result.append(prompt)
                 elif "instruction" in obj:
                     # Alpaca format: instruction + optional input
                     instruction = obj["instruction"]
@@ -412,7 +412,6 @@ def load_prompts_file(path: str) -> list[str]:
                         prompt = f"{instruction}\n\n{inp}".strip()
                     else:
                         prompt = instruction
-                    result.append(prompt)
                 elif "messages" in obj:
                     # ChatML format: list of messages dicts [{"role": ..., "content": ...}]
                     msgs = obj["messages"]
@@ -429,7 +428,7 @@ def load_prompts_file(path: str) -> list[str]:
                         raise ValueError(
                             f"{path}:{lineno}: 'messages' list contained no text content"
                         )
-                    result.append("\n\n".join(content_parts))
+                    prompt = "\n\n".join(content_parts)
                 else:
                     raise ValueError(
                         f"{path}:{lineno}: JSON object missing recognizable prompt key "
@@ -438,14 +437,14 @@ def load_prompts_file(path: str) -> list[str]:
             elif line.startswith('"') and line.endswith('"') and len(line) >= 2:
                 try:
                     obj = json.loads(line)
-                    if isinstance(obj, str):
-                        result.append(obj)
-                    else:
-                        result.append(line)
                 except json.JSONDecodeError:
-                    result.append(line)
-            else:
-                result.append(line)
+                    pass
+                else:
+                    if isinstance(obj, str):
+                        prompt = obj
+            if not prompt.strip():
+                raise ValueError(f"{path}:{lineno}: prompt must not be blank")
+            result.append(prompt)
     if not result:
         raise ValueError(f"'{path}' contains no prompts.")
     return result
@@ -613,6 +612,11 @@ def _aggregate_rows_and_nll(
 ModelFactory = Callable[[], ModelEvaluator]
 
 
+def _validate_min_agreement(value: float) -> None:
+    if not 0.0 <= value <= 1.0:
+        raise ValueError("min_agreement must be between 0 and 1.")
+
+
 def run_export_check_from_factories(
     *,
     base_factory: ModelFactory,
@@ -640,7 +644,7 @@ def run_export_check_from_factories(
     prompts:
         Prompts to run. Defaults to :data:`_DEFAULT_PROMPTS` when ``None``.
     min_agreement:
-        Minimum required average ``agree_export_ref`` score across active prompts.
+        Minimum required average ``agree_export_ref`` score across active prompts. Range [0, 1].
     compute_nll:
         Whether to calculate causal next-token NLL over the ``--prompts`` texts
         (prefer prompts the adapter was not trained on).
@@ -653,6 +657,7 @@ def run_export_check_from_factories(
     """
     import gc
 
+    _validate_min_agreement(min_agreement)
     effective_prompts = prompts if prompts is not None else list(_DEFAULT_PROMPTS)
     if not effective_prompts:
         raise ValueError("No prompts provided.")
@@ -721,7 +726,7 @@ def run_export_check(
         Prompts to run. Defaults to :data:`_DEFAULT_PROMPTS` when ``None``.
     min_agreement:
         Minimum required average ``agree_export_ref`` score across prompts
-        where the adapter changes the base model's output. The default 0.80
+        where the adapter changes the base model's output. Range [0, 1]. The default 0.80
         allows minor wording drift while the closer-to-base check still
         rejects an export that has reverted to base behavior.
     compute_nll:
@@ -734,6 +739,7 @@ def run_export_check(
     -------
     ExportCheckResult
     """
+    _validate_min_agreement(min_agreement)
     effective_prompts = prompts if prompts is not None else list(_DEFAULT_PROMPTS)
     if not effective_prompts:
         raise ValueError("No prompts provided.")
