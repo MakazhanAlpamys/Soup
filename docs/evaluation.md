@@ -2226,12 +2226,15 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 
 ### Prompts File Format
 
-`--prompts` is required (omitting it exits `3` with `give --prompts`). All input paths (`--adapter`, `--exported`, `--prompts`) must reside under the current working directory. Supported formats:
+`--prompts` is required (omitting it exits `3` with `give --prompts`). All input paths (`--adapter`, `--exported`, `--prompts`) must reside under the current working directory. Save prompts as UTF-8, with or without a byte-order mark. Supported formats:
 - Plain text: One prompt per non-empty line.
 - JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
 - Alpaca format: `{"instruction": "...", "input": "..."}`
 - ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
 - JSON strings: `"What is 7 * 8?"`
+
+A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`
+and names its file and row before any model is loaded.
 
 ### Supported Formats & Refusals
 
