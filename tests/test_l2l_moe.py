@@ -142,6 +142,23 @@ def test_the_launch_refuses_a_moe_model_with_another_task_naming_the_task():
     refuse_unsupported_l2l(_model_config("llama"), n_gpu=1, task="dpo")
 
 
+def test_the_launch_refuses_the_chunked_loss_on_a_moe_model():
+    from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+    message = (
+        "training.l2l with model_type 'deepseek_v3' does not support "
+        "training.stream_loss_chunk; got 128. Set it to null."
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        refuse_unsupported_l2l(
+            _model_config("deepseek_v3"),
+            n_gpu=1,
+            expert_layout="per_expert",
+            stream_loss_chunk=128,
+        )
+    refuse_unsupported_l2l(_model_config("llama"), n_gpu=1, stream_loss_chunk=128)
+
+
 def test_the_moe_refusal_of_the_earlier_version_is_gone():
     from soup_cli.utils import l2l_step
 
@@ -537,6 +554,13 @@ def test_streaming_setup_refuses_dpo_on_a_moe_model_before_the_runtime_is_built(
     setup, builder = expert_setup
     with pytest.raises(ValueError, match="supports task 'sft' only; got 'dpo'"):
         setup(task="dpo", l2l=True)
+    builder.assert_not_called()
+
+
+def test_streaming_setup_refuses_the_chunked_loss_on_a_moe_model(expert_setup):
+    setup, builder = expert_setup
+    with pytest.raises(ValueError, match="'deepseek_v3' does not support training.stream_loss"):
+        setup(l2l=True, stream_loss_chunk=128)
     builder.assert_not_called()
 
 
