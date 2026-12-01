@@ -180,7 +180,7 @@ response-only tokens on 32 examples per model. The generation evaluator uses
 16 greedy prompts and scores XML framing, JSON structure and exact tool-call
 matches. The harness used compact single-turn tasks based on
 `NousResearch/hermes-function-calling-v1`. The corrected Qwen run logged
-416 of 416 unique tasks fitting the 256-token window.
+416 of 416 unique tasks fitting the 256-token window (from an unpublished log).
 
 | Run | Updates | LR | Head LR | Window tokens (total) | Target tokens (total) | Train s | Train tok/s | Allocated GiB | Reserved GiB | NVML GiB | Peak RSS GiB |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
