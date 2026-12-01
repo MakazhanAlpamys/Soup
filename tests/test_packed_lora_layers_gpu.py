@@ -540,11 +540,20 @@ def test_lora_dropout_is_refused():
     assert "LoRA dropout 0.05 (the kernels need lora.dropout: 0)" in message
 
 
-def test_qwen3_is_refused_unless_the_gate_is_opened():
+def test_qwen3_is_refused_by_a_list_that_leaves_it_out():
     dt = torch.bfloat16
     model = build(dt, arch="qwen3", hidden=256, heads=4, kv=2, head_dim=128)
-    message = _prepare_error(model, dt)
+    message = _prepare_error(model, dt, architectures=("Qwen2ForCausalLM",))
     assert message.startswith("architecture Qwen3ForCausalLM (supported: Qwen2ForCausalLM)")
+
+
+def test_qwen3_is_accepted_with_the_default_gate():
+    from soup_cli.kernels.packed_lora import model as packed_model
+
+    dt = torch.bfloat16
+    model = build(dt, arch="qwen3", hidden=256, heads=4, kv=2, head_dim=128)
+    state = packed_model.prepare(model, dt)
+    assert state is not None
 
 
 def test_a_lora_on_another_module_is_refused():
