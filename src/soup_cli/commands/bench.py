@@ -78,7 +78,7 @@ def bench(
         "auto",
         "--backend",
         help=(
-            "Inference backend hint: auto (default) | transformers | mlx. "
+            "Inference backend hint: auto (default) | transformers | mlx | sglang | vllm. "
             "v0.53.9 #28."
         ),
     ),
@@ -126,14 +126,26 @@ def bench(
     backend_lower = (backend or "auto").strip().lower()
     if backend_lower == "auto":
         backend_resolved = detect_backend(model_target)
-        console.print(
-            f"[dim]Backend auto-detected:[/] [bold]{backend_resolved}[/]"
-        )
+        if backend_resolved == "mlx":
+            console.print(
+                "[dim]Backend auto-detected: mlx — benchmarking with transformers.[/]"
+            )
+            backend_resolved = "transformers"
+        else:
+            console.print(
+                f"[dim]Backend auto-detected:[/] [bold]{backend_resolved}[/]"
+            )
     else:
         if backend_lower not in SUPPORTED_BACKENDS:
             console.print(
                 f"[red]Unknown --backend:[/] {backend} "
                 f"(expected: auto | {' | '.join(sorted(SUPPORTED_BACKENDS))})"
+            )
+            raise typer.Exit(2)
+        if backend_lower in {"vllm", "sglang", "mlx"}:
+            console.print(
+                f"[red]--backend {backend_lower} is not supported by soup bench; "
+                f"soup bench measures the transformers backend only.[/]"
             )
             raise typer.Exit(2)
         backend_resolved = backend_lower
