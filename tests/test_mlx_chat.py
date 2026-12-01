@@ -35,7 +35,10 @@ def test_native_chat_keeps_history_clear_system_and_quit(tmp_path, monkeypatch):
                                 '--max-tokens', '7', '--temperature', '0.25'],
                            input='one\ntwo\n/clear\n/system guide\nthree\n/quit\n')
     assert result.exit_code == 0, result.output
-    assert loads == [((str(tmp_path), str(tmp_path / 'base')), {'trust_remote_code': True})]
+    assert loads == [
+        ((str(tmp_path), str(tmp_path / 'base')),
+         {'trust_remote_code': True, 'allow_vocab_expansion': True})
+    ]
     assert generations == [{'max_tokens': 7, 'temperature': 0.25}] * 3
     assert histories == [
         [{'role': 'user', 'content': 'one'}],

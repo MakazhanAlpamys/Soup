@@ -180,8 +180,26 @@ contain no `mtp.*` or `model.mtp.*` tensors, Soup passes `--no-mtp` to conversio
 including indexed shards, and leaves the model/config unchanged. Actual MTP tensors
 are preserved. Malformed or missing checkpoint metadata is refused rather than
 treated as absent weights. The selected converter must advertise `--no-mtp` in a
-successful `--help` probe; otherwise choose a compatible checkout with
-`--llama-cpp`. The default `b12423` pin advertises the flag (as the alias of
+successful `--help` probe (allowed 120 s, because the converter imports
+`transformers` before printing help); otherwise choose a compatible checkout with
+`--llama-cpp`.
+
+A merged LoRA adapter is the common case: `transformers` drops `mtp.*` tensors when it
+loads and saves the model, so the merge has none. LoRA does not train the MTP head, so
+the GGUF export copies the base model's head back into the temporary merge before
+conversion. The head is cast to the merged dtype, and the export reports `Kept the base
+model's MTP head (N tensors)`. The GGUF can then draft with `llama-server --spec-type
+draft-mtp`. The base is read from a local directory or the local Hugging Face cache,
+never downloaded. The graft is skipped, with a one-line reason, and `--no-mtp` applies
+when:
+- the adapter's `target_modules` name MTP modules (the trained head cannot be saved);
+- the base is not cached locally;
+- the base checkpoint cannot be read.
+
+Measured on Qwen3.5 with llama.cpp b12833 on CPU, f16 greedy outputs are identical with
+and without drafting. A grafted head drafts 53–57% of tokens after a Kazakh-instruction
+LoRA, against 43% for the untouched base. Drafting pays off from 2B up (+10–25% decode
+speed). On 0.8B the extra layer costs about as much as it saves. The default `b12423` pin advertises the flag (as the alias of
 `--no-nextn`); older pins do not support it.
 The shared safetensors header reader currently refuses unsupported dtypes such as
 `F8_E4M3`; this inspection can therefore refuse an FP8 checkpoint even when its MTP
@@ -299,7 +317,9 @@ soup export --model ./merged --format onnx --validate-onnx \
 ```
 
 The prompt file is UTF-8, one text per line, or `.jsonl` with one
-`{"prompt": "..."}` object per line. The check uses the same token IDs for the source
+`{"prompt": "..."}` object per line. Convert a JSON array to one of these formats.
+If you previously used a plain-text file named `prompts.json`, rename it to `prompts.txt`.
+The check uses the same token IDs for the source
 model and ONNX Runtime, compares **all logits**, and prints maximum absolute error,
 element-weighted mean absolute error, the tolerance and PASS/FAIL. It runs both models
 on CPU in float32, one prompt at a time, without a chat template, padding or truncation.
@@ -332,8 +352,9 @@ validation arguments print `ONNX validation input error` and exit 3; an unusable
 comparison prints `ONNX validation could not run` and exits 3. These existing export
 option-conflict codes are unchanged with or without the validation flag.
 
-A failed check leaves the exported files for inspection,
-does not print the completion panel and does not register the export. For an adapter,
+If the numerical check fails or cannot run after export, the diagnostic names the
+output directory and says validation did not pass. The exported files remain for
+inspection. The command skips the completion panel and registry attachment. For an adapter,
 the reference is its freshly merged model, checked before the temporary merge is removed.
 Without `--validate-onnx`, export behaviour is unchanged; `--prompts` and `--atol` require
 the flag.
@@ -841,6 +862,14 @@ registered but never named, so every answer came from the base model while the
 response reported the adapter's name (#1724). A full model's requests name no
 adapter.
 
+When an adapter's recorded Hugging Face commit matches the selected base and
+the adapter config has no conflicting revision, SGLang uses that commit for the
+base and runtime tokenizer. Soup still checks the adapter-local tokenizer first
+and uses the recorded commit for the base fallback. The startup output reports
+the commit or an unknown revision. ModelScope keeps its existing resolution.
+If the recorded commit cannot be loaded, startup fails without retrying at the
+current Hub revision.
+
 It also honours `--trust-remote-code` like every other backend. **This changed:**
 the SGLang runtime and its tokenizer previously loaded with `trust_remote_code`
 hardcoded on, so a model's custom repo code executed whether or not you opted in
@@ -1176,7 +1205,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 186 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 187 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1185,7 +1214,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (186 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (187 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false

@@ -125,8 +125,18 @@ def validate(
     result_json: Annotated[
         bool, typer.Option("--result-json", help="Emit a machine-readable result (preview)")
     ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Print one JSON validation report to stdout; messages go to stderr",
+        ),
+    ] = False,
 ):
     """Validate a dataset, returning exit 3 for input errors and 2 for unusable data."""
+    if as_json:
+        _validate_json_report(path, fmt, min_valid_fraction, result_json=result_json)
+        return
     if not result_json:
         outcome = _validate_data(path, fmt, min_valid_fraction, output=console, preview=False)
         if outcome.exit_code != EXIT_OK:
@@ -191,12 +201,33 @@ def validate(
         raise typer.Exit(outcome.exit_code)
 
 
+def _validate_json_report(
+    path: str, fmt: str, min_valid_fraction: float, *, result_json: bool,
+) -> None:
+    """``--json`` (#3194): one validation report on stdout, the same exit codes.
+
+    The human messages move to stderr so stdout holds the JSON object alone. The
+    report carries the totals the gate decided on, skipped rows included. Input
+    errors (exit 3) print no report, as ``soup data leakage --json`` does.
+    """
+    output = Console(stderr=True)
+    if result_json:
+        output.print("[red]--json and --result-json cannot be used together.[/]")
+        raise typer.Exit(EXIT_USAGE_ERROR)
+    outcome = _validate_data(path, fmt, min_valid_fraction, output=output, preview=False)
+    if outcome.report is not None:
+        typer.echo(json.dumps(outcome.report))
+    if outcome.exit_code != EXIT_OK:
+        raise typer.Exit(outcome.exit_code)
+
+
 @dataclass
 class _DataValidationOutcome:
     exit_code: int
     reason: ResultReason | None = None
     warnings: list[ResultReason] = field(default_factory=list)
     data: DataValidateResult | None = None
+    report: dict[str, Any] | None = None
 
 
 def _validate_data(
@@ -248,7 +279,9 @@ def _validate_data(
     row_numbers: list[int] = []
     try:
         data = load_raw_data(
-            file_path, issues=load_issues, diagnostics=output if preview else None,
+            file_path, issues=load_issues,
+            # The shared console unless the caller moved the messages (stderr).
+            diagnostics=None if output is console else output,
             row_numbers=row_numbers,
         )
     except (OSError, ValueError, ImportError, CsvError) as exc:
@@ -315,6 +348,9 @@ def _validate_data(
     total = result["total"] + skipped
     valid_fraction = valid / total if total else None
     output.print(f"\n[green]{valid}/{total} rows valid for {for_terminal(fmt)} format[/]")
+    # The --json report (#3194): the validator's statistics with the totals and
+    # the issue list used for the exit decision below.
+    report = {**result, "format": fmt, "total": total, "skipped_rows": skipped}
     payload = None
     if preview:
         payload = DataValidateResult(
@@ -328,7 +364,7 @@ def _validate_data(
             code="soup.data.no_usable_rows",
             message="No usable dataset rows remain.",
             fix="Supply usable rows in the selected format.",
-        ), warnings=warnings, data=payload)
+        ), warnings=warnings, data=payload, report=report)
 
     if valid_fraction is not None and valid_fraction < min_valid_fraction:
         output.print(
@@ -340,8 +376,8 @@ def _validate_data(
             message="The valid row fraction is below the requested minimum.",
             fix="Repair malformed rows and rerun validation.",
             details={"actual": valid_fraction, "minimum": min_valid_fraction},
-        ), warnings=warnings, data=payload)
-    return _DataValidationOutcome(EXIT_OK, warnings=warnings, data=payload)
+        ), warnings=warnings, data=payload, report=report)
+    return _DataValidationOutcome(EXIT_OK, warnings=warnings, data=payload, report=report)
 
 
 @app.command()
@@ -548,6 +584,23 @@ def _semantic_dedup(
     return report
 
 
+def _minhash_highest_threshold(lsh_class: Any, num_perm: int) -> Optional[float]:
+    """The highest threshold, in steps of 0.01, that ``lsh_class`` can band.
+
+    Probed against the installed datasketch rather than hard-coded, because
+    the limit comes from its band and row search (0.98 at 128 permutations
+    with datasketch 2.0). ``None`` when no step builds.
+    """
+    for hundredths in range(100, -1, -1):
+        candidate = hundredths / 100
+        try:
+            lsh_class(threshold=candidate, num_perm=num_perm)
+        except ValueError:
+            continue
+        return candidate
+    return None
+
+
 @app.command()
 def dedup(
     path: str = typer.Argument(..., help="Path to dataset file"),
@@ -557,6 +610,9 @@ def dedup(
     ),
     threshold: float = typer.Option(
         0.8, "--threshold",
+        min=0.0,
+        max=1.0,
+        callback=refuse_nan,
         help="Similarity threshold (0.0-1.0): MinHash Jaccard by default, "
              "embedding cosine under --semantic.",
     ),
@@ -633,11 +689,31 @@ def dedup(
         )
         raise typer.Exit(1)
 
+    # MinHash LSH cannot build two or more bands for a threshold near 1.0
+    # (#3492). Build it before any row is hashed, and refuse such a value
+    # with the highest one the installed datasketch accepts.
+    num_perm = 128
+    try:
+        lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
+    except ValueError:
+        highest = _minhash_highest_threshold(MinHashLSH, num_perm)
+        accepted = (
+            f"; the highest it accepts (in steps of 0.01) is {highest:.2f}. "
+            f"Use {highest:.2f} or lower"
+            if highest is not None
+            else ". Use a lower value"
+        )
+        console.print(
+            f"--threshold {threshold} is too high for MinHash with {num_perm} "
+            f"permutations{accepted}, or --semantic --threshold 1.0 to remove "
+            "exact duplicates only.",
+            markup=False, highlight=False, emoji=False,
+        )
+        raise typer.Exit(1) from None
+
     console.print(f"[dim]Deduplicating {len(data)} rows (threshold={threshold})...[/]")
 
     # Build MinHash for each row
-    num_perm = 128
-    lsh = MinHashLSH(threshold=threshold, num_perm=num_perm)
     minhashes = []
 
     for idx, row in enumerate(data):
@@ -1185,6 +1261,13 @@ def sample_data(
             console.print("[red]--pct must be a finite number in (0, 100].[/]")
             raise typer.Exit(1)
 
+    # Both sizes given: --pct used to win and --n was dropped silently (#3436).
+    if num is not None and pct is not None:
+        console.print(
+            "[red]Cannot use --n (count) and --pct (percentage) together. Pick one.[/]"
+        )
+        raise typer.Exit(1)
+
     if strategy not in ("random", "diverse", "hard"):
         console.print(
             f"[red]Unknown strategy: {for_terminal(strategy)}[/]\n"
@@ -1279,6 +1362,20 @@ def split_data(
         None, "--num-clusters",
         help="Number of semantic clusters to use for semantic stratified splitting (default: 5)",
     ),
+    by_time: Optional[str] = typer.Option(
+        None, "--by-time", metavar="FIELD",
+        help=(
+            "Split by this timestamp field: the oldest rows train, the newest rows test. "
+            "Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or "
+            "milliseconds; years, compact dates and date-times (20260102, 20260102120000), "
+            "microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is "
+            "read as seconds"
+        ),
+    ),
+    embargo_days: Optional[float] = typer.Option(
+        None, "--embargo-days", metavar="DAYS",
+        help="With --by-time, drop rows closer than this to the first row of the next split",
+    ),
 ):
     """Split dataset into train/val/test files."""
     file_path = Path(path)
@@ -1307,6 +1404,22 @@ def split_data(
 
     if stratify and stratify_semantic:
         console.print("[red]Cannot use --stratify and --stratify-semantic together. Pick one.[/]")
+        raise typer.Exit(1)
+
+    if by_time is not None:
+        if not by_time.strip():
+            console.print("[red]--by-time needs a field name.[/]")
+            raise typer.Exit(1)
+        for option, given in (
+            ("--stratify", bool(stratify)),
+            ("--stratify-semantic", stratify_semantic),
+            ("--seed", seed is not None),
+        ):
+            if given:
+                console.print(f"[red]--by-time cannot be used with {option}.[/]")
+                raise typer.Exit(1)
+    elif embargo_days is not None:
+        console.print("[red]--embargo-days needs --by-time.[/]")
         raise typer.Exit(1)
 
     if num_clusters is not None and num_clusters <= 0:
@@ -1355,7 +1468,18 @@ def split_data(
                 )
 
     # Perform split
-    if stratify:
+    embargoed = 0
+    if by_time is not None:
+        from soup_cli.utils.time_split import split_by_time
+
+        try:
+            split = split_by_time(data, val_count, test_count, by_time, embargo_days or 0.0)
+        except ValueError as exc:
+            console.print(f"[red]{for_terminal(exc)}[/]")
+            raise typer.Exit(1) from exc
+        train_data, val_data, test_data = split.train, split.val, split.test
+        embargoed = split.embargoed
+    elif stratify:
         train_data, val_data, test_data = _stratified_split(
             data, val_count, test_count, stratify, seed=seed,
         )
@@ -1391,6 +1515,9 @@ def split_data(
         test_path = parent / f"{stem}_test.jsonl"
         _write_jsonl(test_path, test_data)
         output_msg += f"\n  Test:  {len(test_data)} -> [bold]{for_terminal(test_path)}[/]"
+
+    if embargoed:
+        output_msg += f"\n  Embargo: {embargoed} rows dropped"
 
     console.print(output_msg)
 
@@ -4030,7 +4157,7 @@ def _evolve_load_prompts(path: str) -> list[str]:
     if os.path.getsize(real) > _BON_MAX_JSONL_BYTES:
         raise ValueError(f"--input file exceeds {_BON_MAX_JSONL_BYTES} bytes")
     prompts: list[str] = []
-    with open(real, "r", encoding="utf-8") as handle:
+    with open(real, "r", encoding="utf-8-sig") as handle:
         for raw_line in handle:
             stripped = raw_line.strip()
             if not stripped:
