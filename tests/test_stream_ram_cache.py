@@ -389,3 +389,91 @@ def test_only_a_pinned_cache_adds_to_the_pinned_bytes(tmp_path, monkeypatch, pin
     finally:
         ours.pinned = False
         ours.close()
+
+
+@pytest.mark.parametrize("error", [RuntimeError, MemoryError])
+def test_a_cache_the_host_cannot_allocate_names_the_settings(tmp_path, monkeypatch, error):
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+
+    def refuse(_sizes):
+        raise error("no memory sentinel")
+
+    monkeypatch.setattr(ours, "_allocate_staging", refuse)
+    try:
+        with pytest.raises(MemoryError, match="lower training.stream_ram_cache_mb") as excinfo:
+            ours.configure_ram_cache(16384)
+        assert "no memory sentinel" in str(excinfo.value.__cause__)
+        assert ours.ram_cache_stats()["indices"] == []
+    finally:
+        ours.close()
+
+
+def test_a_preload_past_its_deadline_is_refused(tmp_path, monkeypatch):
+    import threading
+    from types import SimpleNamespace
+
+    from soup_cli.utils import async_disk_source
+
+    _folder, _specs, ours = source(tmp_path, monkeypatch, budget=0)
+    pool = ours._pools[ours._root_of[0]]
+    monkeypatch.setattr(async_disk_source, "_MAX_READ_SECONDS", -1.0)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                pool, "submit", lambda _works: [SimpleNamespace(done=threading.Event())]
+            )
+            patch.setattr(pool, "_check_workers", lambda: pytest.fail("waited past the deadline"))
+            with pytest.raises(
+                RuntimeError, match=r"preload for layer \d+ exceeded read deadline"
+            ):
+                ours.configure_ram_cache(16384)
+    finally:
+        ours.close()
+
+
+def test_resident_layers_already_chosen_do_not_rebuild_the_cache(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    try:
+        ours.set_resident_layers([2])
+        rebuilt = []
+        monkeypatch.setattr(ours, "_replace_ram_cache", lambda *args: rebuilt.append(args))
+        ours.set_resident_layers([2])
+        assert rebuilt == []
+        ours.set_resident_layers([3])
+        assert rebuilt == [(16384, frozenset({3}))]
+    finally:
+        ours.close()
+
+
+def test_a_closed_or_failed_source_is_not_reconfigured(tmp_path, monkeypatch):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    before = ours.ram_cache_stats()["indices"]
+    try:
+        with ours._ready:
+            ours._error = RuntimeError("reader failed sentinel")
+        for action in (lambda: ours.set_resident_layers([2]), lambda: ours.configure_ram_cache(0)):
+            with pytest.raises(RuntimeError, match="reader failed sentinel"):
+                action()
+        assert ours.ram_cache_stats()["indices"] == before
+    finally:
+        ours.close()
+    for action in (lambda: ours.set_resident_layers([2]), lambda: ours.configure_ram_cache(0)):
+        with pytest.raises(RuntimeError, match="layer-stream disk source is closed"):
+            action()
+
+
+@pytest.mark.parametrize(
+    ("pinned", "borrowed", "waits"), [(True, True, 1), (True, False, 0), (False, True, 0)]
+)
+def test_close_waits_for_the_device_only_for_a_pinned_cache_on_loan(
+    tmp_path, monkeypatch, pinned, borrowed, waits
+):
+    _folder, _specs, ours = source(tmp_path, monkeypatch)
+    waited = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda *_args: waited.append(1))
+    ours.pinned = pinned
+    if borrowed:
+        ours._cache_borrowed.add(ours.ram_cache_stats()["indices"][0])
+    ours.close()
+    assert len(waited) == waits
