@@ -30,7 +30,7 @@ Compare ordinary streamed gradient accumulation, layer-major streaming and resid
 | RTX 3090, EPYC 7452 | 1.15 | 1.13 | 7.10 | 16 |
 | RTX 5070 Ti | 0.92 | 0.89 | 7.08 | 8 |
 
-Resident equal-batch loss exceeded its allowed band in 10 of 16 steps on the RTX 3070 and 9 of 16 steps on each RTX 3090. It also failed on the RTX 5070 Ti. The RTX 5070 Ti layer-major throughput difference was +14.2 tok/s with a 95% interval of [−6.2, +34.6] (from unrounded values; the interval is not in a published file).
+Resident equal-batch loss exceeded its allowed band in 10 of 16 steps on the RTX 3070 and 9 of 16 steps on each RTX 3090. It also failed on the RTX 5070 Ti. The RTX 5070 Ti layer-major throughput difference was +14.2 tok/s with a 95% interval of [−6.2, +34.6] (unrounded values from `rtx5070ti/summary.json`).
 
 ## Commands
 
