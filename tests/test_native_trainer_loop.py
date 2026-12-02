@@ -507,12 +507,396 @@ def test_train_result_fields():
     assert empty.events.ended_at == 0
 
 
+class _Checkpointer:
+    def __init__(self, log):
+        self.log = log
+
+    def after_step(self, record):
+        self.log.append(f"after_step {record.step}")
+
+    def after_epoch(self, epoch, step):
+        self.log.append(f"after_epoch {epoch:g} at {step}")
+
+
+def test_the_checkpointer_runs_where_upstream_saves(monkeypatch):
+    """After the update, ``zero_grad`` and ``on_step_end``; after ``on_epoch_end``."""
+    from soup_cli.trainer.native.contract import Checkpointer, NullEvents
+
+    log = []
+    model = _Toy(log)
+
+    class Optimizer(torch.optim.SGD):
+        def step(self, closure=None):
+            log.append("optimizer.step")
+            return super().step(closure)
+
+    class Scheduler:
+        def get_last_lr(self):
+            return [0.5]
+
+        def step(self):
+            log.append("scheduler.step")
+
+    class Events(NullEvents):
+        def on_step_end(self, record):
+            log.append(f"on_step_end {record.step}")
+
+        def on_epoch_end(self, epoch, step):
+            log.append(f"on_epoch_end {epoch:g} at {step}")
+
+    checkpointer = _Checkpointer(log)
+    assert isinstance(checkpointer, Checkpointer)
+    _train(
+        model,
+        windows=_windows((1, 1), epochs=2),
+        optimizer=Optimizer(model.parameters(), lr=0.5),
+        scheduler=Scheduler(),
+        events=Events(),
+        checkpointer=checkpointer,
+        max_steps=3,
+    )
+    one_step = ["optimizer.step", "scheduler.step", "zero_grad"]
+    assert log == [
+        "zero_grad",
+        *one_step, "on_step_end 1", "after_step 1",
+        *one_step, "on_step_end 2", "after_step 2",
+        "on_epoch_end 1 at 2", "after_epoch 1 at 2",
+        *one_step, "on_step_end 3", "after_step 3",
+        "on_epoch_end 1.5 at 3", "after_epoch 1.5 at 3",  # stopped mid-epoch by max_steps
+    ]
+
+
+def test_the_checkpointer_sees_the_micro_batch_losses():
+    from soup_cli.trainer.native.contract import StepResult
+
+    class Executor(_GradExecutor):
+        def run_window(self, model, batches, task, divisor):
+            super().run_window(model, batches, task, divisor)
+            losses = [torch.tensor(0.25), torch.tensor(0.5, dtype=torch.bfloat16)]
+            return StepResult(losses, divisor)
+
+    record = _train(executor=Executor(), windows=_windows((2,))).events.records[0]
+    assert record.losses == (0.25, 0.5)
+    assert all(type(loss) is float for loss in record.losses)
+
+
+def _resume(step=4, epoch_index=1, batches_done=3, log=None):
+    from soup_cli.trainer.native.contract import ResumePoint
+
+    def restore():
+        if log is not None:
+            log.append("restore_rng")
+        torch.manual_seed(99)
+
+    return ResumePoint(step, epoch_index, batches_done, restore)
+
+
+def test_resume_numbers_steps_and_epochs_from_the_checkpoint():
+    """Resumed after update 4 of (3, 3, 1)-batch windows: epoch 1, 3 batches done."""
+    from soup_cli.trainer.native.contract import StepResult
+
+    class Executor(_GradExecutor):
+        def run_window(self, model, batches, task, divisor):
+            super().run_window(model, batches, task, divisor)
+            return StepResult([torch.tensor(float(len(self.windows)))], divisor)
+
+    windows = [[[{}] * 3, [{}]], [[{}] * 3, [{}] * 3, [{}]]]  # epoch 1's tail, then epoch 2
+    run = _train(
+        executor=Executor(), windows=windows, batches_per_epoch=7, resume=_resume(), max_steps=9
+    )
+    records = run.events.records
+    assert [record.step for record in records] == [5, 6, 7, 8, 9]
+    assert [record.epoch for record in records] == pytest.approx(
+        [1 + 6 / 7, 2, 2 + 3 / 7, 2 + 6 / 7, 3]
+    )
+    assert run.events.epoch_ends == [(2.0, 6), (3.0, 9)]
+    assert run.events.ended_at == 9
+    result = run.result
+    assert (result.steps, result.epoch) == (9, 3.0)  # the global step
+    assert (result.initial_loss, result.final_loss) == (1.0, 5.0)  # this call's updates
+
+
+@pytest.mark.parametrize(
+    ("first_epoch", "message"),
+    [
+        ([[{}] * 3, [{}], [{}]], "epoch 1 yielded at least 8 batches, more than"),
+        ([[{}] * 3], "epoch 1 yielded 6 batches, expected batches_per_epoch=7"),
+        ([], "epoch 1 yielded 3 batches, expected batches_per_epoch=7"),
+    ],
+    ids=["too-long", "too-short", "empty"],
+)
+def test_a_resumed_epoch_counts_its_skipped_batches(first_epoch, message):
+    with pytest.raises(ValueError, match=message):
+        _train(windows=[first_epoch], batches_per_epoch=7, resume=_resume())
+
+
+def _drawing_epochs(counts, epochs, log):
+    """Per epoch, an iterable that draws from the global RNG when it starts, as a DataLoader."""
+
+    def epoch(index):
+        draw = int(torch.empty((), dtype=torch.int64).random_())
+        log.append(f"start epoch {index}")
+        log.append(draw)
+        for count in counts:
+            log.append(f"fetch {count}")
+            yield [{"id": object()} for _ in range(count)]
+
+    for index in range(epochs):
+        yield epoch(index)
+
+
+def _draw_after_seed_99():
+    torch.manual_seed(99)
+    return int(torch.empty((), dtype=torch.int64).random_())
+
+
+def test_at_an_epoch_boundary_the_rng_is_restored_before_the_epoch_starts():
+    """The epoch's base-seed draw comes from the restored state, as on the uninterrupted run."""
+    log = []
+    executor = _GradExecutor(log)
+    _train(
+        executor=executor,
+        task=_Task(log),
+        windows=_drawing_epochs((3, 3, 1), 2, log),
+        batches_per_epoch=7,
+        resume=_resume(step=3, epoch_index=1, batches_done=0, log=log),
+    )
+    assert log[:6] == [
+        "restore_rng", "start epoch 0", _draw_after_seed_99(), "fetch 3", "divisor", "run_window",
+    ]
+    assert log.count("restore_rng") == 1
+
+
+def test_mid_epoch_the_rng_is_restored_after_the_first_window_is_fetched():
+    """The resumed iterator's base-seed draw does not count; the window's forward does."""
+    log = []
+    seen = []
+
+    class Executor(_GradExecutor):
+        def run_window(self, model, batches, task, divisor):
+            seen.append(torch.rand(1).item())  # what dropout would draw
+            return super().run_window(model, batches, task, divisor)
+
+    executor = Executor(log)
+    torch.manual_seed(0)
+    _train(
+        executor=executor,
+        task=_Task(log),
+        windows=_drawing_epochs((3, 1), 1, log),
+        batches_per_epoch=7,
+        resume=_resume(step=4, epoch_index=1, batches_done=3, log=log),
+    )
+    assert log[:5] == ["start epoch 0", log[1], "fetch 3", "restore_rng", "divisor"]
+    assert log.count("restore_rng") == 1
+    torch.manual_seed(99)
+    assert seen[0] == torch.rand(1).item()
+
+
+def test_resume_at_or_past_max_steps_runs_nothing():
+    from soup_cli.trainer.native.contract import RecordingEvents
+
+    def untouched():
+        raise AssertionError("the windows must not be iterated")
+        yield  # pragma: no cover
+
+    log = []
+    executor, events = _GradExecutor(), RecordingEvents()
+    for step in (6, 7):
+        run = _train(
+            executor=executor,
+            windows=untouched(),
+            batches_per_epoch=7,
+            resume=_resume(step=step, epoch_index=2, batches_done=0, log=log),
+            max_steps=6,
+            events=events,
+            checkpointer=_Checkpointer(log),
+        )
+        assert (run.result.steps, run.result.epoch) == (step, 2.0)
+        assert (run.result.initial_loss, run.result.final_loss) == (None, None)
+        assert events.began and events.ended_at == step
+    assert executor.windows == [] and events.records == [] and events.epoch_ends == []
+    assert log == []  # no RNG restore, no checkpoint
+    assert executor.closed == 2
+
+    mid_epoch = _train(
+        windows=untouched(), batches_per_epoch=7, resume=_resume(step=4), max_steps=4
+    )
+    assert mid_epoch.result.epoch == pytest.approx(1 + 3 / 7)
+
+
+@pytest.mark.parametrize(
+    ("fields", "message"),
+    [
+        ({"step": -1}, "resume.step=-1 must be an int >= 0"),
+        ({"step": True}, "resume.step=True must be an int >= 0"),
+        ({"epoch_index": 1.0}, "resume.epoch_index=1.0 must be an int >= 0"),
+        ({"batches_done": 7}, "resume.batches_done=7 must be less than batches_per_epoch=7"),
+        ({"restore_rng": None}, "resume.restore_rng is not callable"),
+    ],
+)
+def test_a_bad_resume_point_is_refused(fields, message):
+    from dataclasses import replace
+
+    executor = _GradExecutor()
+    with pytest.raises(ValueError, match=message):
+        _train(
+            executor=executor,
+            batches_per_epoch=7,
+            resume=replace(_resume(), **fields),
+        )
+    assert executor.windows == []
+
+
+@pytest.mark.parametrize(
+    ("num_rows", "batch_size", "accumulation", "epochs", "max_steps"),
+    [
+        (13, 2, 3, 3, -1),  # windows of 3, 3 and 1 batches
+        (13, 2, 3, 3, 5),  # stopped in the middle of an epoch
+        (13, 2, 3, 3, 6),  # stopped at the end of one
+        (13, 2, 3, 3, 7),  # stopped one update into the last
+        (4, 4, 3, 4, -1),  # one batch per epoch
+        (6, 1, 2, 2, -1),  # accumulation divides the epoch
+        (5, 1, 1, 2, 7),  # no accumulation
+        (3, 2, 5, 3, -1),  # accumulation larger than the epoch
+    ],
+)
+def test_a_resumed_loop_trains_exactly_what_was_left(
+    num_rows, batch_size, accumulation, epochs, max_steps
+):
+    """``optim.resume_position`` -> ``data.epoch_windows`` -> the loop, resumed after every
+    step from 0 to the last: the same rows in the same windows, the same records."""
+    from soup_cli.trainer.native.contract import ResumePoint
+    from soup_cli.trainer.native.data import build_sft_dataloader, epoch_windows
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    rows = [{"input_ids": [index + 1], "labels": [index + 1]} for index in range(num_rows)]
+    loader = build_sft_dataloader(rows, pad_token_id=0, batch_size=batch_size, seed=5)
+    plan = plan_steps(len(loader), accumulation, epochs, max_steps)
+
+    def run(step=None):
+        point, start_epoch, skip = None, 0, 0
+        if step is not None:
+            start_epoch, skip = resume_position(step, plan)
+            point = ResumePoint(step, start_epoch, skip, lambda: None)
+        executor = _GradExecutor()
+        outcome = _train(
+            executor=executor,
+            windows=epoch_windows(
+                loader, accumulation, plan.num_epochs, start_epoch=start_epoch, skip_batches=skip
+            ),
+            batches_per_epoch=len(loader),
+            max_steps=plan.total_steps,
+            resume=point,
+        )
+        seen = [
+            [batch["input_ids"][:, 0].tolist() for batch in window] for window in executor.windows
+        ]
+        return outcome, seen
+
+    whole, windows = run()
+    assert whole.result.steps == plan.total_steps == len(windows)
+    for step in range(plan.total_steps + 1):
+        resumed, tail = run(step)
+        assert tail == windows[step:], step
+        assert resumed.events.records == whole.events.records[step:], step
+        assert resumed.events.epoch_ends == [
+            end for end in whole.events.epoch_ends if end[1] > step
+        ], step
+        assert resumed.events.ended_at == plan.total_steps
+        assert (resumed.result.steps, resumed.result.epoch) == (
+            whole.result.steps, whole.result.epoch,
+        ), step
+        # 0.5 per update made by this call, none for the updates before the resume.
+        assert resumed.model.lin.weight.tolist() == [[-0.5 * (plan.total_steps - step)] * 2]
+
+
+def test_a_resume_at_step_zero_is_a_whole_run_after_one_rng_restore():
+    log = []
+    resumed = _train(
+        task=_Task(log),
+        windows=_drawing_epochs((3, 3, 1), 2, log),
+        batches_per_epoch=7,
+        resume=_resume(step=0, epoch_index=0, batches_done=0, log=log),
+    )
+    assert log[:4] == ["restore_rng", "start epoch 0", _draw_after_seed_99(), "fetch 3"]
+    assert log.count("restore_rng") == 1
+    fresh = _train(windows=_windows((3, 3, 1), epochs=2))
+    assert resumed.events.records == fresh.events.records
+    assert resumed.events.epoch_ends == fresh.events.epoch_ends == [(1.0, 3), (2.0, 6)]
+    assert resumed.result == fresh.result
+
+
+def test_a_resume_with_no_epoch_left_and_no_max_steps_makes_no_update():
+    """A finished run resumed without a step limit: the windows are simply over."""
+    from soup_cli.trainer.native.contract import RecordingEvents
+
+    log = []
+    executor, events = _GradExecutor(), RecordingEvents()
+    run = _train(
+        executor=executor,
+        windows=iter(()),
+        batches_per_epoch=7,
+        resume=_resume(step=9, epoch_index=3, batches_done=0),
+        events=events,
+        checkpointer=_Checkpointer(log),
+    )
+    assert (run.result.steps, run.result.epoch) == (9, 3.0)
+    assert (run.result.initial_loss, run.result.final_loss) == (None, None)
+    assert executor.windows == [] and events.records == [] and events.epoch_ends == []
+    assert events.began and events.ended_at == 9
+    assert log == [] and executor.closed == 1
+    assert run.model.lin.weight.tolist() == [[0.0, 0.0]]
+
+
+def test_an_empty_window_of_a_resumed_epoch_is_refused_by_its_epoch():
+    executor = _GradExecutor()
+    with pytest.raises(ValueError, match="^epoch 1: empty accumulation window$"):
+        _train(
+            executor=executor, windows=[[[{}] * 3, []]], batches_per_epoch=7, resume=_resume()
+        )
+    assert len(executor.windows) == 1 and executor.closed == 1
+
+
+@pytest.mark.parametrize("moment", ["after_step", "after_epoch"])
+def test_a_checkpointer_that_fails_stops_the_run_where_it_is(moment):
+    """A save that cannot be written is not skipped: no further update, no normal end."""
+    from soup_cli.trainer.native.contract import RecordingEvents
+
+    class Failing(_Checkpointer):
+        def after_step(self, record):
+            super().after_step(record)
+            if moment == "after_step" and record.step == 2:
+                raise OSError("disk full")
+
+        def after_epoch(self, epoch, step):
+            super().after_epoch(epoch, step)
+            if moment == "after_epoch":
+                raise OSError("disk full")
+
+    log = []
+    executor, events = _GradExecutor(), RecordingEvents()
+    with pytest.raises(OSError, match="disk full"):
+        _train(
+            executor=executor,
+            windows=_windows((3, 3, 1), epochs=2),
+            events=events,
+            checkpointer=Failing(log),
+        )
+    updates = 2 if moment == "after_step" else 3
+    assert [record.step for record in events.records] == list(range(1, updates + 1))
+    assert len(executor.windows) == updates
+    assert log[-1] == ("after_step 2" if moment == "after_step" else "after_epoch 1 at 3")
+    assert events.ended_at is None and executor.closed == 1
+
+
 def test_importing_the_package_loads_no_heavy_dependency():
     """AGENTS.md: heavy dependencies are imported inside functions, never at module top."""
     code = (
         "import sys\n"
         "import soup_cli.trainer.native\n"
-        "from soup_cli.trainer.native import contract, data, executor, loop, optim, sft_task\n"
+        "from soup_cli.trainer.native import (\n"
+        "    checkpoint, contract, data, executor, loop, optim, sft_task,\n"
+        ")\n"
         "heavy = ('torch', 'transformers', 'trl', 'accelerate', 'peft', 'datasets')\n"
         "loaded = [name for name in heavy if name in sys.modules]\n"
         "assert not loaded, loaded\n"
