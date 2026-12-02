@@ -158,6 +158,13 @@ soup export --model ./output --format gguf --no-install-deps --verbose
 
 Supported quantizations: `q4_0`, `q4_k_m`, `q5_k_m`, `q8_0`, `f16`, `f32`
 
+When export merges a LoRA adapter, it checks the local base model's `config.json`
+and the adapter's `tokenizer_config.json` independently. TorchAO export of a full
+local checkpoint checks both files in that checkpoint. Export can use a native
+Transformers model config or tokenizer when local metadata includes an `auto_map`
+entry. A tokenizer that has only a custom mapping requires explicit
+`--trust-remote-code`.
+
 GGUF export prints phase lines for toolchain lookup, dependency checking, adapter
 merge when needed, conversion and quantization when needed. `--verbose` additionally
 streams the converter and quantizer's combined stdout/stderr as lines arrive; the
@@ -1214,7 +1221,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 187 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 188 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1223,7 +1230,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (187 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (188 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false
@@ -1366,6 +1373,8 @@ soup quantize ./out --to onnx -o ./out-onnx
 ```
 
 Prints the equivalent `soup export …` invocation (escaped via `shlex.quote`) for copy-paste. Intentionally does NOT in-process call `soup export` — Typer commands aren't safe to re-enter.
+
+Under `--to gguf`, `--bits` maps widths to `soup export --quant` defaults (`4` → `q4_k_m`, `5` → `q5_k_m`, `8` → `q8_0`, `16` → `f16`) and exits `2` for other widths; pass `q4_0` or `f32` directly to `soup export --quant` when needed. For `--to onnx` and `--to tensorrt`, `--bits` retains the `[1, 16]` check.
 
 
 ## Llama.cpp Proxy
