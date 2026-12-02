@@ -274,6 +274,27 @@ def _qkv_function() -> Any:
     return _FUNCTION
 
 
+def _call_key(attn: Any, x: Any) -> tuple:
+    """The state K and V were fused under: reuse them only while it is unchanged.
+
+    ``x`` alone is not enough: an in-place write to it, a grad-mode or autocast switch, or a
+    change to the K/V projections' parameters or active adapters between ``q_proj(x)`` and
+    ``k_proj(x)`` would otherwise return K and V computed for the old state.
+    """
+    import torch
+
+    try:
+        autocast = torch.is_autocast_enabled(x.device.type)
+    except TypeError:  # torch without the device-type argument
+        autocast = torch.is_autocast_enabled()
+    parts: list = [x._version, torch.is_grad_enabled(), autocast]
+    for name in ("k_proj", "v_proj"):
+        proj = getattr(attn, name)
+        parts.append(tuple(getattr(proj, "active_adapters", ()) or ()))
+        parts.extend((id(param), param._version) for param in proj.parameters())
+    return tuple(parts)
+
+
 def _install_attention_patch(attn: Any) -> None:
     fast = _qkv_function()
     projections = {name: getattr(attn, name) for name in ("q_proj", "k_proj", "v_proj")}
@@ -326,6 +347,7 @@ def _install_attention_patch(attn: Any) -> None:
             _CACHE_MARKER,
             {
                 "x": x,
+                "key": _call_key(attn, x),
                 "k": k_out,
                 "v": v_out,
                 "hits": 0,
@@ -336,7 +358,10 @@ def _install_attention_patch(attn: Any) -> None:
 
     def k_forward(_proj, x, *args, **kwargs):
         cache = getattr(attn, _CACHE_MARKER, None)
-        if not args and not kwargs and cache is not None and cache.get("x") is x and "k" in cache:
+        if (
+            not args and not kwargs and cache is not None and cache.get("x") is x
+            and "k" in cache and cache.get("key") == _call_key(attn, x)
+        ):
             out = cache.pop("k")
             cache["hits"] += 1
             cache["grad_fns"].append(type(out.grad_fn).__name__)
@@ -347,7 +372,10 @@ def _install_attention_patch(attn: Any) -> None:
 
     def v_forward(_proj, x, *args, **kwargs):
         cache = getattr(attn, _CACHE_MARKER, None)
-        if not args and not kwargs and cache is not None and cache.get("x") is x and "v" in cache:
+        if (
+            not args and not kwargs and cache is not None and cache.get("x") is x
+            and "v" in cache and cache.get("key") == _call_key(attn, x)
+        ):
             out = cache.pop("v")
             cache["hits"] += 1
             cache["grad_fns"].append(type(out.grad_fn).__name__)
