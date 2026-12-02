@@ -2339,7 +2339,7 @@ class StreamingSetupMixin:
     def _close_stream_runtime(self) -> None:
         """Release shared activations before closing the streaming weight source."""
         state = getattr(getattr(self, "trainer", None), "_soup_l2l", None)
-        if getattr(state, "host_budget_plan", None) is not None:
+        if state is not None and getattr(state, "host_budget_plan", None) is not None:
             # A failed drain keeps its activation lease and leaves the runtime open.
             state.close()
         runtime = getattr(self, "_stream_runtime", None)
