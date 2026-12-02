@@ -8,8 +8,10 @@ causes the adapter delta to be lost (reverting to base behavior).
 from __future__ import annotations
 
 import json
+import math
 import re
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -19,6 +21,7 @@ from soup_cli.eval.export_check import (
     ExportCheckResult,
     FunctionModelEvaluator,
     GenerationOutput,
+    HFCausalLMEvaluator,
     NonFiniteNLLError,
     _aggregate_rows_and_nll,
     _char_overlap_ratio,
@@ -954,6 +957,25 @@ class TestExportCheckCLI:
             assert f"Computed NLL for {stage} model is non-finite" in cleaned
             assert "deterministic stubs" not in cleaned
             assert "Failed to load models" not in cleaned
+
+
+@pytest.mark.parametrize("short_row", [[0, 1, 2], [1, 2, 0]], ids=["left-pad", "right-pad"])
+def test_hf_nll_only_scores_transitions_between_real_tokens(short_row):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([short_row, [1, 2, 1]])
+    tokenizer = Mock(
+        pad_token_id=0, return_value={"input_ids": ids, "attention_mask": ids.ne(0).long()},
+    )
+    log_probs = torch.tensor([0.125, 0.125, 0.75]).log()
+    model = Mock(
+        config=SimpleNamespace(n_positions=16),
+        return_value=SimpleNamespace(logits=log_probs.expand(2, 3, 3)),
+    )
+
+    # The two sequences have three next-token targets in total: 2, 2 and 1.
+    expected = -(2 * math.log(0.75) + math.log(0.125)) / 3
+    loss = HFCausalLMEvaluator(model, tokenizer).compute_nll(["short", "long"])
+    assert loss == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------

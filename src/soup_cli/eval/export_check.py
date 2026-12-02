@@ -940,14 +940,15 @@ class HFCausalLMEvaluator:
 
         shift_logits = logits[:, :-1, :].contiguous()
         shift_labels = input_ids[:, 1:].contiguous()
-        shift_mask = attention_mask[:, 1:].contiguous()
+        # A left pad cannot predict the first real token, even though its label is unmasked.
+        shift_mask = attention_mask[:, :-1].bool() & attention_mask[:, 1:].bool()
 
         loss_flat = torch_f.cross_entropy(
             shift_logits.view(-1, shift_logits.size(-1)),
             shift_labels.view(-1),
             reduction="none",
         )
-        loss_flat = loss_flat.view(shift_labels.shape) * shift_mask
+        loss_flat = loss_flat.view(shift_labels.shape).masked_fill(~shift_mask, 0)
         total_loss = float(loss_flat.sum().item())
         total_tokens = float(shift_mask.sum().item())
         return total_loss / total_tokens if total_tokens > 0 else 0.0
