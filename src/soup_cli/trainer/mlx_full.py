@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import time
-from contextlib import ExitStack
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Callable
@@ -83,26 +82,24 @@ def prepare_full_model(model: Any, config: SoupConfig) -> dict:
 def save_full_model(
     path: Path, model: Any, tokenizer: Any, model_config: dict, metadata: dict,
 ) -> None:
-    """Save a standalone model, publishing a new directory after all files are written."""
+    """Write a standalone model before publishing it to a new or existing run directory."""
     import json
 
     from mlx_lm.utils import save_config, save_model
 
-    with ExitStack() as stack:
-        # The final run directory already holds checkpoints and logs. Stage only new directories.
-        target = path
-        if not path.exists():
-            path.parent.mkdir(parents=True, exist_ok=True)
-            staging = stack.enter_context(
-                TemporaryDirectory(prefix=".soup-checkpoint-", dir=path.parent)
-            )
-            target = Path(staging) / path.name
-
+    existing_run = path.is_dir()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(prefix=".soup-checkpoint-", dir=path.parent) as staging:
+        target = Path(staging) / path.name
         save_model(target, model)
         save_config(dict(model_config), target / "config.json")
         tokenizer.save_pretrained(target)
         (target / "training_config.json").write_text(json.dumps(metadata, indent=2) + "\n")
-        if target != path:
+        if existing_run:
+            # Preserve the run's checkpoints and logs when publishing the final model.
+            for artifact in target.iterdir():
+                artifact.replace(path / artifact.name)
+        else:
             target.rename(path)
 
 

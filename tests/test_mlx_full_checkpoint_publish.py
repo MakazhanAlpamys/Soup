@@ -73,3 +73,25 @@ def test_finalize_existing_run_keeps_its_periodic_checkpoint(tmp_path, stub_mode
 
     assert marker.read_bytes() == b"previous checkpoint"
     assert (tmp_path / "model.safetensors").read_bytes() == b"synthetic weights"
+
+
+def test_final_tokenizer_write_failure_leaves_existing_run_unchanged(tmp_path, stub_model_writer):
+    run = tmp_path / "run"
+    checkpoint = run / "checkpoint-0000002"
+    checkpoint.mkdir(parents=True)
+    (checkpoint / "model.safetensors").write_bytes(b"previous checkpoint")
+    (run / "metrics.jsonl").write_text('{"step": 2}\n', encoding="utf-8")
+    before = {file.relative_to(run): file.read_bytes() for file in run.rglob("*") if file.is_file()}
+
+    class InterruptedTokenizer(StubTokenizer):
+        def save_pretrained(self, path):
+            assert (path / "model.safetensors").is_file()
+            super().save_pretrained(path)
+            raise OSError("simulated disk failure")
+
+    with pytest.raises(OSError, match="simulated disk failure"):
+        save_full_model(run, None, InterruptedTokenizer(), {}, {})
+
+    after = {file.relative_to(run): file.read_bytes() for file in run.rglob("*") if file.is_file()}
+    assert after == before
+    assert list(tmp_path.iterdir()) == [run]
