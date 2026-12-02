@@ -1125,9 +1125,11 @@ class StreamingSetupMixin:
 
         from soup_cli.utils.expert_stream import EXPERT_LAYOUT_PER_EXPERT
         from soup_cli.utils.fp8_block import (
+            FP8_DOUBLE_QUANT_WARNING,
             check_source_quantization,
             is_serialized_nf4_config,
             quantization_config_of,
+            resolve_fp8_double_quant,
         )
         from soup_cli.utils.layer_shard import (
             PER_EXPERT_LAYOUT_ARCHS,
@@ -1189,6 +1191,17 @@ class StreamingSetupMixin:
             cfg.base, trust_remote_code=self._STREAM_NATIVE_MODEL_CODE,
             **base_revision_kwargs(cfg.base),
         )
+
+        if getattr(tcfg, "use_liger", False):
+            # Before the tokenizer, the weight resolve and the shard write: a
+            # missing dependency, a CPU/MPS device or a non-Llama model stops here.
+            from soup_cli.utils.liger_streaming import (
+                validate_streaming_liger_environment,
+                validate_streaming_liger_model_config,
+            )
+
+            validate_streaming_liger_model_config(model_config, tcfg.liger_components)
+            validate_streaming_liger_environment(str(self.device))
 
         console.print(f"[dim]Loading tokenizer: {cfg.base}[/]")
         if not self._trust_remote_code and has_native_kimi_k2_tokenizer(cfg.base):
@@ -1315,7 +1328,25 @@ class StreamingSetupMixin:
         # claim breaks. Read the flag once here (resolving the tri-state unset to
         # the shipped default) and thread it into both the sharder (its cache
         # already keys on double_quant) and the skeleton.
-        double_quant = tcfg.double_quant_on
+        # An FP8 block base sharded as NF4 resolves unset to OFF and warns on an explicit
+        # true (resolve_fp8_double_quant); every other run reads the shipped default.
+        if fp8_block is not None and quant == QUANT_NF4:
+            double_quant = resolve_fp8_double_quant(
+                getattr(tcfg, "bnb_4bit_use_double_quant", None),
+                fp8_block=fp8_block,
+                quant_nf4=True,
+            )
+            if double_quant:
+                console.print(f"[yellow]{FP8_DOUBLE_QUANT_WARNING}[/]")
+            elif getattr(tcfg, "stream_nf4_scale_cache", False):
+                raise ValueError(
+                    "training.stream_nf4_scale_cache caches the expanded nested scales of "
+                    "double quantisation, and an FP8 block-quantised base is sharded "
+                    "without it; unset stream_nf4_scale_cache or set "
+                    "bnb_4bit_use_double_quant to true for this base."
+                )
+        else:
+            double_quant = tcfg.double_quant_on
 
         shard_dir = resolve_shard_dir(cfg.base)
         # R4: extra NVMe roots, validated once here (the ~9 s disk probe runs per volume only
@@ -1942,6 +1973,26 @@ class StreamingSetupMixin:
         )
         self.model = model
         self._stream_runtime = runtime
+        self._streaming_liger_patches = {}
+        if getattr(tcfg, "use_liger", False):
+            from soup_cli.utils.liger_streaming import apply_streaming_liger
+
+            try:
+                self._streaming_liger_patches = apply_streaming_liger(
+                    model, tcfg.liger_components
+                )
+            except BaseException:
+                # Training's cleanup context has not started yet.
+                self._close_stream_runtime()
+                raise
+            # Do not set _liger_applied / use_liger_kernel: HF/TRL would apply the
+            # global patches and the fused loss on top of this instance-local graph.
+            console.print(
+                "[green]Streaming Liger installed (experimental):[/] "
+                + ", ".join(
+                    f"{name}={count}" for name, count in self._streaming_liger_patches.items()
+                )
+            )
         # #792 — on the materialised adapters, before the probe measures a step.
         from soup_cli.utils.peft_wiring import apply_fast_lora_patches, fast_lora_summary
 

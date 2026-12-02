@@ -840,3 +840,105 @@ class TestDataSplitLeftoverFiles:
 
         assert "from an earlier run" not in output
         assert not (tmp_path / "data_val.jsonl").exists()
+
+
+class TestMissingStratifyField:
+    """#3517: --stratify must fail with exit 3 when no row contains the field."""
+
+    def test_absent_stratify_field_exits_3_and_writes_no_split_files(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        rows = [{"id": i, "category": "a" if i < 4 else "b"} for i in range(8)]
+        src = tmp_path / "typo.jsonl"
+        src.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(src),
+                "--absolute", "--val", "2", "--test", "2", "--seed", "42",
+                "--stratify", "categroy",
+            ],
+        )
+        assert result.exit_code == 3, result.output
+        out = _plain(result.output)
+        assert "categroy" in out
+        assert "id" in out and "category" in out
+        for suffix in ("train", "val", "test"):
+            assert not (tmp_path / f"typo_{suffix}.jsonl").exists()
+
+    def test_absent_stratify_preserves_existing_splits_and_escapes_markup(
+        self, tmp_path, monkeypatch
+    ):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        src = tmp_path / "data.jsonl"
+        _make_jsonl(src, 8)
+        sentinel = b'{"existing": true}\n'
+        existing_train = tmp_path / "data_train.jsonl"
+        existing_train.write_bytes(sentinel)
+
+        result = CliRunner().invoke(
+            app,
+            ["data", "split", str(src), "--val", "25", "--stratify", "[red]bad:rocket:"],
+        )
+        assert result.exit_code == 3, result.output
+        out = _plain(result.output)
+        assert "[red]bad:rocket:" in out
+        assert existing_train.read_bytes() == sentinel
+
+    def test_partial_stratify_field_and_controls_keep_existing_behavior(
+        self, tmp_path, monkeypatch
+    ):
+        from collections import Counter
+
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        # Partially populated field still splits and groups missing rows under "unknown".
+        partial = tmp_path / "partial.jsonl"
+        partial_rows = [
+            {"id": i, "category": "a"} if i < 4 else {"id": i}
+            for i in range(8)
+        ]
+        partial.write_text(
+            "".join(json.dumps(row) + "\n" for row in partial_rows), encoding="utf-8"
+        )
+        res_partial = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(partial),
+                "--absolute", "--val", "2", "--seed", "42", "--stratify", "category",
+            ],
+        )
+        assert res_partial.exit_code == 0, res_partial.output
+        val_groups = Counter(
+            row.get("category", "unknown") for row in _read_jsonl(tmp_path / "partial_val.jsonl")
+        )
+        assert val_groups == {"a": 1, "unknown": 1}
+
+        # Exact-match control from report: balanced a/b validation labels.
+        correct = tmp_path / "correct.jsonl"
+        full_rows = [{"id": i, "category": "a" if i < 4 else "b"} for i in range(8)]
+        correct.write_text(
+            "".join(json.dumps(row) + "\n" for row in full_rows), encoding="utf-8"
+        )
+        res_ok = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(correct),
+                "--absolute", "--val", "2", "--test", "2", "--seed", "42",
+                "--stratify", "category",
+            ],
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        ok_val = Counter(row["category"] for row in _read_jsonl(tmp_path / "correct_val.jsonl"))
+        assert ok_val == {"a": 1, "b": 1}

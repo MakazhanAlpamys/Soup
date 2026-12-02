@@ -713,7 +713,7 @@ def test_a_cpu_run_with_grouped_experts_keeps_the_trainer_on_the_cpu(
     if grouped:
         wrapper.config.training.stream_experts = ExpertStreamConfig()
     wrapper.setup(dataset)
-    assert wrapper.trainer.args.use_cpu is grouped
+    assert wrapper.trainer.args.use_cpu is True
 
 
 def test_the_cuda_arena_is_not_charged_to_host_ram(expert_setup, monkeypatch):  # noqa: F811
