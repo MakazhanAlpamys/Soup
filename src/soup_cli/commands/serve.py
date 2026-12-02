@@ -19,11 +19,14 @@ from rich.console import Console
 from rich.panel import Panel
 
 from soup_cli.utils.stop_strings import StopFilter, StopStringError, cut_at_stop, parse_stop
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, terminal_text
 
 logger = logging.getLogger(__name__)
 
 console = Console()
+
+class VllmCacheDtypeError(RuntimeError):
+    pass
 
 #: Response header (and body field ``response_id``) carrying the id of an answer.
 _RESPONSE_ID_HEADER = "X-Response-Id"
@@ -982,8 +985,8 @@ def serve(
                 ),
                 host=host,
             )
-        except RuntimeError as exc:
-            console.print(f"[red]Failed to initialize vLLM:[/] {exc}")
+        except VllmCacheDtypeError as exc:
+            console.print(terminal_text(str(exc), "red"))
             raise typer.Exit(code=1) from exc
 
     elif backend == "sglang":
@@ -1381,36 +1384,6 @@ def _serve_vllm(
 
     ``host`` is the address the server binds; the app checks ``Origin`` against it.
     """
-    if vllm_cache_dtype in {"bfloat16", "float16"}:
-        from transformers import AutoConfig
-
-        config_model = base_model if is_adapter and base_model else str(model_path)
-        model_config = AutoConfig.from_pretrained(
-            config_model,
-            trust_remote_code=trust_remote_code,
-        )
-
-        raw_model_dtype = getattr(model_config, "torch_dtype", None)
-
-        if raw_model_dtype is None:
-            raise RuntimeError(
-                "Cannot determine model dtype; "
-                f"cannot safely use vLLM KV-cache dtype {vllm_cache_dtype!r}."
-            )
-
-        model_dtype = str(raw_model_dtype).replace("torch.", "")
-
-        if model_dtype == "float32":
-            raise RuntimeError(
-                "The checkpoint uses float32 weights. "
-                "vLLM KV-cache dtype bf16/f16 requires a bf16 or f16 checkpoint."
-            )
-
-        if model_dtype != vllm_cache_dtype:
-            raise RuntimeError(
-                f"vLLM KV-cache dtype {vllm_cache_dtype!r} must match model dtype {model_dtype!r}."
-            )
-
     from soup_cli.utils.vllm import create_vllm_app, create_vllm_engine
 
     base_revision = None
@@ -1422,6 +1395,41 @@ def _serve_vllm(
             if envs.VLLM_USE_MODELSCOPE:
                 base_revision = None
         _report_serve_base_revision(base_revision)
+
+    if vllm_cache_dtype in {"bfloat16", "float16"}:
+        try:
+            from transformers import AutoConfig
+
+            config_model = base_model if is_adapter and base_model else str(model_path)
+            config_kwargs = {"trust_remote_code": trust_remote_code}
+            if base_revision is not None:
+                config_kwargs["revision"] = base_revision
+
+            model_config = AutoConfig.from_pretrained(config_model, **config_kwargs)
+
+            raw_model_dtype = getattr(model_config, "torch_dtype", None)
+
+            if raw_model_dtype is None:
+                raise VllmCacheDtypeError(
+                    "Cannot determine model dtype; "
+                    f"cannot safely use vLLM KV-cache dtype {vllm_cache_dtype!r}."
+                )
+
+            model_dtype = str(raw_model_dtype).replace("torch.", "")
+
+            if model_dtype == "float32":
+                raise VllmCacheDtypeError(
+                    "The checkpoint uses float32 weights. "
+                    "vLLM KV-cache dtype bf16/f16 requires a bf16 or f16 checkpoint."
+                )
+
+            if model_dtype != vllm_cache_dtype:
+                raise VllmCacheDtypeError(
+                    f"vLLM KV-cache dtype {vllm_cache_dtype!r} must match "
+                    f"model dtype {model_dtype!r}."
+                )
+        except VllmCacheDtypeError:
+            raise
 
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(

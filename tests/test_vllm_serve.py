@@ -258,9 +258,9 @@ class TestServeBackendFlag:
         # Just check the param exists and has help text mentioning vllm
         assert "vllm" in backend_param.default.help.lower()
 
-    def test_vllm_cli_reports_dtype_mismatch_cleanly(self, tmp_path):
-        from types import SimpleNamespace
-
+    def test_vllm_cli_does_not_swallow_engine_runtime_error_without_kv_cache_option(
+        self, tmp_path
+    ):
         from typer.testing import CliRunner
 
         from soup_cli.cli import app
@@ -268,22 +268,11 @@ class TestServeBackendFlag:
         model_dir = tmp_path / "model"
         model_dir.mkdir()
 
-        resolved_runtime = SimpleNamespace(
-            vllm_cache_dtype="bfloat16",
-            requires_quant_backend=False,
-        )
-
         with (
             patch("importlib.util.find_spec", return_value=MagicMock()),
             patch(
-                "soup_cli.utils.kv_cache.apply_kv_cache_type",
-                return_value=resolved_runtime,
-            ),
-            patch(
                 "soup_cli.commands.serve._serve_vllm",
-                side_effect=RuntimeError(
-                    "vLLM KV-cache dtype 'bfloat16' must match model dtype 'float16'."
-                ),
+                side_effect=RuntimeError("vLLM engine initialization failed"),
             ),
             patch(
                 "soup_cli.utils.trust_remote.model_requires_trust_remote_code",
@@ -307,17 +296,12 @@ class TestServeBackendFlag:
                     str(model_dir),
                     "--backend",
                     "vllm",
-                    "--kv-cache-type",
-                    "bf16",
                 ],
             )
 
         assert result.exit_code == 1
-        output = " ".join(_strip_ansi(result.output).split())
-        assert "Failed to initialize vLLM" in output
-        assert "must match model" in output
-        assert "dtype 'float16'" in output
-        assert "Traceback" not in output
+        assert isinstance(result.exception, RuntimeError)
+        assert "vLLM engine initialization failed" in str(result.exception)
 
 
 class TestServeTensorParallel:
@@ -920,20 +904,31 @@ class TestServeVllmIntegration:
             from soup_cli.commands.serve import _serve_vllm
 
             adapter_path = tmp_path / "adapter"
+            base_revision = "a" * 40
 
-            _serve_vllm(
-                model_path=adapter_path,
-                base_model="base-model",
-                is_adapter=True,
-                max_tokens_default=512,
-                tensor_parallel=1,
-                gpu_memory_utilization=0.9,
-                vllm_cache_dtype="float16",
-            )
+            with patch(
+                "soup_cli.commands.serve._recorded_serve_base_revision",
+                return_value=base_revision,
+            ), patch(
+                "soup_cli.commands.serve._report_serve_base_revision",
+            ), patch(
+                "vllm.envs",
+                SimpleNamespace(VLLM_USE_MODELSCOPE=False),
+            ):
+                _serve_vllm(
+                    model_path=adapter_path,
+                    base_model="base-model",
+                    is_adapter=True,
+                    max_tokens_default=512,
+                    tensor_parallel=1,
+                    gpu_memory_utilization=0.9,
+                    vllm_cache_dtype="float16",
+                )
 
             mock_auto_config.from_pretrained.assert_called_once_with(
                 "base-model",
                 trust_remote_code=False,
+                revision=base_revision,
             )
             mock_create_engine.assert_called_once()
             assert mock_create_engine.call_args.kwargs["vllm_cache_dtype"] == "float16"
