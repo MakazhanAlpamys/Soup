@@ -883,27 +883,32 @@ class HFCausalLMEvaluator:
 
     supports_nll = True
 
-    def __init__(self, model: Any, tokenizer: Any) -> None:
+    def __init__(self, model: Any, tokenizer: Any, *, max_new_tokens: int = 128) -> None:
         self.model = model
         self.tokenizer = tokenizer
+        self._max_new_tokens = max_new_tokens
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
-    def max_prompt_tokens(self, max_new_tokens: int = 128) -> int:
+    def max_prompt_tokens(self, max_new_tokens: Optional[int] = None) -> int:
         """Longest prompt, in tokens, that :meth:`generate` passes uncut.
 
         generate() truncates the prompt to the model context minus the new
         tokens it will generate; a longer prompt loses its head there.
         """
+        if max_new_tokens is None:
+            max_new_tokens = self._max_new_tokens
         max_pos = getattr(self.model.config, "n_positions", None) or getattr(
             self.model.config, "max_position_embeddings", 2048
         )
         return max(1, max_pos - max_new_tokens)
 
-    def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
+    def generate(self, prompt: str, max_new_tokens: Optional[int] = None) -> GenerationOutput:
         if not prompt:
             return GenerationOutput(text="", token_ids=[])
 
+        if max_new_tokens is None:
+            max_new_tokens = self._max_new_tokens
         max_prompt_len = self.max_prompt_tokens(max_new_tokens)
         inputs = self.tokenizer(
             prompt, return_tensors="pt", truncation=True, max_length=max_prompt_len
@@ -984,7 +989,7 @@ def make_hf_evaluator(
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(model_path, trust_remote_code=False)
     model.eval()
-    return HFCausalLMEvaluator(model, tokenizer)
+    return HFCausalLMEvaluator(model, tokenizer, max_new_tokens=max_new_tokens)
 
 
 def make_hf_adapter_evaluator(
@@ -1004,7 +1009,7 @@ def make_hf_adapter_evaluator(
     base = AutoModelForCausalLM.from_pretrained(base_model, trust_remote_code=False)
     model = PeftModel.from_pretrained(base, adapter_path)
     model.eval()
-    return HFCausalLMEvaluator(model, tokenizer)
+    return HFCausalLMEvaluator(model, tokenizer, max_new_tokens=max_new_tokens)
 
 
 def make_hf_generator(
