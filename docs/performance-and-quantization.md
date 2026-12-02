@@ -663,6 +663,7 @@ What the format is:
 What the sharder does:
 - multiplies each FP8 weight by its block scales in fp32, cropping the last block at a ragged edge (DeepSeek's own dequantisation rule), and casts the result to the stream dtype;
 - stores it by the usual rules, so under `quantization: 4bit` the same weights become NF4 that would become NF4 from a bf16 checkpoint;
+- under `quantization: 4bit`, shards the NF4 **without double-quant**: an unset `training.bnb_4bit_use_double_quant` resolves to false for this base, and an explicit `true` loads with a warning. With double-quant on, the NF4 codec exceeds the per-block reconstruction bound (0.17 x the block absmax) on a block-scaled weight whose block scales span a wide range, and stays within it with double-quant off; `tests/test_fp8_nf4_double_quant_bound.py` shows it on integer-built FP8 data. On sampled weights, [a survey](../benchmarks/double-quant-prevalence-m5-2026-10-13.md) found blocks over the bound with double-quant on (at most 32% of one DeepSeek-V3 tensor and 8% of one Kimi K2 tensor, a median near zero) and none with it off; the effect on training quality is not measured. The cost is the un-double-quantised statistics: 0.5 instead of about 0.127 bit per parameter. `stream_nf4_scale_cache` is refused while it is off, because it caches the nested scales that are then not stored. Every other base keeps double-quant on by default;
 - keeps router weights in FP32 when the installed DeepSeek-V3 class declares strict FP32
   for them, including under BF16 and FP16 streaming. The correction-bias buffer stays FP32;
 - dequantises routed experts before they are stacked (`fused`) or written to their experts file (`per_expert`);
@@ -1416,7 +1417,7 @@ training:
 | `l2l_mbr_group_size` | `null` | Micro-batches per expert group. `null` uses the full accumulation window. An explicit size must be between 1 and `gradient_accumulation_steps`. |
 | `l2l_mbr_split_backward` | `false` | Backpropagate through the grouped experts, then through each micro-batch's attention, router and shared experts in L2L order. Refuses deferred decoder forward hooks. |
 | `l2l_mbr_ordered_backward` | `false` | Recompute in reverse micro-batch order so one backward per MoE layer accumulates adapter gradients in L2L order. Excludes split backward. |
-| `stream_expert_gemm` | `native` | Set to `batch_invariant` to use fixed-order Triton matmuls for routed experts. Requires L2L, per-expert streaming and MBR. CUDA only, with compute capability 8.0+ for BF16. |
+| `stream_expert_gemm` | `native` | Set to `segmented` for native per-micro-batch matmuls and a direct expert backward, or `batch_invariant` for fixed-order Triton matmuls. Both require L2L, per-expert streaming and MBR. |
 
 Both settings require `stream_expert_layout: per_expert` with L2L. Routing replay reads a routed
 expert in the forward pass and again in its backward pass. Grouped routing gathers the hit
@@ -1431,15 +1432,32 @@ split and ordered backward preserve the per-micro-batch expert operation shapes 
 LoRA gradient accumulation. With both switches off, native grouping can change floating-point
 results.
 
+With `stream_expert_gemm: segmented`, each hit expert shares a lease across the group and
+runs native matmuls at each micro-batch's routed row count. Backward computes input and routing
+weight gradients directly, segment by segment. It defaults to split backward and honors
+`l2l_mbr_ordered_backward: true`. With `training.stream_experts` enabled, use `grouped` on CPU
+or `sequential` on CPU or CUDA.
+
 With `stream_expert_gemm: batch_invariant`, each expert computes its joined rows in one call
 using a fixed reduction order. The same order applies to input and routing-weight gradients.
 MBR uses split backward by default with this GEMM, and honors an explicit ordered backward
-setting. Split backward excludes deferred decoder forward hooks.
+setting. This mode requires CUDA, with compute capability 8.0+ for BF16. Split backward
+excludes deferred decoder forward hooks.
 
 With deterministic PyTorch kernels, MBR losses and LoRA gradients match per-micro-batch
 L2L using the same GEMM on the same GPU and software stack. Set
 `CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting the process and enable
 `torch.use_deterministic_algorithms(True)` for the rest of the model.
+
+For CPU validation, callers of `L2LStep.run` can opt in with `mbr_decoupled_subwindow=True`.
+This backward mode leases each routed expert once per MBR group and preserves per-micro-batch
+expert math shapes. `mbr_recompute_subwindow` bounds the number of live attention, router and
+shared-expert graphs and defaults to one micro-batch. Detached activations are held for one
+expert group. Before backpropagating through a rebuilt subwindow, the step checks that its expert
+inputs, route IDs and gate weights match those used to compute the expert gradients.
+The mode requires the native pooled expert path and refuses batch-invariant GEMM,
+grouped expert compute, fused expert nodes, split or ordered backward, and deferred decoder
+forward hooks. This experimental mode is exposed through the step API pending GPU review.
 
 - **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
