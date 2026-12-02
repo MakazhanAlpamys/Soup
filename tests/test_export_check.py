@@ -85,11 +85,10 @@ class TestClassifyArtifact:
         (hf_dir / "model.safetensors").write_bytes(b"dummy")
         assert classify_artifact(hf_dir) == "hf"
 
-    def test_classify_refuses_gguf_file(self, tmp_path):
+    def test_classify_accepts_gguf_file(self, tmp_path):
         gguf_file = tmp_path / "model.gguf"
         gguf_file.write_bytes(b"dummy")
-        with pytest.raises(ValueError, match="standalone GGUF file"):
-            classify_artifact(gguf_file)
+        assert classify_artifact(gguf_file) == "gguf"
 
     def test_classify_refuses_onnx_file(self, tmp_path):
         onnx_file = tmp_path / "model.onnx"
@@ -618,32 +617,32 @@ class TestExportCheckCLI:
             json.dumps({"base_model_name_or_path": "mock-base"}),
             encoding="utf-8",
         )
-        gguf_file = tmp_path / "model.gguf"
-        gguf_file.write_bytes(b"dummy")
+        onnx_file = tmp_path / "model.onnx"
+        onnx_file.write_bytes(b"dummy")
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
         result = runner.invoke(app, [
             "eval", "export-check",
             "--adapter", str(adapter_dir),
-            "--exported", str(gguf_file),
+            "--exported", str(onnx_file),
             "--prompts", str(prompts),
         ])
         assert result.exit_code == EXIT_USAGE_ERROR
-        assert "standalone GGUF" in _clean_output(result.output)
+        assert "Unsupported format" in _clean_output(result.output)
 
     def test_cli_unsupported_format_path_with_markup_is_safe(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         adapter_dir, _ = self._setup_dirs(tmp_path)
-        gguf_file = tmp_path / "model[bold].gguf"
-        gguf_file.write_bytes(b"dummy")
+        onnx_file = tmp_path / "model[bold].onnx"
+        onnx_file.write_bytes(b"dummy")
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
         result = runner.invoke(app, [
             "eval", "export-check",
             "--adapter", str(adapter_dir),
-            "--exported", str(gguf_file),
+            "--exported", str(onnx_file),
             "--prompts", str(prompts),
         ])
         assert result.exit_code == EXIT_USAGE_ERROR

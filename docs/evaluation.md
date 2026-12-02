@@ -2250,7 +2250,7 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - **Active Prompts**: Prompts where the adapter produces a different output or token stream from the base model ($Y_{\text{base}} \neq Y_{\text{ref}}$). Inactive prompts (where the adapter produced no behavioral shift) are reported as `INACTIVE` and excluded from fidelity scoring.
 - **Fidelity Agreement**: Average character bigram overlap between the exported artifact and the reference model across all active prompts. `--min-agreement` defaults to `0.80`: it tolerates minor wording drift from merging while the independent closer-to-base checks still catch a reverted adapter delta.
 - **Delta Loss Detection**: The check fails with `DELTA_LOST` if **either** (a) on any active prompt, the exported generation is closer to the base output than to the adapter reference (`agree_export_base > agree_export_ref`), **or** (b) the exported NLL is strictly closer to the base NLL than to the adapter reference NLL (`|exported_nll - base_nll| < |exported_nll - ref_nll|`).
-- **Token Divergence**: Reports the 0-based index of the first divergent generated token ID between the exported model and adapter reference.
+- **Token Divergence**: Reports the 0-based index of the first divergent generated token ID between the exported model and adapter reference. For a GGUF export the column is a character position instead (`1st div char`): llama-cli prints text, not token IDs, so a token index would be a byte offset.
 - **NLL over the `--prompts` texts**: Computes masked causal next-token negative log-likelihood over the prompt texts supplied via `--prompts` (not completions or a training eval split, so pass prompts the adapter was not trained on):
   $$\text{shift\_logits} = \text{logits}[:, :-1, :], \quad \text{shift\_labels} = \text{input\_ids}[:, 1:]$$
   Padding tokens are masked out so mean NLL is weighted by real tokens across the base, reference, and exported models.
@@ -2274,7 +2274,7 @@ and names its file and row before any model is loaded.
 
 ### Supported Formats & Refusals
 
-Only Hugging Face safetensors (`.safetensors` or `.bin`) directories are supported for direct live inference. Standalone GGUF files, ONNX files, and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
+Only Hugging Face safetensors (`.safetensors` or `.bin`) directories and standalone GGUF files are supported for direct live inference. A GGUF file is run through the pinned llama.cpp `llama-cli` binary (the same toolchain `soup export` pins for conversion); llama-cli has no prompt-text NLL path, so the exported NLL is absent and the verdict for a GGUF export rests on greedy-output agreement alone, while the base and reference NLLs are still computed and shown. A prompt the HF stages would truncate (longer than the model context minus the new tokens) is refused for a GGUF run instead of counting as a difference of the export: llama-cli takes the prompt whole, so the two sides would not see the same input. ONNX files and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
 
 ### Exit Codes
 
