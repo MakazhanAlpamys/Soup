@@ -212,6 +212,24 @@ def infer(
         console.print(f"[red]Input file not found: {input_path}[/]")
         raise typer.Exit(1)
 
+    # #3394 — refuse to overwrite the prompt manifest itself: when --output
+    # resolves to the same file as --input (identical path or a hard link),
+    # streaming the result schema would replace the input rows and drop
+    # fields such as prompt_id. Detected up front, before the --task asr
+    # diversion and any model load, so every task is refused the same way
+    # and nothing is loaded for a run that can only fail; an independent
+    # --output keeps working.
+    from soup_cli.utils.paths import ensure_distinct_paths
+
+    try:
+        ensure_distinct_paths(
+            inputs=[("--input", input_file)],
+            outputs=[("--output", output_file)],
+        )
+    except ValueError as exc:
+        console.print(f"[red]{for_terminal(str(exc))}[/]")
+        raise typer.Exit(2) from exc
+
     # v0.71.32 — ASR (Whisper) transcription branch. Diverts before the chat
     # model-resolution path; _infer_asr owns its own Whisper load + output.
     if task == "asr":
@@ -272,6 +290,8 @@ def infer(
         console.print("[red]No prompts found in input file.[/]")
         console.print("[dim]Expected JSONL with {\"prompt\": \"...\"} or plain text lines.[/]")
         raise typer.Exit(1)
+
+    output_path = Path(output_file)
 
     if cuda_graphs is True:
         from soup_cli.utils.cuda_graphs import check_cuda_graphs_preflight
@@ -351,7 +371,6 @@ def infer(
         _warm_cuda_graphs(model_obj, tokenizer, prompts, max_tokens)
 
     # Run inference — stream results to disk as they are generated
-    output_path = Path(output_file)
     total_tokens = 0
     num_results = 0
     start_time = time.time()

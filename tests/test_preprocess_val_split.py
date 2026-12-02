@@ -282,7 +282,7 @@ class TestPreprocessPreservesTrainAndValSplits:
         from soup_cli.config.loader import load_config_from_string
 
         monkeypatch.chdir(tmp_path)
-        (tmp_path / "d.jsonl").write_text('{"text": "hello"}\n', encoding="utf-8")
+        (tmp_path / "d.json").write_text('[{"text": "hello"}]\n', encoding="utf-8")
         tok = _tokenizer()
         monkeypatch.setattr(
             transformers.AutoTokenizer, "from_pretrained", lambda *a, **k: tok
@@ -295,7 +295,7 @@ class TestPreprocessPreservesTrainAndValSplits:
             f"base: {_BASE}\n"
             "task: pretrain\n"
             "data:\n"
-            "  train: d.jsonl\n"
+            "  train: d.json\n"
             "  format: plaintext\n"
             "  max_length: 128\n"
             "  val_split: 0.2\n",
@@ -317,7 +317,7 @@ class TestPreprocessPreservesTrainAndValSplits:
             f"base: {_BASE}\n"
             "task: pretrain\n"
             "data:\n"
-            "  train: d.jsonl\n"
+            "  train: d.json\n"
             "  format: pre_tokenized\n"
             f"  tokenized_path: {cache_dir.relative_to(tmp_path).as_posix()}\n"
             "  max_length: 128\n"
