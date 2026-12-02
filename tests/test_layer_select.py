@@ -800,3 +800,83 @@ def test_cut_input_grads_keeps_reentrant_checkpointing():
         p.requires_grad_(False)
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
     assert cut_input_grads(model) == "kept: reentrant gradient checkpointing needs the input grads"
+
+
+def test_the_probes_refuse_an_empty_probe():
+    from soup_cli.utils.layer_select import adapter_params_by_layer, angular_scores, grad_scores
+
+    model = _model()
+    by_layer = adapter_params_by_layer(model)
+    with pytest.raises(ValueError) as caught:
+        grad_scores(model, by_layer, [], "cpu")
+    assert str(caught.value) == "training.lora_layers: the probe saw no batch"
+    with pytest.raises(ValueError) as caught:
+        angular_scores(model, by_layer, [], "cpu")
+    assert str(caught.value) == (
+        "training.lora_layers: the angular probe saw no tokens for an adapted layer"
+    )
+
+
+def test_a_probe_needs_an_indexable_dataset():
+    from soup_cli.utils.layer_select import probe_batches
+
+    with pytest.raises(ValueError) as caught:
+        next(probe_batches(iter([{"input_ids": [1]}]), list, rows=4, batch_size=2))
+    assert str(caught.value) == (
+        "training.lora_layers grad and angular require an indexable training dataset"
+    )
+    assert list(probe_batches([1, 2, 3, 4, 5], list, rows=3, batch_size=2)) == [[1, 2], [3]]
+
+
+@pytest.mark.parametrize("method", ["grad", "angular"])
+def test_a_scored_method_needs_probe_batches(method):
+    from soup_cli.utils.layer_select import LayerSelectPolicy, adapter_params_by_layer, choose
+
+    model = _model()
+    with pytest.raises(ValueError) as caught:
+        choose(
+            LayerSelectPolicy(method, k=2), model, adapter_params_by_layer(model), None,
+            "cpu", random.Random(0),
+        )
+    assert str(caught.value) == f"training.lora_layers.method={method!r} requires probe batches"
+
+
+def test_non_finite_scores_are_refused(monkeypatch):
+    from soup_cli.utils import layer_select
+
+    model = _model()
+    by_layer = layer_select.adapter_params_by_layer(model)
+    scores = dict.fromkeys(by_layer, 1.0)
+    scores[0] = float("nan")
+    monkeypatch.setattr(layer_select, "grad_scores", lambda *_args: scores)
+    with pytest.raises(ValueError) as caught:
+        layer_select.choose(
+            layer_select.LayerSelectPolicy("grad", k=2), model, by_layer, _batches(), "cpu",
+            random.Random(0),
+        )
+    assert str(caught.value) == "training.lora_layers: the probe produced non-finite scores"
+
+
+def test_an_adapter_outside_a_numbered_layer_is_not_a_layer():
+    import torch
+
+    from soup_cli.utils.layer_select import adapter_params_by_layer
+
+    model = _model()
+    model.register_parameter("lora_head_extra", torch.nn.Parameter(torch.ones(2)))
+    assert sorted(adapter_params_by_layer(model)) == list(range(N_LAYERS))
+
+
+def test_a_model_without_an_input_embedding_keeps_the_input_grads():
+    import torch
+
+    from soup_cli.utils.layer_select import cut_input_grads
+
+    assert cut_input_grads(torch.nn.Linear(2, 2)) == "kept: no input embedding"
+
+
+def test_an_unknown_module_attribute_is_an_attribute_error():
+    from soup_cli.utils import layer_select
+
+    with pytest.raises(AttributeError, match="has no attribute 'NoSuchCallback'"):
+        layer_select.NoSuchCallback  # noqa: B018
