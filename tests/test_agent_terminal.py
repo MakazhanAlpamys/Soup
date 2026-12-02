@@ -304,6 +304,41 @@ def test_eval_shows_an_unreadable_predictions_path_as_typed(name, sandbox):
     assert _not_shown(text)
 
 
+@pytest.mark.parametrize("sandbox", [[], ["--sandbox"]], ids=["heuristic", "sandbox"])
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param('{"tool": "unknownTool", "arguments": {}}\n'.encode("utf-16"), id="utf16"),
+        pytest.param(b'{"tool": "unknownTool", "arguments": {}}\n\xff\n', id="invalid-byte"),
+    ],
+)
+def test_eval_names_a_predictions_file_that_cannot_be_decoded(sandbox, payload):
+    name = f"preds [red]{_CONTROLS}.jsonl"
+    Path(name).write_bytes(payload)
+
+    result = _eval(*sandbox, predictions=name)
+
+    assert result.exit_code == 1
+    assert not isinstance(result.exception, UnicodeDecodeError)
+    text = _plain(result)
+    assert (
+        "Predictions read failed: cannot read 'preds [red].jsonl' as UTF-8. "
+        "Save it as UTF-8 and retry."
+    ) in text
+    assert _not_shown(text)
+
+
+def test_eval_accepts_utf8_bom_predictions_file():
+    Path("preds-bom.jsonl").write_bytes(
+        '{"tool": "listItems", "arguments": {}}\n'.encode("utf-8-sig")
+    )
+
+    result = _eval(predictions="preds-bom.jsonl")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "Predictions: 1" in _plain(result)
+
+
 # --- styles and layout -----------------------------------------------------
 
 

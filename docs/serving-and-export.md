@@ -949,7 +949,9 @@ instead, add `--sweep-k 1,2,3,5,8` (at most 8 values). It times assisted generat
 reports the measured best k beside the modelled one. The numbers are a single greedy run, and
 `soup serve` samples at temperature 0.7 by default, so treat the best k as a starting point.
 
-*Note: For cross-tokenizer drafts, the measured acceptance rate is a strict lower bound. A token boundary merge between the prompt and the first generated token can cause the score to read up to `1/n_gen` lower than its true value, but it will never over-report.*
+For cross-tokenizer drafts, Soup credits complete target tokens covered by the matching prefix of
+each proposal round. A mismatch ends credit for that round. A target token whose alignment cannot
+be verified stays in the denominator and earns no credit.
 
 `distill` runs logit KD through the existing `task: distill` trainer and emits a **dense** model
 (a PEFT adapter directory cannot be loaded as an `assistant_model`). When draft and target share a
@@ -958,8 +960,13 @@ automatically routes through cross-tokenizer Universal Logit Distillation (`uld_
 A `soup shrink` output makes a good draft base: same tokenizer by construction.
 
 **Cross-tokenizer measurement.** When tokenizers differ, raw token IDs cannot be compared directly.
-`soup draft measure` automatically detects mismatched tokenizers and evaluates acceptance by aligning
-decoded character spans (`count_accepted_spans`). For both same-tokenizer and cross-tokenizer pairs,
+`soup draft measure` checks the draft's decoded continuation from the verified target prefix.
+After a mismatch, later tokens can earn credit when proposed again from the corrected prefix.
+JSON reports identify the method in `scoring_method` (`cross_tokenizer_prefix_v1` or
+`shared_token_ids_v1`). Older reports without this field retain their recorded values.
+An older cross-tokenizer score can be higher than a rerun. To update a CI baseline, rerun
+the same model and tokenizer revisions with the same prompts and generation settings.
+For both same-tokenizer and cross-tokenizer pairs,
 target generation neutralizes only `repetition_penalty` with `repetition_penalty=1.0` (Refs #345) so that draft proposals
 and target continuations are evaluated under consistent argmax rules; other generation processors
 (`no_repeat_ngram_size`, `encoder_repetition_penalty`, `min_new_tokens`, `bad_words_ids`, `suppress_tokens`,

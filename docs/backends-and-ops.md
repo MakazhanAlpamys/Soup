@@ -1403,6 +1403,10 @@ Every arm builds the trainer `soup train` builds for the config's `task` and
 `backend`, so an arm on a `task: distill` config distills, and an arm on
 `backend: mlx` uses the MLX wrapper.
 
+Use only one spelling per parameter in `--param` or a standalone sweep file.
+For example, supplying both `lr` and `training.lr` is refused before the grid
+is shown or training starts. Use either spelling on its own.
+
 The summary ranks the arms by their last validation loss when every ranked arm
 recorded one (`data.val_split` above 0, the default 0.1). It ranks by final training
 loss, as before, in two cases. One is when any ranked arm has no validation loss, or its
