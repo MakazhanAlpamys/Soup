@@ -8,6 +8,7 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import json
 import os
 import re
@@ -198,6 +199,35 @@ class TestCardCli:
         card = (tmp_path / "CARD.md").read_text(encoding="utf-8")
         assert "phi-model" in card
         assert "Qwen/Qwen2.5-7B-Instruct" in card
+
+    @pytest.mark.parametrize(
+        "base_model",
+        ["models/Research (v2) [CPU]", "models/Research 🧪", "org/base"],
+    )
+    def test_adapter_usage_keeps_the_registered_base_model(self, tmp_path, monkeypatch, base_model):
+        from soup_cli.cli import app
+        from soup_cli.registry.store import RegistryStore
+
+        db = tmp_path / "reg.db"
+        monkeypatch.setenv("SOUP_REGISTRY_DB_PATH", str(db))
+        monkeypatch.chdir(tmp_path)
+        with RegistryStore(db_path=db) as store:
+            eid = store.push(
+                name="my-adapter",
+                tag="v1",
+                base_model=base_model,
+                task="sft",
+                run_id=None,
+                config={"training": {"lora": {"r": 4}}},
+            )
+
+        result = runner.invoke(app, ["card", eid, "-o", "CARD.md"])
+
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        card = (tmp_path / "CARD.md").read_text(encoding="utf-8")
+        snippet = card.split("```python\n", 1)[1].split("\n```", 1)[0]
+        base_assignment = next(line for line in snippet.splitlines() if line.startswith("base = "))
+        assert ast.literal_eval(base_assignment.removeprefix("base = ")) == base_model
 
     def test_card_with_lineage_and_artifact(self, tmp_path, monkeypatch):
         from soup_cli.cli import app
