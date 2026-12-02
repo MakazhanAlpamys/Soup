@@ -465,6 +465,31 @@ class TestRunExportCheck:
             )
 
 
+class TestMarkdownRendering:
+    def test_multiline_prompts_keep_one_physical_row_each(self, tmp_path):
+        p_file = tmp_path / "prompts.jsonl"
+        p_file.write_text(
+            json.dumps({"messages": [
+                {"role": "system", "content": "Setup"},
+                {"role": "user", "content": "Question | example"},
+            ]}) + "\n" + json.dumps({"prompt": "Next\r\nrow"}) + "\n",
+            encoding="utf-8",
+        )
+        prompts = load_prompts_file(str(p_file))
+        result = run_export_check(
+            base_gen=lambda _: "before",
+            ref_gen=lambda _: "reference",
+            exported_gen=lambda _: "reference",
+            prompts=prompts,
+        )
+
+        rows = render(result, fmt="markdown").splitlines()[2:4]
+        assert len(rows) == 2 and all(row.startswith("| ") and row.endswith(" |") for row in rows)
+        assert rows[0].startswith(r"| Setup\n\nQuestion \| example | ")
+        assert rows[1].startswith(r"| Next\r\nrow | ")
+        assert [row.prompt for row in result.rows] == prompts
+
+
 class TestJSONTerminalSafety:
     def test_json_render_sanitizes_prompt_and_outputs_without_mutating_result(self):
         prompt = "[bold]probe\x1b]"

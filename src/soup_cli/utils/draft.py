@@ -15,10 +15,9 @@ Two halves, deliberately separated:
 **Acceptance rate.** ``transformers`` does not expose accepted-token counts
 from assisted generation, so we measure the metric the speculative-decoding
 literature reports (Medusa / EAGLE): *teacher-forced argmax agreement*. The
-target greedy-generates a continuation; the draft forwards ONCE over that
-sequence; alpha = the fraction of generated positions where the draft's argmax
-equals the token the target actually produced. It is exact, deterministic and
-cheap. It is NOT a wall-clock speedup prediction — a sampling-based
+target greedy-generates a continuation. Shared tokenizers compare IDs in one draft
+forward. Cross-tokenizer rounds compare text at the prefix where it was proposed
+and can require additional draft forwards. The rate is not a speedup prediction — a sampling-based
 speculative run also depends on the rejection-resample cascade.
 """
 
@@ -30,9 +29,11 @@ import os
 import tempfile
 import threading
 import time
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from itertools import accumulate
 from pathlib import Path
 from typing import TYPE_CHECKING, Optional, Sequence
 
@@ -97,52 +98,37 @@ def count_accepted(draft_argmax: Sequence[int], target_ids: Sequence[int]) -> in
     )
 
 
+def _count_round(
+    proposals: Iterable[str], text: str, boundaries: Sequence[int | None], index: int
+) -> int:
+    """Count complete target tokens from this origin, stopping at the first unverified span."""
+    pos = boundaries[index]
+    if pos is None or index + 1 == len(boundaries):
+        return 0
+    accepted = 0
+    for piece in proposals:
+        for char in piece:
+            end = boundaries[index + accepted + 1]
+            if end is None or end <= pos or char == "\ufffd" or text[pos] != char:
+                return accepted
+            pos += 1
+            if pos == end:
+                accepted += 1
+                if index + accepted + 1 == len(boundaries):
+                    return accepted
+    return accepted
+
+
 def count_accepted_spans(
     draft_pieces: Sequence[str], target_pieces: Sequence[str]
 ) -> int:
-    """Number of target token positions accepted by draft proposals across tokenizers.
+    """Count complete target tokens covered by a single proposal from the same prefix.
 
-    Unlike :func:`count_accepted` which requires identical token IDs and identical
-    tokenization boundaries, this operates on decoded text pieces. It aligns the
-    character spans of the draft's proposed tokens against the target's tokens using
-    exact span overlap when text matches, or :class:`difflib.SequenceMatcher` when
-    decoded texts differ.
-
-    A target token position is accepted if its full character span in the target
-    sequence is matched by the draft's proposals.
+    The pieces must already be decoded in context. After a mismatch, further credit
+    requires a new proposal from the corrected target prefix.
     """
-    import difflib
-
-    from soup_cli.utils.uld import _MAX_ALIGN_CHARS, _char_spans
-
-    if not target_pieces:
-        return 0
-    if not draft_pieces:
-        return 0
-
-    d_text, d_spans = _char_spans(draft_pieces)
-    t_text, t_spans = _char_spans(target_pieces)
-
-    if d_text == t_text:
-        return len(target_pieces)
-
-    d_text = d_text[:_MAX_ALIGN_CHARS]
-    t_text = t_text[:_MAX_ALIGN_CHARS]
-
-    matcher = difflib.SequenceMatcher(None, d_text, t_text, autojunk=False)
-    matching_blocks = [b for b in matcher.get_matching_blocks() if b[2] > 0]
-    if not matching_blocks:
-        return 0
-
-    accepted = 0
-    for s, e in t_spans:
-        if s == e:
-            if any(t_start <= s <= t_start + size for _, t_start, size in matching_blocks):
-                accepted += 1
-        else:
-            if any(t_start <= s and e <= t_start + size for _, t_start, size in matching_blocks):
-                accepted += 1
-    return accepted
+    boundaries = list(accumulate(map(len, target_pieces), initial=0))
+    return _count_round(draft_pieces, "".join(target_pieces), boundaries, 0)
 
 
 def compute_acceptance(
@@ -394,6 +380,8 @@ class AcceptanceReport:
     #: ``--sweep-k``: one ``{"k", "tok_s_assisted", "speedup", "status"}`` per k.
     k_sweep: Optional[tuple] = None
     measured_best_k: Optional[int] = None
+    # Absent in legacy JSON, whose aggregates cannot be rescored.
+    scoring_method: Optional[str] = None
 
 
 def draft_report_to_dict(report: AcceptanceReport) -> dict:
@@ -682,6 +670,147 @@ def lookup_draft(target: str) -> Optional[str]:
 # ---------------------------------------------------------------------------
 # Measurement (torch-lazy)
 # ---------------------------------------------------------------------------
+def _decode_ids(tokenizer, ids: list[int]) -> str:
+    # Cleanup can rewrite a space in a previously decoded prefix when punctuation arrives.
+    return tokenizer.decode(ids, skip_special_tokens=False, clean_up_tokenization_spaces=False)
+
+
+def _draft_pieces(
+    model, tokenizer, ids: list[int], visible: str, reference: list[int],
+    predictions: list[int], device, stop_ids,
+) -> Iterator[str]:
+    """Yield new text from the draft's own greedy continuation of exactly these IDs."""
+    import torch
+
+    on_reference = ids == reference[:len(ids)]
+    incomplete = 0
+    while ids:
+        pos = len(ids)
+        if on_reference and pos <= len(predictions):
+            proposed = predictions[pos - 1]
+        else:
+            with torch.no_grad():
+                inputs = torch.tensor([ids], device=device)
+                proposed = model(input_ids=inputs).logits[0, -1].argmax().item()
+        ids.append(proposed)
+        on_reference = on_reference and pos < len(reference) and proposed == reference[pos]
+        decoded = _decode_ids(tokenizer, ids)
+        if not decoded.startswith(visible):
+            return
+        suffix = decoded[len(visible):]
+        stable, replacement, tail = suffix.partition("\ufffd")
+        if stable:
+            yield stable
+            visible += stable
+        # A UTF-8 character can span four single-byte proposals. Only defer a
+        # trailing replacement while more bytes could still complete that character.
+        if stable or not replacement:
+            incomplete = 0
+        if replacement:
+            incomplete += 1
+        if proposed in stop_ids or not suffix or tail or incomplete >= 4:
+            return
+
+
+def _target_boundaries(tokenizer, full_ids, prompt_len, target_prompt, full_text):
+    """Map verified character boundaries back to the number of generated target IDs."""
+    ends: list[int | None] = [0]
+    token_counts = [0]
+    incomplete = 0
+    for i in range(prompt_len + 1, len(full_ids) + 1):
+        prefix = _decode_ids(tokenizer, full_ids[:i])
+        end = None
+        if (
+            prefix.startswith(target_prompt)
+            and full_text.startswith(prefix)
+            and "\ufffd" not in prefix[len(target_prompt):]
+        ):
+            end = len(prefix) - len(target_prompt)
+            # Decode the IDs the target actually emitted. Its encoder may prefer a
+            # single merged token for the same text when retokenizing.
+            if incomplete:
+                start = ends[-incomplete - 1]
+                group = _decode_ids(tokenizer, full_ids[i - incomplete - 1 : i])
+                if start is not None and group and group == prefix[len(target_prompt) + start:]:
+                    del ends[-incomplete:]
+                    del token_counts[-incomplete:]
+            incomplete = 0
+        elif prefix.endswith("\ufffd") and full_text.startswith(prefix[:-1]):
+            incomplete += 1
+        else:
+            incomplete = 0
+        ends.append(end)
+        token_counts.append(i - prompt_len)
+    return ends, token_counts
+
+
+def _cross_tokenizer_accepted(model, tokenizer, draft_tokenizer, prompt, full_ids, prompt_len):
+    """Score draft rounds anchored at decoded target prefixes, in target-token units."""
+    import torch
+
+    target_prompt = _decode_ids(tokenizer, full_ids[:prompt_len])
+    full_text = _decode_ids(tokenizer, full_ids)
+    if not full_text.startswith(target_prompt):
+        return 0
+    text = full_text[len(target_prompt):]
+    ends, token_counts = _target_boundaries(
+        tokenizer, full_ids, prompt_len, target_prompt, full_text
+    )
+
+    device = next(model.parameters()).device
+    eos = getattr(
+        getattr(model, "generation_config", None), "eos_token_id", draft_tokenizer.eos_token_id
+    )
+    stop_ids = (eos,) if isinstance(eos, int) else (eos or ())
+    reference_ids = draft_tokenizer(prompt + text, return_tensors="pt")["input_ids"].to(device)
+    reference = reference_ids[0].tolist()
+    predictions = []
+    if reference:
+        # A causal forward supplies all next-token predictions on the reference path.
+        # Reuse a row only while the actual draft prefix has those exact IDs.
+        with torch.no_grad():
+            predictions = model(input_ids=reference_ids).logits[0].argmax(dim=-1).tolist()
+    encoded_prompt = draft_tokenizer(prompt, return_tensors="pt", return_special_tokens_mask=True)
+    prompt_ids = encoded_prompt["input_ids"][0].tolist()
+    special_mask = encoded_prompt.get("special_tokens_mask")
+    trailing_special = bool(prompt_ids and special_mask is not None and special_mask[0, -1])
+    if trailing_special:
+        prompt_body = draft_tokenizer.encode(prompt, add_special_tokens=False)
+    draft_prompt = _decode_ids(draft_tokenizer, prompt_ids)
+    accepted = 0
+    i = 0
+    while i < len(ends) - 1:
+        start = ends[i]
+        if start is not None and ends[i + 1] is not None and ends[i + 1] > start:
+            origin = prompt + text[:start]
+            visible = draft_prompt + text[:start]
+            if not i:
+                ids = prompt_ids.copy()
+            elif trailing_special:
+                # Peel off the prompt body before restoring the prepared prompt IDs.
+                # Encoding a suffix in isolation can insert a synthetic leading space.
+                joint = draft_tokenizer.encode(origin, add_special_tokens=False)
+                if joint[:len(prompt_body)] == prompt_body:
+                    continuation = joint[len(prompt_body):]
+                else:
+                    # A merge straddled the old prompt boundary. Accept this
+                    # alternative only if the full decoded origin below still agrees.
+                    continuation = draft_tokenizer.encode(text[:start], add_special_tokens=False)
+                ids = prompt_ids + continuation
+            else:
+                ids = draft_tokenizer(origin, return_tensors="pt")["input_ids"][0].tolist()
+            if ids and _decode_ids(draft_tokenizer, ids) == visible:
+                pieces = _draft_pieces(
+                    model, draft_tokenizer, ids, visible, reference, predictions, device, stop_ids
+                )
+                matched = _count_round(pieces, text, ends, i)
+                accepted += token_counts[i + matched] - token_counts[i]
+                i += matched
+        # The target supplies the first unverified token before the next proposal.
+        i += 1
+    return accepted
+
+
 def measure_acceptance(
     target_model: "PreTrainedModel",
     draft_model: "PreTrainedModel",
@@ -693,20 +822,12 @@ def measure_acceptance(
 ) -> tuple[int, int]:
     """Teacher-forced acceptance of ``draft_model`` against ``target_model``.
 
-    For each prompt the target greedy-generates a continuation; the draft then
-    forwards ONCE over the full sequence. Causal-LM alignment: ``logits[i]``
-    predicts token ``i + 1``, so the draft's prediction for generated position
-    ``p`` is read from ``logits[p - 1]``.
-
-    When ``draft_tokenizer`` is provided and differs from ``tokenizer``, acceptance
-    is measured using decoded character span alignment (:func:`count_accepted_spans`),
-    allowing speculative evaluation across different vocabularies and tokenization
-    boundaries.
-
-    Note: Cross-tokenizer acceptance is a **lower bound**. A boundary merge (where
-    the draft tokenizer merges the last prompt character with the first generated
-    character) drops the straddling token, shortening the score by up to ``1/n_gen``.
-    The bias is always downward.
+    The target greedily generates a continuation. With a shared tokenizer a single
+    causal draft forward compares next-token argmaxes at the same positions. With
+    different tokenizers, each proposal round starts at a verified target prefix.
+    Only complete target tokens covered before its first mismatch earn credit.
+    Each generated target ID contributes to the denominator, even when its text
+    cannot be aligned. A fresh round may earn credit after a target correction.
 
     Returns ``(accepted, total)`` summed over prompts.
     """
@@ -758,40 +879,12 @@ def measure_acceptance(
             # The pure kernel does the comparison — one implementation, and the one
             # the off-by-one fixture pins.
             accepted += count_accepted(proposals, actual)
-            total += len(actual)
         else:
             assert draft_tokenizer is not None
-            target_pieces = [
-                tokenizer.decode([tid], skip_special_tokens=False) for tid in actual
-            ]
-
-            prompt_draft_enc = draft_tokenizer(prompt, return_tensors="pt")
-            draft_prompt_len = int(prompt_draft_enc["input_ids"].shape[1])
-
-            full_ids_list = full_ids[0].cpu().tolist()
-            full_text = tokenizer.decode(full_ids_list, skip_special_tokens=False)
-            draft_full_enc = draft_tokenizer(full_text, return_tensors="pt")
-            draft_full_ids = draft_full_enc["input_ids"].to(draft_device)
-
-            if draft_full_ids.shape[1] <= draft_prompt_len:
-                continue
-
-            total += len(target_pieces)
-
-            with torch.no_grad():
-                draft_logits = draft_model(input_ids=draft_full_ids).logits
-
-            draft_proposal_logits = draft_logits[
-                0, draft_prompt_len - 1 : draft_full_ids.shape[1] - 1, :
-            ]
-            draft_proposals = draft_proposal_logits.argmax(dim=-1).cpu().tolist()
-
-            draft_pieces = [
-                draft_tokenizer.decode([did], skip_special_tokens=False)
-                for did in draft_proposals
-            ]
-
-            accepted += count_accepted_spans(draft_pieces, target_pieces)
+            accepted += _cross_tokenizer_accepted(
+                draft_model, tokenizer, draft_tokenizer, prompt, full_ids[0].tolist(), prompt_len
+            )
+        total += len(actual)
 
     return accepted, total
 
