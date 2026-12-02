@@ -176,9 +176,9 @@ def test_an_absent_key_is_not_reviewed():
 
 
 def test_the_mlx_and_unsloth_modality_fallback_counts_as_reviewed(monkeypatch):
-    monkeypatch.delitem(REGISTRY, ("sft", "mlx", "vision"))
-    assert is_reviewed("sft", "mlx", "vision")
-    assert unsupported_for("sft", "mlx", "vision") is REGISTRY[("sft", "mlx", "text")]
+    monkeypatch.delitem(REGISTRY, ("sft", "mlx", "audio"))
+    assert is_reviewed("sft", "mlx", "audio")
+    assert unsupported_for("sft", "mlx", "audio") is REGISTRY[("sft", "mlx", "text")]
     assert is_reviewed("sft", "unsloth", "audio")
     assert not is_reviewed("sft", "transformers", "audio_out")
 

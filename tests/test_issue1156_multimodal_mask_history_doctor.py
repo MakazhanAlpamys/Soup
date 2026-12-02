@@ -203,7 +203,7 @@ def test_doctor_config_prints_all_clear_when_no_unread_flags_set(
 def test_mlx_reports_unread_flags_regardless_of_modality(
     temp_config_file, capsys, monkeypatch
 ):
-    """MLX has no multimodal vision collator and ignores modality; unread flags must be reported."""
+    """MLX has no multimodal audio collator and ignores modality; unread flags must be reported."""
     from rich.console import Console
 
     import soup_cli.commands.doctor as doctor_module
@@ -214,7 +214,7 @@ def test_mlx_reports_unread_flags_regardless_of_modality(
         base: meta-llama/Llama-3.1-8B-Instruct
         task: sft
         backend: mlx
-        modality: vision
+        modality: audio
         training:
           use_galore: true
         data:
@@ -223,9 +223,9 @@ def test_mlx_reports_unread_flags_regardless_of_modality(
 
     doctor(nccl=False, disk=False, config=cfg_path)
     out = strip_ansi(capsys.readouterr().out)
-    assert "Config check - task=sft backend=mlx modality=vision" in out
+    assert "Config check - task=sft backend=mlx modality=audio" in out
     assert "training.use_galore" in out
     assert (
-        "1 setting(s) switched on here are not read on backend=mlx (modality=vision)"
+        "1 setting(s) switched on here are not read on backend=mlx (modality=audio)"
         in out
     )

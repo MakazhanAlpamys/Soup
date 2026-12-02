@@ -11382,6 +11382,16 @@ class SoupConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _validate_mlx_sft_vision_modality(self) -> "SoupConfig":
+        """#1982 - refuse ``backend: mlx`` with ``task: sft`` and ``modality: vision``.
+
+        Placed after feature-specific validators so their field-level diagnostics
+        stay intact, while staying ahead of ``_validate_unsloth_has_a_setup``.
+        """
+        refuse_mlx_sft_vision_modality(self.backend, self.task, self.modality)
+        return self
+
+    @model_validator(mode="after")
     def _validate_unsloth_has_a_setup(self) -> "SoupConfig":
         """#1357 — ``backend: unsloth`` on a task outside
         :data:`UNSLOTH_SETUP_TASKS` was accepted and never applied: that trainer
@@ -11394,6 +11404,23 @@ class SoupConfig(BaseModel):
             f"backend='unsloth' is not applied by task={self.task!r}: that trainer has "
             "no unsloth setup and would train on plain transformers. Use backend: "
             f"transformers{_unsloth_flag_clause(self.training)}."
+        )
+
+
+def refuse_mlx_sft_vision_modality(
+    backend: str | None, task: str | None, modality: str | None
+) -> None:
+    """Refuse ``backend: mlx`` with ``task: sft`` and ``modality: vision`` (#1982).
+
+    Shared between ``SoupConfig`` load validation and ``resolve_trainer`` so
+    callers that bypass YAML validation receive the same named refusal until
+    native MLX vision training lands.
+    """
+    if backend == "mlx" and task == "sft" and modality == "vision":
+        raise ValueError(
+            "backend='mlx' with task='sft' and modality='vision' is not supported yet: "
+            "native MLX vision training has not landed, and the MLX SFT trainer runs "
+            "text-only rows. Use backend: transformers for image training."
         )
 
 
