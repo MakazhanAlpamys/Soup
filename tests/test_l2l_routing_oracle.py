@@ -421,3 +421,92 @@ def test_a_gate_forward_removed_meanwhile_does_not_stop_the_close(router):
     del gate.forward
     oracle.close()
     assert oracle.report()["closed"] and "forward" not in gate.__dict__
+
+
+def test_the_launch_check_refuses_the_oracle_without_mbr():
+    from soup_cli.utils.l2l_recipe import validate_l2l_options
+
+    options = SimpleNamespace(
+        l2l_routing_oracle=True, l2l_route_preserving_mbr=False, l2l_activation_codec="none",
+        l2l_auto_k=False,
+    )
+    with pytest.raises(ValueError) as caught:
+        validate_l2l_options(options)
+    assert str(caught.value) == (
+        "training.l2l_routing_oracle requires training.l2l_route_preserving_mbr=true"
+    )
+    options.l2l_route_preserving_mbr = True
+    validate_l2l_options(options)
+
+
+@pytest.mark.parametrize(("arch", "refused"), [("llama", True), ("deepseek_v3", False)])
+def test_the_launch_check_refuses_the_oracle_off_deepseek(arch, refused):
+    from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+    config = SimpleNamespace(model_type=arch)
+
+    def check():
+        refuse_unsupported_l2l(
+            config, n_gpu=1, routing_oracle=True, expert_layout="per_expert"
+        )
+
+    if not refused:
+        check()
+        return
+    with pytest.raises(ValueError) as caught:
+        check()
+    assert str(caught.value) == (
+        "training.l2l_routing_oracle requires model_type='deepseek_v3'; got 'llama'."
+    )
+
+
+def test_the_step_refuses_an_object_that_is_not_the_oracle(window):
+    _model, stepper, batches, calls = window
+    with pytest.raises(ValueError) as caught:
+        stepper.run(
+            batches, None, calls=calls, routing_oracle=object(), route_preserving_mbr=True
+        )
+    assert str(caught.value) == "routing_oracle must be a DeepseekRoutingOracle"
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"route_preserving_mbr": False}, "routing_oracle requires route_preserving_mbr=True"),
+        (
+            {"activation_codec": "fp8_e4m3"},
+            "routing_oracle requires uncompressed L2L activations",
+        ),
+        (
+            {"memory_plan": SimpleNamespace(codec="none", routing_oracle_bytes=0)},
+            "L2L routing_oracle differs from the resolved memory plan",
+        ),
+    ],
+)
+def test_the_window_state_refuses_an_oracle_it_cannot_serve(options, message):
+    import torch
+
+    from soup_cli.trainer.l2l_trainer import L2LState
+
+    settings = {
+        "runtime": SimpleNamespace(expert_pool=None), "dtype": torch.float32,
+        "routing_oracle": True, "route_preserving_mbr": True,
+        "host_budget": HostMemoryBudget(10**6), **options,
+    }
+    with pytest.raises(ValueError) as caught:
+        L2LState(**settings)
+    assert str(caught.value) == message
+
+
+def test_a_plan_with_oracle_bytes_needs_the_oracle():
+    import torch
+
+    from soup_cli.trainer.l2l_trainer import L2LState
+
+    with pytest.raises(ValueError) as caught:
+        L2LState(
+            runtime=SimpleNamespace(expert_pool=None), dtype=torch.float32,
+            memory_plan=SimpleNamespace(codec="none", routing_oracle_bytes=64),
+            host_budget=HostMemoryBudget(10**6),
+        )
+    assert str(caught.value) == "L2L routing_oracle differs from the resolved memory plan"
