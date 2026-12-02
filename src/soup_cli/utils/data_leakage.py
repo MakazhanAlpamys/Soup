@@ -7,7 +7,7 @@ from typing import Any
 
 from soup_cli.utils.row_text import extract_row_text
 
-_ASSISTANT = frozenset({"assistant", "gpt", "chatgpt", "bot", "model"})
+_ASSISTANT = frozenset({"assistant", "ai", "gpt", "chatgpt", "bot", "model"})
 
 
 NEAR_MAX_ROWS = 10_000
@@ -129,8 +129,10 @@ class _NearIndex:
 def _without_response(messages: object) -> list:
     if not isinstance(messages, list) or any(not isinstance(x, Mapping) for x in messages):
         raise ValueError("conversation must be a list of message objects")
-    if messages and (messages[-1].get("role") or messages[-1].get("from")) in _ASSISTANT:
-        return messages[:-1]
+    if messages:
+        role = messages[-1].get("role") or messages[-1].get("from")
+        if isinstance(role, str) and role.strip().lower() in _ASSISTANT:
+            return messages[:-1]
     return messages
 
 

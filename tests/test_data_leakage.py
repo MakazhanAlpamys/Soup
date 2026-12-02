@@ -80,6 +80,104 @@ def test_supported_prompt_formats(row):
     assert _check([row], [{"prompt": "q"}])["overlap_eval_rows"] == 1
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "Assistant", "content": "answer"},
+            ]
+        },
+        {"conversations": [{"from": "human", "value": "q"}, {"from": "AI", "value": "answer"}]},
+        {"conversations": [{"from": "human", "value": "q"}, {"from": "ai", "value": "answer"}]},
+        {"conversations": [{"from": "human", "value": "q"}, {"from": "GPT", "value": "answer"}]},
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": " Model ", "content": "answer"},
+            ]
+        },
+        {
+            "chosen": [
+                {"role": "user", "content": "q"},
+                {"role": "Assistant", "content": "A"},
+            ],
+            "rejected": [
+                {"role": "user", "content": "q"},
+                {"from": "AI", "value": "B"},
+            ],
+        },
+    ],
+)
+def test_final_assistant_role_matching_is_case_insensitive_and_includes_ai(row):
+    assert _check([row], [{"prompt": "q"}])["overlap_eval_rows"] == 1
+    assert _check([row], [{"prompt": "Q"}])["overlap_eval_rows"] == 0
+
+
+def test_case_insensitive_role_drops_only_final_turn_and_ignores_non_string_roles():
+    def chat(history, response):
+        return {
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "Assistant", "content": history},
+                {"role": "user", "content": "last"},
+                {"role": "AI", "content": response},
+            ]
+        }
+
+    assert (
+        _check([chat("context A", "one")], [chat("context B", "one")])["overlap_eval_rows"] == 0
+    )
+    assert (
+        _check([chat("context A", "one")], [chat("context A", "two")])["overlap_eval_rows"] == 1
+    )
+    non_string_role = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": ["assistant"], "content": "kept"},
+        ]
+    }
+    assert _check([non_string_role], [{"prompt": "q"}])["overlap_eval_rows"] == 0
+
+
+@pytest.mark.parametrize(
+    "train_row",
+    [
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "Assistant", "content": "train answer"},
+            ]
+        },
+        {
+            "conversations": [
+                {"from": "human", "value": "q"},
+                {"from": "AI", "value": "train answer"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "train answer"},
+            ]
+        },
+    ],
+)
+def test_cli_reports_overlap_for_capitalized_assistant_and_ai_roles(
+    tmp_path, monkeypatch, train_row
+):
+    result = _cli(
+        tmp_path,
+        monkeypatch,
+        [train_row],
+        [{"prompt": "q", "response": "eval answer"}],
+        "--json",
+    )
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.stdout)["overlap_eval_rows"] == 1
+
+
 def test_multiturn_history_is_part_of_the_prompt():
     def chat(history, response):
         return {
