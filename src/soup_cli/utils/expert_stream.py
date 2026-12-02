@@ -1277,6 +1277,17 @@ def _build_streamed_experts_class():
             "cache_enabled": torch.is_autocast_cache_enabled(),
         }
 
+    def weighted_expert_vjp(
+        hidden: Any, weights: Any, grad_out: Any, gate_up: Any, down: Any, owner: Any,
+        act_fn: Any, autocast_kwargs: Dict[str, Any], *, need_hidden: bool, need_weights: bool,
+    ) -> Tuple[Any, ...]:
+        local_hidden = hidden.detach().requires_grad_(need_hidden)
+        local_weights = weights.detach().requires_grad_(need_weights)
+        with torch.enable_grad(), torch.autocast(hidden.device.type, **autocast_kwargs):
+            result = weighted_mlp(local_hidden, local_weights, gate_up, down, owner, act_fn)
+        wanted = [tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad]
+        return torch.autograd.grad(result, wanted, grad_out.to(result.dtype))
+
     class _ExpertMLP(torch.autograd.Function):
         @staticmethod
         def forward(ctx, hidden, owner, expert):  # noqa: D401 - autograd API
@@ -1456,16 +1467,11 @@ def _build_streamed_experts_class():
                         need_hidden=need_hidden, need_routing=need_weights,
                     )
                     return tuple(value for value in pair if value is not None)
-                local_hidden = rows.detach().requires_grad_(need_hidden)
-                local_weights = routing.detach().requires_grad_(need_weights)
-                with torch.enable_grad(), torch.autocast(ctx.device_type, **ctx.autocast_kwargs):
-                    result = weighted_mlp(
-                        local_hidden, local_weights, gate_up, down, ctx.owner, ctx.act_fn
-                    )
-                wanted = [
-                    tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad
-                ]
-                return torch.autograd.grad(result, wanted, grad)
+                return weighted_expert_vjp(
+                    rows, routing, grad, gate_up, down, ctx.owner, ctx.act_fn,
+                    ctx.autocast_kwargs,
+                    need_hidden=need_hidden, need_weights=need_weights,
+                )
 
             with ctx.owner.pool.lease(
                 ctx.owner.reader, ctx.expert, phase="backward_dX", layer_idx=ctx.owner.layer_idx
@@ -1486,6 +1492,9 @@ def _build_streamed_experts_class():
             grad_hidden = grads[0] if need_hidden else None
             grad_weights = grads[-1] if need_weights else None
             return grad_hidden, grad_weights, None, None, None, None, None, None, None
+
+    native_weighted_forward = PooledWeightedExpert.forward
+    native_weighted_backward = PooledWeightedExpert.backward
 
     class StreamedExperts(nn.Module):
         """Drop-in for a transformers experts module; reads each expert on use.
@@ -1565,6 +1574,71 @@ def _build_streamed_experts_class():
             # Inside a two-read checkpoint recompute no expert is read.
             scope = _active_scope() if self.two_reads else None
             return scope is not None and scope.replay and not self.materialize_recompute
+
+        def validate_decoupled_backward(self) -> None:
+            if getattr(self, "expert_gemm", "native") != "native":
+                raise ValueError("mbr_decoupled_subwindow requires native expert GEMM")
+            if getattr(self.pool, "group_compute", None) is not None:
+                raise ValueError("mbr_decoupled_subwindow does not support grouped expert compute")
+            if PooledWeightedExpert.forward is not native_weighted_forward:
+                raise ValueError(
+                    "mbr_decoupled_subwindow requires the native pooled expert forward"
+                )
+            if PooledWeightedExpert.backward is not native_weighted_backward:
+                raise ValueError(
+                    "mbr_decoupled_subwindow requires the native pooled expert backward"
+                )
+
+        def backward_from_inputs(
+            self, hidden: Any, ids: Any, weights: Any, grad_output: Any, *,
+            group_sizes: Sequence[int], autocast_kwargs: Dict[str, Any],
+        ) -> Tuple[Any, Any, int]:
+            """Differentiate detached routed inputs with one lease per hit expert.
+
+            Reuse the pooled expert node's VJP on one micro-batch segment at a time.
+            Reverse expert order matches the normal autograd accumulation order.
+            """
+            self.validate_decoupled_backward()
+            if self.pool is None or not self.two_reads:
+                raise ValueError("decoupled expert backward requires a two-read expert buffer pool")
+            if any(tensor.requires_grad for tensor in (hidden, weights, grad_output)):
+                raise ValueError("decoupled expert backward requires detached inputs")
+            if grad_output.shape != hidden.shape:
+                raise ValueError("expert backward grad_output shape must match hidden states")
+            if not group_sizes or sum(group_sizes) != len(hidden) or min(group_sizes) < 0:
+                raise ValueError("expert backward group sizes must cover the hidden states")
+            if not self._forward_lock.acquire(blocking=False):
+                raise RuntimeError("expert forward is already active")
+            try:
+                self._validate_pooled_routing(hidden, ids, weights, differentiable=True)
+                expert_mask = functional.one_hot(ids, num_classes=self.num_experts).permute(2, 1, 0)
+                routes = list(self._routes(expert_mask))
+                del expert_mask
+                boundaries = (
+                    ids.new_tensor(group_sizes).cumsum(0)[:-1] if len(group_sizes) > 1 else None
+                )
+                grad_hidden = torch.zeros_like(hidden)
+                grad_weights = torch.zeros_like(weights)
+                with torch.no_grad(), torch.autocast(hidden.device.type, enabled=False):
+                    for expert, slots, tokens in reversed(routes):
+                        tokens, slots, segments = self._segment_route(
+                            tokens, slots, boundaries, group_sizes
+                        )
+                        sizes = segments if segments is not None else [tokens.numel()]
+                        with self.pool.lease(
+                            self.reader, expert, phase="backward_dX", layer_idx=self.layer_idx
+                        ) as (gate_up, down):
+                            for rows, positions in zip(tokens.split(sizes), slots.split(sizes)):
+                                d_hidden, d_weights = weighted_expert_vjp(
+                                    hidden[rows], weights[rows, positions, None], grad_output[rows],
+                                    gate_up, down, self, self.act_fn, autocast_kwargs,
+                                    need_hidden=True, need_weights=True,
+                                )
+                                grad_hidden.index_add_(0, rows, d_hidden)
+                                grad_weights[rows, positions] = d_weights.squeeze(-1)
+                return grad_hidden, grad_weights, len(routes)
+            finally:
+                self._forward_lock.release()
 
         def _segment_route(self, token_idx, top_k_pos, boundaries, group_sizes):
             if boundaries is not None:
@@ -1676,24 +1750,32 @@ def _build_streamed_experts_class():
                 final_hidden_states.index_add_(0, token_idx, current.to(final_hidden_states.dtype))
             return final_hidden_states
 
+        def _validate_pooled_routing(
+            self, hidden_states: Any, top_k_index: Any, top_k_weights: Any, *,
+            differentiable: bool,
+        ) -> None:
+            self.pool.validate_reader(self.reader)
+            _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
+            if differentiable:
+                _validate_training_activation(self.act_fn)
+            if top_k_index.shape[1] > self.num_experts:
+                raise ValueError("routing top-k exceeds the expert count")
+            if top_k_index.numel() and (
+                top_k_index.min().item() < 0 or top_k_index.max().item() >= self.num_experts
+            ):
+                raise ValueError("routing contains an expert outside the reader")
+
         def _forward_pooled(self, hidden_states, top_k_index, top_k_weights, group_sizes):
             if not self._forward_lock.acquire(blocking=False):
                 raise RuntimeError("expert forward is already active")
             try:
                 self.last_trace = []
-                self.pool.validate_reader(self.reader)
-                _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
                 differentiable = torch.is_grad_enabled() and (
                     hidden_states.requires_grad or top_k_weights.requires_grad
                 )
-                if differentiable:
-                    _validate_training_activation(self.act_fn)
-                if top_k_index.shape[1] > self.num_experts:
-                    raise ValueError("routing top-k exceeds the expert count")
-                if top_k_index.numel() and (
-                    top_k_index.min().item() < 0 or top_k_index.max().item() >= self.num_experts
-                ):
-                    raise ValueError("routing contains an expert outside the reader")
+                self._validate_pooled_routing(
+                    hidden_states, top_k_index, top_k_weights, differentiable=differentiable
+                )
                 compute = self.pool.group_compute
                 replay = self._replaying()
                 if compute is not None and not replay:
