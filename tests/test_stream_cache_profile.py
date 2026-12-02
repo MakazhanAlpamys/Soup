@@ -865,3 +865,67 @@ def test_an_unstable_runtime_has_no_identity(tmp_path, monkeypatch, case, messag
         stream_cache_profile._runtime_identity(owner, None, args, tmp_path, None)
     assert str(excinfo.value) == message
     assert asked == (["GPU-1234"] if case == "driver" else [])
+
+
+def test_a_ceiling_below_every_candidate_keeps_ordinary_streaming():
+    chosen = choose_cache(rows(), 1000, ram_mib=1, resident_limit="auto")
+    assert chosen is not None and chosen.ordinary
+
+
+@pytest.mark.parametrize(
+    ("raw", "deep"),
+    [
+        (b'"a"' + b"[" * 33, True),
+        (b'"\\""' + b"[" * 33, True),
+        (b'"\\\\"' + b"[" * 33, True),
+        (b"[" * 20 + b" " * 5 + b"[" * 13, True),
+        (b"[" * 20 + b"]" + b"[" * 13, False),
+        (b'"\\"' + b"[" * 40 + b'"', False),
+    ],
+    ids=["closed-string", "escaped-quote", "escaped-backslash", "spaces", "closed", "in-string"],
+)
+def test_the_nesting_scan_follows_strings_and_escapes(raw, deep):
+    from soup_cli.utils.stream_cache_profile import PROFILE_MAX_JSON_DEPTH, _json_nesting_exceeds
+
+    assert PROFILE_MAX_JSON_DEPTH == 32
+    assert _json_nesting_exceeds(raw, PROFILE_MAX_JSON_DEPTH) is deep
+
+
+def test_a_profile_path_that_leaves_its_parent_is_refused(tmp_path):
+    (tmp_path / "sub").mkdir()
+    escaping = tmp_path / "sub" / ".."
+    with pytest.raises(ValueError) as caught:
+        load_measurements(escaping, "key")
+    assert str(caught.value) == f"cache profile {escaping}: cache profile escapes its parent"
+
+
+def test_a_profile_that_stops_being_a_regular_file_once_open_is_refused(tmp_path, monkeypatch):
+    import stat
+
+    from soup_cli.utils import stream_cache_profile
+
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps({"version": 1, "profiles": {}}), encoding="utf-8")
+    real_fstat = os.fstat
+    monkeypatch.setattr(
+        stream_cache_profile.os, "fstat",
+        lambda fd: os.stat_result((stat.S_IFIFO, *tuple(real_fstat(fd))[1:])),
+    )
+    with pytest.raises(ValueError) as caught:
+        load_measurements(path, "key")
+    assert str(caught.value) == f"cache profile {path}: must be a regular file"
+
+
+def test_a_parser_recursion_error_is_reported_as_deep_nesting(tmp_path, monkeypatch):
+    from soup_cli.utils import stream_cache_profile
+
+    path = tmp_path / "profile.json"
+    path.write_text("{}", encoding="utf-8")
+
+    def recurse(_raw):
+        raise RecursionError
+
+    monkeypatch.setattr(stream_cache_profile.json, "loads", recurse)
+    with pytest.raises(ValueError) as caught:
+        load_measurements(path, "key")
+    assert str(caught.value) == f"cache profile {path}: JSON nesting is too deep"
