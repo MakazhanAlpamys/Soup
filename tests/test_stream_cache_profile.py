@@ -929,3 +929,24 @@ def test_a_parser_recursion_error_is_reported_as_deep_nesting(tmp_path, monkeypa
     with pytest.raises(ValueError) as caught:
         load_measurements(path, "key")
     assert str(caught.value) == f"cache profile {path}: JSON nesting is too deep"
+
+
+@pytest.mark.parametrize("experts", [0, 1, 2])
+def test_cache_profile_is_refused_on_a_routed_base(tmp_path, monkeypatch, experts):
+    from tests.test_v07200 import TestStreamingEndToEndSetup
+
+    wrapper, dataset = TestStreamingEndToEndSetup()._wrapper(tmp_path, monkeypatch)
+    wrapper.config.training.stream_cache_profile = str(tmp_path / "profile.json")
+    monkeypatch.setattr(wrapper, "_stream_total_experts", lambda _config: experts, raising=False)
+    refusal = (
+        "training.stream_cache_profile supports dense decoders only; this base "
+        "routes over several experts. Remove training.stream_cache_profile."
+    )
+
+    if experts > 1:
+        with pytest.raises(ValueError) as caught:
+            wrapper.setup(dataset)
+        assert str(caught.value) == refusal
+    else:
+        # A dense base gets past the check: setup completes, so no error is raised.
+        wrapper.setup(dataset)
