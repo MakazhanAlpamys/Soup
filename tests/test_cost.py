@@ -102,6 +102,29 @@ def test_cost_missing_config():
     assert result.exit_code != 0
 
 
+def test_cost_applies_validation_split_to_estimated_row_count(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config_file = tmp_path / "soup.yaml"
+
+    estimates = []
+    for val_split in (0, 0.25):
+        config_file.write_text(
+            "base: tiny\ntask: sft\ndata:\n"
+            "  train: ./missing.jsonl\n"
+            f"  val_split: {val_split}\n",
+            encoding="utf-8",
+        )
+        result = runner.invoke(app, ["cost", "--config", "soup.yaml", "--gpu", "H100", "--json"])
+        assert result.exit_code == 0, repr(result.exception)
+        [estimate] = json.loads(result.stdout)
+        estimates.append(estimate)
+
+    whole, split = estimates
+    assert whole["duration_hrs"] > 0
+    assert split["duration_hrs"] == pytest.approx(whole["duration_hrs"] * 0.75)
+    assert split["total_cost"] == pytest.approx(whole["total_cost"] * 0.75)
+
+
 def test_cost_warns_when_dataset_unreadable(tmp_path):
     """When dataset cannot be read, user should see a fallback warning."""
     config_file = tmp_path / "soup.yaml"

@@ -73,3 +73,71 @@ def test_every_hard_row_key_is_what_python_computes():
     assert set(rows) == set(_HARD_TRUTH), set(rows) ^ set(_HARD_TRUTH)
     for question, value in _HARD_TRUTH.items():
         assert rows[question] == str(value), question
+
+
+def test_grouped_integer_answers_accept_only_standard_thousands_groups():
+    # A separator is valid only when it groups the exact expected integer;
+    # a loose substring search would also accept the target inside another
+    # integer or accept malformed grouping.
+    examples = [
+        ("32,768", True),
+        (r"32{,}768", True),
+        ("32\u2009768", True),  # thin space
+        ("32\u202f768", True),  # narrow no-break space
+        ("32\u00a0768", True),  # no-break space
+        ("32 768", False),
+        ("32.768", False),
+        ("32'768", False),
+        ("32’768", False),
+        ("32_768", False),
+        ("1,269,104", False),
+        ("1,32,768", False),
+        ("3,2768", False),
+        ("132,768", False),
+        ("32,769", False),
+        ("32,768,000", False),
+    ]
+    for rendered, expected in examples:
+        assert score_answer(f"Answer: {rendered}", "32768") is expected, rendered
+
+
+def test_grouped_answers_allow_trailing_punctuation_and_latex_wrappers():
+    examples = [
+        ("The answer is 32,768, so", "32768"),
+        (r"\boxed{32,768}", "32768"),
+        (r"\boxed{32{,}768}", "32768"),
+        ("x = 32,768}", "32768"),
+        ("32,768\u00a0", "32768"),
+        ("1, 2, 32,768, 5", "32768"),
+        ("2^15 = 32,768.", "32768"),
+        ("2^15 = 32768.", "32768"),
+        ("1234 x 56 = 69,104", "69104"),
+    ]
+    for output, answer in examples:
+        assert score_answer(output, answer), (output, answer)
+
+
+def test_grouped_answer_cannot_mix_separators():
+    assert not score_answer("1\u00a0234,567", "1234567")
+
+
+def test_every_four_digit_or_larger_arithmetic_answer_accepts_grouping():
+    accepted = [",", r"{,}", "\u2009", "\u202f", "\u00a0"]
+    rejected = [" ", ".", "'", "\u2019", "_"]
+    for item in MINI_ARITHMETIC:
+        answer = item["answer"]
+        if not answer.isdigit() or len(answer) < 4:
+            continue
+        first = len(answer) % 3 or 3
+        for separator in accepted:
+            rendered = answer[:first]
+            for offset in range(first, len(answer), 3):
+                rendered += separator + answer[offset:offset + 3]
+            assert score_answer(f"The answer is {rendered}.", answer), (item, rendered)
+
+        # These five lookalikes are deliberately not grouping syntax.
+        for separator in rejected:
+            rendered = answer[:first]
+            for offset in range(first, len(answer), 3):
+                rendered += separator + answer[offset:offset + 3]
+            assert not score_answer(f"The answer is {rendered}.", answer), (item, rendered)

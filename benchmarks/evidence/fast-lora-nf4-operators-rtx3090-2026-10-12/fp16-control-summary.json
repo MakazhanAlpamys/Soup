@@ -1,0 +1,7 @@
+{
+  "dtype": "fp16",
+  "negative_control_detected": true,
+  "change": "first fast-arm B adapter += 0.5 after shared adapter copying",
+  "original_error": "AssertionError: float64 max error 0.047582302451218084 exceeds named PROPOSED bound 0.0011753259065222007",
+  "custom_execution_sites": 20
+}

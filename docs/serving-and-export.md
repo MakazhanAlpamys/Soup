@@ -52,6 +52,15 @@ base, a non-Hugging-Face source or a legacy adapter keeps its existing loading
 behavior and prints the revision as unknown; Soup does not query today's Hub
 head to fill missing training history.
 
+Standard Transformers merge and the shared live-evaluation loader reconstruct
+vocabulary-expanded PEFT adapters on unquantized bases. Keep the saved tokenizer
+and full embedding/head weights beside the adapter: Soup checks existing token
+IDs and tensor dimensions, resizes the base, then loads the saved weights.
+Incomplete or incompatible expanded artifacts fail before merged output is written.
+Quantized-base reconstruction is refused; it never falls back to a different
+precision. This support does not extend to `--low-memory`, native MLX (#3089),
+or the separate `chat`, `diff`, `infer`, `serve` and `export` loaders (#3425).
+
 `--low-memory` reads the base `.safetensors` files and writes the merged files
 one tensor at a time, so peak RAM is about one shard (the largest `.safetensors`
 file; a single-file model is memory-mapped as a whole, so it saves little). The
@@ -149,6 +158,13 @@ soup export --model ./output --format gguf --no-install-deps --verbose
 
 Supported quantizations: `q4_0`, `q4_k_m`, `q5_k_m`, `q8_0`, `f16`, `f32`
 
+When export merges a LoRA adapter, it checks the local base model's `config.json`
+and the adapter's `tokenizer_config.json` independently. TorchAO export of a full
+local checkpoint checks both files in that checkpoint. Export can use a native
+Transformers model config or tokenizer when local metadata includes an `auto_map`
+entry. A tokenizer that has only a custom mapping requires explicit
+`--trust-remote-code`.
+
 GGUF export prints phase lines for toolchain lookup, dependency checking, adapter
 merge when needed, conversion and quantization when needed. `--verbose` additionally
 streams the converter and quantizer's combined stdout/stderr as lines arrive; the
@@ -171,8 +187,26 @@ contain no `mtp.*` or `model.mtp.*` tensors, Soup passes `--no-mtp` to conversio
 including indexed shards, and leaves the model/config unchanged. Actual MTP tensors
 are preserved. Malformed or missing checkpoint metadata is refused rather than
 treated as absent weights. The selected converter must advertise `--no-mtp` in a
-successful `--help` probe; otherwise choose a compatible checkout with
-`--llama-cpp`. The default `b12423` pin advertises the flag (as the alias of
+successful `--help` probe (allowed 120 s, because the converter imports
+`transformers` before printing help); otherwise choose a compatible checkout with
+`--llama-cpp`.
+
+A merged LoRA adapter is the common case: `transformers` drops `mtp.*` tensors when it
+loads and saves the model, so the merge has none. LoRA does not train the MTP head, so
+the GGUF export copies the base model's head back into the temporary merge before
+conversion. The head is cast to the merged dtype, and the export reports `Kept the base
+model's MTP head (N tensors)`. The GGUF can then draft with `llama-server --spec-type
+draft-mtp`. The base is read from a local directory or the local Hugging Face cache,
+never downloaded. The graft is skipped, with a one-line reason, and `--no-mtp` applies
+when:
+- the adapter's `target_modules` name MTP modules (the trained head cannot be saved);
+- the base is not cached locally;
+- the base checkpoint cannot be read.
+
+Measured on Qwen3.5 with llama.cpp b12833 on CPU, f16 greedy outputs are identical with
+and without drafting. A grafted head drafts 53–57% of tokens after a Kazakh-instruction
+LoRA, against 43% for the untouched base. Drafting pays off from 2B up (+10–25% decode
+speed). On 0.8B the extra layer costs about as much as it saves. The default `b12423` pin advertises the flag (as the alias of
 `--no-nextn`); older pins do not support it.
 The shared safetensors header reader currently refuses unsupported dtypes such as
 `F8_E4M3`; this inspection can therefore refuse an FP8 checkpoint even when its MTP
@@ -290,7 +324,9 @@ soup export --model ./merged --format onnx --validate-onnx \
 ```
 
 The prompt file is UTF-8, one text per line, or `.jsonl` with one
-`{"prompt": "..."}` object per line. The check uses the same token IDs for the source
+`{"prompt": "..."}` object per line. Convert a JSON array to one of these formats.
+If you previously used a plain-text file named `prompts.json`, rename it to `prompts.txt`.
+The check uses the same token IDs for the source
 model and ONNX Runtime, compares **all logits**, and prints maximum absolute error,
 element-weighted mean absolute error, the tolerance and PASS/FAIL. It runs both models
 on CPU in float32, one prompt at a time, without a chat template, padding or truncation.
@@ -323,8 +359,9 @@ validation arguments print `ONNX validation input error` and exit 3; an unusable
 comparison prints `ONNX validation could not run` and exits 3. These existing export
 option-conflict codes are unchanged with or without the validation flag.
 
-A failed check leaves the exported files for inspection,
-does not print the completion panel and does not register the export. For an adapter,
+If the numerical check fails or cannot run after export, the diagnostic names the
+output directory and says validation did not pass. The exported files remain for
+inspection. The command skips the completion panel and registry attachment. For an adapter,
 the reference is its freshly merged model, checked before the temporary merge is removed.
 Without `--validate-onnx`, export behaviour is unchanged; `--prompts` and `--atol` require
 the flag.
@@ -634,6 +671,17 @@ sent afterwards, and so is a request to a model whose generation config sets bea
 `"stream": true` follows the same rules (see [Anthropic Messages Endpoint](#anthropic-messages-endpoint)).
 Use `--backend vllm` for token streaming with speculative decoding.
 
+When serving a LoRA adapter with `--backend vllm`, Soup uses the `hub_commit`
+in the adapter's `soup_run.json` if its base ID matches the selected Hugging Face
+base and `adapter_config.json` has no conflicting revision. The commit pins
+the engine's model and tokenizer and Soup's base-tokenizer
+fallback for chat templates. An adapter-local tokenizer still has priority for
+the chat template. For an older adapter with no matching recorded commit, a local
+base, a different `--base` override, or a ModelScope base, startup reports the
+base revision as unknown and uses the existing loaders.
+If vLLM cannot load the recorded commit, server startup fails without retrying
+at the current Hub revision. Cache that exact commit before serving offline.
+
 Compatible with OpenAI SDK:
 ```python
 from openai import OpenAI
@@ -821,6 +869,14 @@ registered but never named, so every answer came from the base model while the
 response reported the adapter's name (#1724). A full model's requests name no
 adapter.
 
+When an adapter's recorded Hugging Face commit matches the selected base and
+the adapter config has no conflicting revision, SGLang uses that commit for the
+base and runtime tokenizer. Soup still checks the adapter-local tokenizer first
+and uses the recorded commit for the base fallback. The startup output reports
+the commit or an unknown revision. ModelScope keeps its existing resolution.
+If the recorded commit cannot be loaded, startup fails without retrying at the
+current Hub revision.
+
 It also honours `--trust-remote-code` like every other backend. **This changed:**
 the SGLang runtime and its tokenizer previously loaded with `trust_remote_code`
 hardcoded on, so a model's custom repo code executed whether or not you opted in
@@ -900,7 +956,9 @@ instead, add `--sweep-k 1,2,3,5,8` (at most 8 values). It times assisted generat
 reports the measured best k beside the modelled one. The numbers are a single greedy run, and
 `soup serve` samples at temperature 0.7 by default, so treat the best k as a starting point.
 
-*Note: For cross-tokenizer drafts, the measured acceptance rate is a strict lower bound. A token boundary merge between the prompt and the first generated token can cause the score to read up to `1/n_gen` lower than its true value, but it will never over-report.*
+For cross-tokenizer drafts, Soup credits complete target tokens covered by the matching prefix of
+each proposal round. A mismatch ends credit for that round. A target token whose alignment cannot
+be verified stays in the denominator and earns no credit.
 
 `distill` runs logit KD through the existing `task: distill` trainer and emits a **dense** model
 (a PEFT adapter directory cannot be loaded as an `assistant_model`). When draft and target share a
@@ -909,8 +967,13 @@ automatically routes through cross-tokenizer Universal Logit Distillation (`uld_
 A `soup shrink` output makes a good draft base: same tokenizer by construction.
 
 **Cross-tokenizer measurement.** When tokenizers differ, raw token IDs cannot be compared directly.
-`soup draft measure` automatically detects mismatched tokenizers and evaluates acceptance by aligning
-decoded character spans (`count_accepted_spans`). For both same-tokenizer and cross-tokenizer pairs,
+`soup draft measure` checks the draft's decoded continuation from the verified target prefix.
+After a mismatch, later tokens can earn credit when proposed again from the corrected prefix.
+JSON reports identify the method in `scoring_method` (`cross_tokenizer_prefix_v1` or
+`shared_token_ids_v1`). Older reports without this field retain their recorded values.
+An older cross-tokenizer score can be higher than a rerun. To update a CI baseline, rerun
+the same model and tokenizer revisions with the same prompts and generation settings.
+For both same-tokenizer and cross-tokenizer pairs,
 target generation neutralizes only `repetition_penalty` with `repetition_penalty=1.0` (Refs #345) so that draft proposals
 and target continuations are evaluated under consistent argmax rules; other generation processors
 (`no_repeat_ngram_size`, `encoder_repetition_penalty`, `min_new_tokens`, `bad_words_ids`, `suppress_tokens`,
@@ -1081,6 +1144,8 @@ soup serve --model ./output --structured-output regex --regex-pattern '\d{3}-\d{
 
 The `validate_json_schema` helper caps serialised size at 64KB and requires a top-level `type` field so malformed schemas fail fast at server startup, not per-request.
 
+Structured output, `--reasoning-parser`, `--trace-log` and `--record-thumbs` are applied on `--backend transformers` only. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused with exit 2, naming the flag, instead of serving unconstrained, unparsed, untraced responses (#1811).
+
 ### Continuous-Batching Dashboard + `/metrics`
 
 Track live server health:
@@ -1156,7 +1221,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 185 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 188 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1165,7 +1230,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (185 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (188 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false
@@ -1264,7 +1329,7 @@ curl http://localhost:8000/v1/feedback -H "Content-Type: application/json" -d '{
 - **Ids:** the id is checked against the ids this process issued, not against the trace log (which is not read per request), so it works with or without `--trace-log`. The loop's own internal check (`X-Soup-Internal`) issues no id.
 - `POST /v1/thumbs` and `--record-thumbs` are unchanged.
 
-`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang` or `mii` they are refused at startup (exit 2, naming the flag) instead of being ignored.
+`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused at startup (exit 2, naming the flag) instead of being ignored.
 
 
 ## Internal Calls (`X-Soup-Internal`)
@@ -1308,6 +1373,8 @@ soup quantize ./out --to onnx -o ./out-onnx
 ```
 
 Prints the equivalent `soup export …` invocation (escaped via `shlex.quote`) for copy-paste. Intentionally does NOT in-process call `soup export` — Typer commands aren't safe to re-enter.
+
+Under `--to gguf`, `--bits` maps widths to `soup export --quant` defaults (`4` → `q4_k_m`, `5` → `q5_k_m`, `8` → `q8_0`, `16` → `f16`) and exits `2` for other widths; pass `q4_0` or `f32` directly to `soup export --quant` when needed. For `--to onnx` and `--to tensorrt`, `--bits` retains the `[1, 16]` check.
 
 
 ## Llama.cpp Proxy

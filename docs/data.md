@@ -81,6 +81,14 @@ against your own data, and check what got dropped.
 `--threshold` means Jaccard for MinHash and cosine for `--semantic`. They are
 different scales; a value tuned for one is not meaningful for the other.
 
+With either backend, `--threshold` takes a value from 0.0 to 1.0: `nan`, `inf`
+or a value outside that range is a usage error (exit 2) before the file is read.
+MinHash also cannot use a threshold near 1.0, because the installed `datasketch`
+cannot split its 128 permutations into two or more bands there (from 0.985 with
+datasketch 2.0). Such a value exits 1 before any row is hashed or output
+written, and the message names the highest value MinHash accepts, in steps of
+0.01. To remove exact duplicates only, use `--semantic --threshold 1.0`.
+
 Semantic dedup compares with an absolute `1e-6` tolerance for float32 rounding.
 At a positive `--threshold`, a row must have strictly positive cosine and meet
 `cosine >= threshold - 1e-6`; the tolerance never makes an exact zero match.
@@ -514,7 +522,10 @@ With `--provider server`, `openai` or `vllm`, `--api-base` takes plain HTTP only
 (`localhost`, `127.0.0.1`, `::1`) and HTTPS for any other host; `--provider ollama` stays
 loopback-only. A private, link-local or reserved IP literal is refused on either scheme, so
 address a server on your network by its hostname. A host written only as numbers that is not a
-valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well.
+valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well. When `--api-base` points
+at a second endpoint, `--api-key-env NAME` reads the API key from that environment variable
+instead of `OPENAI_API_KEY`; `OPENAI_API_KEY` is used only when no variable was named.
+A name that is not a valid environment variable name is refused.
 
 ### Multi-Provider Support
 
@@ -984,7 +995,8 @@ Use with `data.format: pre_tokenized` and `data.tokenized_path: ./.soup-tokenize
 
 ## Data Pipeline Pro
 
-Soup speaks the same dataset surface as Axolotl + LlamaFactory + Unsloth — remote URIs, streaming, sharding, multi-dataset interleaving, vocab expansion, and document ingestion all live in one schema.
+The data configuration covers remote URIs, streaming, multi-dataset interleaving,
+vocabulary expansion and document ingestion.
 
 **Remote datasets** are loaded through the matching fsspec backend:
 
@@ -993,13 +1005,24 @@ data:
   train: s3://my-bucket/datasets/train.jsonl   # also gs:// gcs:// az:// abfs:// abfss:// oci://
   streaming: true
   buffer_size: 8192
-  shards: 4
 ```
 
-**HuggingFace Hub names** (a single `data.train` like `org/dataset`): `data.streaming: true`
-is forwarded to `datasets.load_dataset(..., streaming=True)` and `buffer_size` shuffles
-that stream, then Soup materialises up to 1M rows — the same shape as remote (#689).
-An all-hub *list* with `streaming: true` is still refused (#459). `buffer_size` shuffles the train split only; a capped validation split takes the first N rows unshuffled.
+| `data.train` | `streaming: true` | `buffer_size` | `shards` |
+|---|---|---|---|
+| Single local file | Refused | Refused | Refused |
+| Single Hugging Face Hub dataset name | Passed to HF datasets | Shuffles the streaming train split | Refused |
+| Single remote URI | Uses HF datasets when available | Shuffles on the HF streaming path | Refused |
+| List of local files or remote URIs with `data.interleave` | Uses HF datasets | Shuffles the combined stream | Refused |
+| List of Hub dataset names with `data.interleave` | Refused | Refused | Refused |
+
+Soup materialises up to one million rows on each streaming path and prints a warning
+when it reaches the cap. For a single Hub dataset, the validation split takes the first
+rows up to the cap in their original order. A remote URI falls back to reading JSONL
+with fsspec if HF datasets cannot stream it.
+
+Remove `data.shards` and remove `data.streaming: true` and
+`data.buffer_size` for a single local file. A shard count alone cannot select the shard
+to keep.
 
 **Image and audio paths** in `llava` / `sharegpt4v` / `audio` / `asr` rows resolve the same
 way on every load path: a local file, a local or streaming interleave, a remote URI, a Hub
@@ -1310,8 +1333,11 @@ soup data clean ./data/train.jsonl -o ./data/clean.jsonl --dry-run
 ```
 
 Alpaca holds one exchange per row, so `soup data convert --to alpaca` counts a
-conversation with more turns than that as failed instead of shortening it to
-its last exchange.
+conversation with more turns than that as failed instead of shortening it to its
+last exchange. A row with less than one exchange (a user message with no answer,
+a system message alone, or the answer before the question) is counted as failed
+too. `soup data download --format alpaca` leaves the same rows out and says how
+many.
 
 `soup data filter --perplexity` and `--score-only` require torch and transformers
 (install with `pip install "soup-cli[train]"`). If either package cannot be
@@ -1319,6 +1345,14 @@ imported, the command exits 1 with installation instructions before writing an
 output: an existing file stays unchanged, and no new file is created.
 `--score-only` requests both perplexity and coherence scores; it does not fall
 back to coherence-only output. `--coherence` alone works without these packages.
+
+`soup data filter --field NAME` scores only that field. A `NAME` that no row
+has, or that is `null` in every row, exits 1 before anything is scored or
+written. A row that lacks `NAME`, or holds `null` there, is not scored on its
+other fields: the command warns with the count, leaves the row out of the
+filtered output and counts it in the summary
+(`3 -> 1 rows (-2 removed; 1 has no 'output')`), and `--score-only` writes it
+with `null` scores. The averages cover the scored rows only.
 
 `soup data validate` exits with code `0` when at least one row is usable and the
 optional minimum valid fraction is met. It exits with code `3` for input errors,
@@ -1341,6 +1375,22 @@ failures emit a receipt and retain exit 1. An interrupt during validation emits
 without a receipt. The wheel includes `soup_cli/schemas/command-result-v1.json`.
 Readers should ignore unknown optional fields. Preview fields may change until
 an end-to-end consumer test passes.
+
+Use `soup data validate ./data/train.jsonl --json` to print one JSON validation
+report on stdout, with the human messages on stderr. The report holds the resolved
+`format`, `valid_rows`, `total`, `skipped_rows`, the `issues` list and the
+validator's statistics. `total` and `issues` include the rows the loader skipped,
+so they match the decision behind the exit code. The exit codes are unchanged: a
+dataset that fails its validity gate still prints the report and exits `2`. An
+input error such as a missing file or an undetectable format exits `3` without a
+report. `--json` cannot be combined with `--result-json`.
+
+For converted conversations, `soup data validate` also reports empty assistant
+answers as an advisory issue. It counts affected rows and turns and shows the first
+three source positions, starting at 1. Empty strings, nulls, missing content and
+empty text blocks count as empty after removing control and zero-width characters.
+An assistant turn with a tool call or non-text media content counts as an answer.
+The advisory leaves the valid-row count and exit code unchanged.
 
 Training loads a dataset through the same converters, and a row they reject is
 dropped rather than stopping the run, so one bad line does not abort a load. The
@@ -1451,9 +1501,18 @@ input/standalone loader paths keep their previous tolerant behavior.
 All six quality commands (`score`, `pii`, `toxicity`, `langdetect`, `educational`
 and `decontaminate`) warn with a count when some input rows have no extractable
 text. They fail before reporting metrics or writing output when no row has text.
-Inputs with no rows, including empty files or files containing only blank or
-non-object/non-JSON lines, are refused too.
-Standalone decontamination applies the same rule to its benchmark file; the
+Inputs with no rows, including empty files or files containing only blank lines,
+are refused too. A line that is not valid JSON, or not a JSON object, is skipped
+with the warning `soup data clean` gives (the first three of each kind, then one
+summary line for the rest), and the panel counts it, as in
+`Input: 2 (2 lines skipped)`; the scorecard adds a `Skipped lines` row. When every
+line is skipped, the command refuses with
+`no object rows remain: N row(s) skipped (listed above)`. A file of more than
+1,000,000 records is refused with exit 1 (`file exceeds 1000000 rows`) before any
+output is written; it is never scored or filtered in part.
+Standalone decontamination applies the same rules to its benchmark file (the
+refusals start `--benchmark-file:`, and the `Loaded N operator-supplied benchmark
+texts` line counts its skipped lines); the
 scorecard benchmark file retains the stricter per-row 8-gram validation above.
 The PII and abuse-keyword detectors themselves are unchanged.
 
@@ -1541,6 +1600,22 @@ soup data preprocess soup.yaml --output ./tokenized_cache
 SFT and Pretrain trainers short-circuit at schema validation when
 `format: pre_tokenized` + `tokenized_path: ./tokenized_cache` is set, eliminating
 the per-epoch tokenization tax. Cache keys reject incompatible configured inputs.
+
+For a single local `.jsonl` text dataset (`task: sft` or `task: pretrain`), the
+producer spools parsed and normalized rows to a private SQLite file, then tokenizes
+each split in bounded batches into Arrow shards. Automatic format detection, validation splitting
+and local JSONL text replay keep the existing row selection and seeded order. This
+uses extra temporary disk space and I/O to avoid keeping the corpus in Python lists.
+The working set depends on the largest source row and configured `max_length`, plus
+bounded SQLite and Arrow buffers. Final shard filenames/metadata grow with the number
+of shards, within the existing ten-million-row cap per split. The cap is applied after
+splitting/replay, as before; it does not limit the size of the input spool.
+
+Other file types, dataset lists, remote/Hub sources and nontext replay still use the
+existing eager input loader. Token output and staged validation use bounded batches
+on those paths too, but their raw input can still grow with the corpus. Temporary
+spools and Arrow preparation are removed on handled failures; they are never reused
+as restart progress. The cache key, row labels and public directory format are unchanged.
 
 The writer completes Arrow and `metadata.json` in a unique sibling staging directory,
 then reopens them for validation before changing the target. Rebuilding with `--yes`
@@ -1708,15 +1783,17 @@ soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct
 soup data doctor ./data/train.jsonl --model meta-llama/Llama-3.1-8B-Instruct --show-mask 5
 ```
 
-Eight checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
+Nine checks, same OK/MINOR/MAJOR taxonomy as `soup diagnose` (exit 0 on OK/MINOR,
 exit 2 on MAJOR): `chat_template` (tokenizer has one), `template_render` (renders
 cleanly on a sample), `generation_markers` (`{% generation %}` support),
 `eos_in_labels` — the **#1 "model never stops generating" bug**: every trained
 assistant turn must actually contain an EOS/EOT token, checked across the *whole*
 trained span, not just the last turn — `bos_duplication` (template + tokenizer both
 prepending BOS), `system_role` (Mistral-style templates that reject a leading system
-turn), `unknown_roles`, and `truncation_risk` (p95 rendered length vs
-`data.max_length`). `--train-on-responses-only` / `--train-on-messages-with-train-field`
+turn), `unknown_roles`, `empty_answers` (MINOR if more than 0% of the converted
+sampled rows contain an empty assistant turn), and `truncation_risk` (p95 rendered
+length vs `data.max_length`). `empty_answers` is advisory at every rate.
+`--train-on-responses-only` / `--train-on-messages-with-train-field`
 select the same masking strategy `soup train` would use, so the report and
 `--show-mask` preview can never disagree about what's actually trained.
 `--mask-history` (default off, matching `data.mask_history`) narrows the

@@ -83,16 +83,29 @@ def _stream_source_line(stats: dict) -> str:
         )
     # Since #974 the staging lives in the same power-of-two arenas as the RAM
     # store, so the disk tier can say what was page-locked too.
+    if stats.get("resident_bytes", 0):
+        return (
+            f"{stats['resident_bytes'] / 1e6:.1f} MB resident decoder tensors, "
+            f"{stats['staging_bytes'] / 1e6:.1f} MB disk staging, "
+            f"{stats['host_allocated_bytes'] / 1e6:.1f} MB owned host allocations; "
+            f"read_ahead={stats['read_ahead']}"
+        ) + _page_locked_note(stats)
     drive_count = stats.get("drive_count", 1)
     direct_io = stats.get("direct_io_drives", drive_count)
     media = "an NVMe volume"
     if drive_count > 1:
         media = f"{drive_count} NVMe volumes, direct I/O {direct_io}/{drive_count}"
+    cache = ""
+    if stats.get("ram_cache_allocated_bytes", 0):
+        cache = (
+            f", {stats['ram_cache_allocated_bytes'] / 1e9:.2f} GB RAM cache "
+            f"({len(stats['ram_cache_indices'])} layers)"
+        )
     return (
         f"streamed from DISK ({stats['disk_bytes'] / 1e9:.2f} GB on {media}) "
         f"by an async reader, read_ahead={stats['read_ahead']}, "
         f"{stats['store_bytes'] / 1e6:.0f} MB {pinned} host staging"
-    ) + _page_locked_note(stats)
+    ) + cache + _page_locked_note(stats)
 
 
 def _page_locked_note(stats: dict) -> str:
@@ -180,6 +193,7 @@ def _validate_qwen4_ngram_ram_fit(
     free_ram: int,
     resident_ram: int = 0,
     total_ram: int | None = None,
+    expert_staging_bytes: int = 0,
 ) -> None:
     """Refuse a RAM base or PLE before either source allocates its store."""
     from soup_cli.utils.layer_stream import (
@@ -189,7 +203,12 @@ def _validate_qwen4_ngram_ram_fit(
     )
 
     ram_required = stream_source == "ram" or ngram_source == "ram"
-    total_required_ram = required_ram + int(resident_ram)
+    total_required_ram = required_ram + int(resident_ram) + expert_staging_bytes
+    footprint = (
+        "the base plus resident extras and expert pool host staging"
+        if expert_staging_bytes
+        else "the base plus resident extras and selected PLE storage"
+    )
     if (
         ram_required
         and total_ram is not None
@@ -206,8 +225,7 @@ def _validate_qwen4_ngram_ram_fit(
             else "stream_source='auto' to allow the disk tier"
         )
         raise ValueError(
-            f"{policy} but the base plus resident extras and selected PLE "
-            f"storage needs {total_required_ram / 1e9:.1f} GB, "
+            f"{policy} but {footprint} needs {total_required_ram / 1e9:.1f} GB, "
             "which exceeds "
             f"{PHYSICAL_RAM_TIER_HEADROOM_PERCENT}% of physical RAM "
             f"({total_ram / 1e9:.1f} GB). Set {fallback}, free RAM, "
@@ -225,8 +243,7 @@ def _validate_qwen4_ngram_ram_fit(
             else "stream_source='auto' to allow the disk tier"
         )
         raise ValueError(
-            f"{policy} but the base plus resident extras and selected PLE "
-            f"storage needs {total_required_ram / 1e9:.1f} GB and only "
+            f"{policy} but {footprint} needs {total_required_ram / 1e9:.1f} GB and only "
             f"{free_ram / 1e9:.1f} GB of RAM is free. Set {fallback}, free RAM, "
             "or pick a smaller base."
         )
@@ -345,6 +362,64 @@ def _validate_stream_staging_ram_fit(
         f"because they are one layer each. "
         f"{lower}free RAM, or use a smaller base."
     )
+
+
+def _expert_buffer_requirements(shard_dir, index, *, device="cpu", stream_experts=None):
+    """(arena bytes on the compute device, host staging bytes) of the expert buffer pool.
+
+    Reads the expert files' headers only: no expert is read and no arena is allocated. The
+    largest layer decides, because one pool serves every MoE layer. ``(0, 0)`` for a cache
+    that is not sharded ``per_expert``.
+    """
+    from soup_cli.utils.expert_shard import ExpertShardReader
+    from soup_cli.utils.expert_stream import (
+        EXPERT_LAYOUT_PER_EXPERT,
+        expert_allocation_budget,
+        plan_expert_buffer,
+    )
+    from soup_cli.utils.layer_shard import expert_paths
+
+    if getattr(index, "expert_layout", "") != EXPERT_LAYOUT_PER_EXPERT:
+        return 0, 0
+    paths = expert_paths(shard_dir, index)
+    if not paths:
+        raise ValueError("the per_expert cache has no expert files; reshard the checkpoint")
+    weight_bytes = staging_bytes = 0
+    for path in paths.values():
+        reader = ExpertShardReader(
+            path,
+            count=index.expert_count,
+            shapes=index.expert_shapes,
+            quant_specs=index.expert_quant_specs,
+            dtype=index.dtype,
+        )
+        try:
+            if stream_experts is None:
+                plan = plan_expert_buffer(reader, dtype=index.dtype)
+                weight = expert_allocation_budget(plan, device=device)
+                staging = plan.host_staging_bytes
+            else:
+                from soup_cli.utils.expert_training import expert_training_reservations
+
+                weight, staging = expert_training_reservations(
+                    reader, stream_experts, dtype=index.dtype, device=device,
+                )
+            weight_bytes = max(weight_bytes, weight)
+            staging_bytes = max(staging_bytes, staging)
+        finally:
+            reader.close()
+    return weight_bytes, staging_bytes
+
+
+def _refuse_unknown_host_ram(tcfg: Any) -> None:
+    """A RAM placement is sized from the available RAM: without a reading, refuse by name."""
+    if getattr(tcfg, "stream_partial_ram", None) is not None:
+        raise ValueError("training.stream_partial_ram requires a known host RAM budget")
+    if getattr(tcfg, "stream_ram_cache_mb", 0):
+        raise ValueError(
+            "training.stream_ram_cache_mb requires a known host RAM budget: the available RAM "
+            "could not be read (is psutil installed, and is the memory cgroup readable?)"
+        )
 
 
 def _warn_if_ngram_source_unused(*, arch: str, requested: str, ngram_bytes: int, notify) -> None:
@@ -908,12 +983,22 @@ class StreamingSetupMixin:
 
     #: Set by :meth:`_setup_streaming_transformers`; absent on a resident run.
     _stream_runtime = None
-    # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set.
+    #: The ResidencyPlan chosen by training.stream_resident_layers, else None.
+    _stream_residency_plan = None
+    # #1693 -- the head-and-loss hook of a run with `stream_loss_chunk` set, or with
+    # `use_cut_ce` (Cut Cross-Entropy under streaming). Under `l2l` the window runs its own
+    # chunked head (utils/l2l_step.py); the hook is for the forwards outside the window
+    # (evaluation), which would otherwise build the full logits.
     _stream_loss_chunk_hook = None
     #: Set by :meth:`_stream_budget_lines` when the dense-retaining NF4 backward is
     #: predicted not to fit and the packed-state one is: the setup then routes the
     #: built model's layers to it. No config key; False for every run that fits.
     _stream_packed_backward = False
+    #: The resolved L2L recipe (``soup_cli.utils.l2l_recipe``); None without ``training.l2l``.
+    _l2l_recipe = None
+    #: The directories the streamed layers are read from (cache plus stripe folders), so
+    #: the L2L activation spill can stay off the weights' disk on the disk tier.
+    _stream_weight_dirs: tuple = ()
 
     #: ``trust_remote_code`` for the streamed MODEL (config, meta skeleton,
     #: install): always False. Every entry of ``SUPPORTED_STREAM_ARCHS`` passed
@@ -1009,23 +1094,68 @@ class StreamingSetupMixin:
         # load, a weight resolve or a shard write.
         refuse_if_distributed_launch()
 
+        expert_gemm = getattr(tcfg, "stream_expert_gemm", "native")
+        expert_gemm_dtype = None
+        if expert_gemm == "batch_invariant":
+            import torch
+
+            from soup_cli.utils.invariant_gemm import check_supported
+            from soup_cli.utils.layer_stream import resolve_stream_dtype
+
+            expert_gemm_dtype = resolve_stream_dtype(str(self.device))
+            check_supported(self.device, getattr(torch, expert_gemm_dtype))
+            if not torch.are_deterministic_algorithms_enabled():
+                console.print(
+                    "[yellow]training.stream_expert_gemm='batch_invariant':[/] bitwise "
+                    "L2L parity also requires deterministic kernels outside the routed "
+                    "expert matmuls. Enable PyTorch deterministic algorithms and set "
+                    "CUBLAS_WORKSPACE_CONFIG=:4096:8 before starting the process."
+                )
+
         from dataclasses import replace
 
         from peft import TaskType
         from transformers import AutoTokenizer
 
-        from soup_cli.utils.kimi_k2 import load_stream_model_config
+        from soup_cli.utils.kimi_k2 import (
+            has_native_kimi_k2_tokenizer,
+            kimi_k2_tokenizer_hint,
+            load_kimi_k2_tokenizer,
+            load_stream_model_config,
+        )
 
         # BEFORE the tokenizer load, the weight resolve and the shard write:
         # this configuration cannot work, and finding out minutes into disk I/O
         # is worse than finding out now.
         refuse_if_data_parallel(self.device)
+        if getattr(tcfg, "use_cut_ce", False):
+            # Also before the sharding: the kernel is first imported at the first labelled
+            # forward, and a missing package must not cost a shard write.
+            from soup_cli.utils.cut_ce import check_cut_ce_available
+
+            if not check_cut_ce_available():
+                raise ValueError(
+                    "training.use_cut_ce with training.stream_layers needs the "
+                    "cut_cross_entropy package, which is not importable. Install it "
+                    "(pip install cut-cross-entropy) or set use_cut_ce=false."
+                )
+            targets = getattr(tcfg.lora, "target_modules", None)
+            names = [targets] if isinstance(targets, str) else list(targets or ())
+            if "lm_head" in names:
+                raise ValueError(
+                    "training.use_cut_ce cannot train the streamed output head: "
+                    "training.lora.target_modules includes 'lm_head', and the kernel reads "
+                    "only the base weight, so the adapter would get no gradient. Remove "
+                    "'lm_head' from lora.target_modules or set use_cut_ce=false."
+                )
 
         from soup_cli.utils.expert_stream import EXPERT_LAYOUT_PER_EXPERT
         from soup_cli.utils.fp8_block import (
+            FP8_DOUBLE_QUANT_WARNING,
             check_source_quantization,
             is_serialized_nf4_config,
             quantization_config_of,
+            resolve_fp8_double_quant,
         )
         from soup_cli.utils.layer_shard import (
             PER_EXPERT_LAYOUT_ARCHS,
@@ -1047,6 +1177,7 @@ class StreamingSetupMixin:
             stripe_dirs,
         )
         from soup_cli.utils.layer_stream import (
+            PHYSICAL_RAM_TIER_HEADROOM,
             RAM_TIER_HEADROOM,
             TIER_DISK,
             build_stream_plan,
@@ -1088,29 +1219,59 @@ class StreamingSetupMixin:
             **base_revision_kwargs(cfg.base),
         )
 
-        console.print(f"[dim]Loading tokenizer: {cfg.base}[/]")
-        try:
-            # config=: without it AutoTokenizer reads the config again, with the user's
-            # trust_remote_code, and for a repository with an auto_map (Kimi K2, Moonlight)
-            # imports and runs its configuration module (second review of #2107). The
-            # native config is what the tokenizer is resolved against; the flag still
-            # reaches the tokenizer's own code (K2's tokenization_kimi.py).
-            self.tokenizer = AutoTokenizer.from_pretrained(
-                cfg.base, config=model_config, trust_remote_code=self._trust_remote_code,
-                **base_revision_kwargs(cfg.base),
+        if getattr(tcfg, "use_liger", False):
+            # Before the tokenizer, the weight resolve and the shard write: a
+            # missing dependency, a CPU/MPS device or a non-Llama model stops here.
+            from soup_cli.utils.liger_streaming import (
+                validate_streaming_liger_environment,
+                validate_streaming_liger_model_config,
             )
-        except Exception:
-            # Kimi K2's tokenizer is repository code that imports tiktoken: say so by name.
-            from soup_cli.utils.kimi_k2 import print_kimi_k2_tokenizer_hint
 
-            print_kimi_k2_tokenizer_hint(cfg.base, console, **base_revision_kwargs(cfg.base))
-            raise
+            validate_streaming_liger_model_config(model_config, tcfg.liger_components)
+            validate_streaming_liger_environment(str(self.device))
+
+        console.print(f"[dim]Loading tokenizer: {cfg.base}[/]")
+        if not self._trust_remote_code and has_native_kimi_k2_tokenizer(cfg.base):
+            try:
+                self.tokenizer = load_kimi_k2_tokenizer(cfg.base)
+            except Exception as exc:
+                hint = None
+                with contextlib.suppress(Exception):
+                    hint = kimi_k2_tokenizer_hint(cfg.base, **base_revision_kwargs(cfg.base))
+                if hint:
+                    raise RuntimeError(f"{exc}\n{hint}") from exc
+                raise
+        else:
+            try:
+                # config=: without it AutoTokenizer reads the config again, with the user's
+                # trust_remote_code, and for a repository with an auto_map (Kimi K2, Moonlight)
+                # imports and runs its configuration module (second review of #2107). The
+                # native config is what the tokenizer is resolved against; the flag still
+                # reaches the tokenizer's own code (K2's tokenization_kimi.py).
+                self.tokenizer = AutoTokenizer.from_pretrained(
+                    cfg.base, config=model_config, trust_remote_code=self._trust_remote_code,
+                    **base_revision_kwargs(cfg.base),
+                )
+            except Exception:
+                from soup_cli.utils.kimi_k2 import print_kimi_k2_tokenizer_hint
+
+                print_kimi_k2_tokenizer_hint(cfg.base, console, **base_revision_kwargs(cfg.base))
+                raise
         if self.tokenizer.pad_token is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
         # Allowlist, not a heuristic — a half-supported architecture streams
         # weights into the wrong module and mis-trains silently.
         arch = stream_arch_of(model_config)
+        partial_config = getattr(tcfg, "stream_partial_ram", None)
+        if partial_config is not None and arch != "llama":
+            raise ValueError("training.stream_partial_ram currently supports dense Llama only")
+        stream_experts = getattr(tcfg, "stream_experts", None)
+        if arch == "olmoe":
+            if stream_experts is None:
+                raise ValueError("OLMoE streaming requires training.stream_experts")
+            if getattr(tcfg, "l2l_two_read_experts", False):
+                raise ValueError("OLMoE streaming requires training.l2l_two_read_experts=false")
         # training.stream_expert_layout, in the sharder's spelling ("" = fused).
         # Refused here for an architecture the layout is not gated on: before any
         # weight is resolved, downloaded or sharded.
@@ -1124,6 +1285,29 @@ class StreamingSetupMixin:
                 "training.stream_expert_layout='per_expert' is gated on resident parity "
                 f"per architecture; admitted: {', '.join(PER_EXPERT_LAYOUT_ARCHS)}; this "
                 f"base streams as {arch!r}. Use stream_expert_layout='fused'."
+            )
+        # training.l2l on a per_expert cache reads every routed expert through one bounded
+        # buffer pool (``ExpertBufferPool``), which is what the L2L step budgets and counts.
+        # Without l2l a per_expert run keeps its per-use fetcher, bit for bit.
+        l2l_experts = bool(getattr(tcfg, "l2l", False)) and bool(expert_layout)
+        if getattr(tcfg, "l2l", False):
+            # The model and layout half of the launch refusal, before any weight is sharded.
+            from soup_cli.trainer.l2l_trainer import refuse_unsupported_l2l
+
+            refuse_unsupported_l2l(
+                model_config,
+                n_gpu=0,
+                expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
+                task=cfg.task,
+                stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+                **({"stream_experts": stream_experts} if stream_experts is not None else {}),
+            )
+        two_read_experts = bool(getattr(tcfg, "l2l_two_read_experts", False))
+        grouped_expert_routes = bool(getattr(tcfg, "l2l_grouped_expert_routes", False))
+        if (two_read_experts or grouped_expert_routes) and not l2l_experts:
+            raise ValueError(
+                "training.l2l_two_read_experts and training.l2l_grouped_expert_routes need "
+                "training.l2l=true and training.stream_expert_layout='per_expert'."
             )
         # An FP8 block-quantised base (DeepSeek-V3's published format) is dequantised by
         # the sharder. A spelling it does not dequantise, an FP8 base on another
@@ -1150,7 +1334,13 @@ class StreamingSetupMixin:
         # (Kaggle), a V100 or a GTX 16xx does not have it. Hardcoding bf16 here
         # made the entire free tier unsupported without saying so, and could not
         # fail on the Ampere card every published measurement came from.
-        dtype = resolve_stream_dtype(str(self.device))
+        dtype = expert_gemm_dtype or resolve_stream_dtype(str(self.device))
+        if stream_experts is not None:
+            from soup_cli.utils.expert_training import validate_expert_training
+
+            validate_expert_training(
+                stream_experts, device=str(self.device), dtype=dtype, expert_gemm=expert_gemm,
+            )
         if fp8_block is not None:
             console.print(
                 f"[dim]FP8 block-quantised base ({fp8_block[0]}x{fp8_block[1]} blocks): "
@@ -1168,7 +1358,25 @@ class StreamingSetupMixin:
         # claim breaks. Read the flag once here (resolving the tri-state unset to
         # the shipped default) and thread it into both the sharder (its cache
         # already keys on double_quant) and the skeleton.
-        double_quant = tcfg.double_quant_on
+        # An FP8 block base sharded as NF4 resolves unset to OFF and warns on an explicit
+        # true (resolve_fp8_double_quant); every other run reads the shipped default.
+        if fp8_block is not None and quant == QUANT_NF4:
+            double_quant = resolve_fp8_double_quant(
+                getattr(tcfg, "bnb_4bit_use_double_quant", None),
+                fp8_block=fp8_block,
+                quant_nf4=True,
+            )
+            if double_quant:
+                console.print(f"[yellow]{FP8_DOUBLE_QUANT_WARNING}[/]")
+            elif getattr(tcfg, "stream_nf4_scale_cache", False):
+                raise ValueError(
+                    "training.stream_nf4_scale_cache caches the expanded nested scales of "
+                    "double quantisation, and an FP8 block-quantised base is sharded "
+                    "without it; unset stream_nf4_scale_cache or set "
+                    "bnb_4bit_use_double_quant to true for this base."
+                )
+        else:
+            double_quant = tcfg.double_quant_on
 
         shard_dir = resolve_shard_dir(cfg.base)
         # R4: extra NVMe roots, validated once here (the ~9 s disk probe runs per volume only
@@ -1231,7 +1439,6 @@ class StreamingSetupMixin:
         #
         # It runs BEFORE the weights are resolved: it needs only the config, and
         # the disk pre-flight below sizes the shard cache by these same suffixes.
-        quant_suffixes = ()
         # The attention targets (``auto`` resolved, or the user's list), first:
         # they need only the config, and the moe_lora helper below must EXTEND a
         # list target, as it does on the resident trainers since #1590 (a string
@@ -1239,28 +1446,69 @@ class StreamingSetupMixin:
         # routers, on both paths). Handing it ``None`` and replacing the list with its answer
         # dropped every name the MoE list does not repeat -- MLA's q_a/q_b/kv_a/kv_b
         # projections, Qwen3.5's in_proj_qkv / out_proj -- and an explicit list.
-        target_modules = resolve_lora_target_modules(
-            model_config, tcfg.lora.target_modules, console
-        )
-        # #798: the ONE helper that turns moe_lora into targets, and refuses a
-        # dropout peft cannot honour on fused experts. This path kept its own
-        # copy of the block, which is why it was the one path with no refusal.
-        # The probe is a meta skeleton and is the only model available here, so
-        # the call happens while it is alive rather than at the attach below.
-        # With moe_lora off it returns ``target_modules`` unchanged.
-        if quant == QUANT_NF4:
-            probe = self._stream_meta_skeleton(cfg.base, dtype=dtype, quant=quant)
-            target_modules = resolve_moe_lora_targets(
-                probe, tcfg, target_modules, console=console
+        adapter_plan = None
+        if on_cuda:
+            import torch
+
+            from soup_cli.utils.layer_stream import resolve_available_vram_bytes
+            from soup_cli.utils.stream_adapter_preflight import (
+                check_stream_adapter_budget,
+                recommend_stream_adapter_targets,
+                try_build_stream_adapter_plan,
             )
-            quant_suffixes = quantised_layer_suffixes(probe)
-            del probe
-        elif tcfg.moe_lora:
-            probe = self._stream_meta_skeleton(cfg.base, dtype=dtype, quant=quant)
-            target_modules = resolve_moe_lora_targets(
-                probe, tcfg, target_modules, console=console
+
+            optimizer_backend = None
+            if getattr(self, "deepspeed_config", None):
+                optimizer_backend = "DeepSpeed"
+            elif getattr(self, "fsdp_config", None):
+                optimizer_backend = "FSDP"
+            probe_options = dict(
+                dtype=dtype,
+                quant=quant,
+                double_quant=double_quant,
+                trust_remote_code=self._STREAM_NATIVE_MODEL_CODE,
+                on_cuda=on_cuda,
+                optimizer_backend=optimizer_backend,
             )
-            del probe
+            adapter_plan = try_build_stream_adapter_plan(
+                cfg.base, model_config, tcfg, console=console, **probe_options
+            )
+        if on_cuda and adapter_plan is not None:
+            # Driver free memory excludes PyTorch's reserve. Some of that reserve can be
+            # reused, so include it in the upper bound for this early refusal.
+            free_bytes = int(torch.cuda.mem_get_info(self.device)[0])
+            unused_reserved_bytes = max(
+                0,
+                torch.cuda.memory_reserved(self.device) - torch.cuda.memory_allocated(self.device),
+            )
+            available = resolve_available_vram_bytes(
+                measured_bytes=free_bytes + unused_reserved_bytes,
+                override_bytes=tcfg.stream_vram_override,
+            )
+            check_stream_adapter_budget(
+                adapter_plan,
+                available_cuda_bytes=available,
+                console=console,
+                recommendations=lambda: recommend_stream_adapter_targets(
+                    adapter_plan, cfg.base, model_config, tcfg,
+                    available_cuda_bytes=available, **probe_options,
+                ),
+            )
+            target_modules = adapter_plan.target_modules
+            quant_suffixes = adapter_plan.quant_suffixes
+        else:
+            target_modules = resolve_lora_target_modules(
+                model_config, tcfg.lora.target_modules, console
+            )
+            quant_suffixes = ()
+            if quant == QUANT_NF4 or tcfg.moe_lora:
+                probe = self._stream_meta_skeleton(cfg.base, dtype=dtype, quant=quant)
+                target_modules = resolve_moe_lora_targets(
+                    probe, tcfg, target_modules, console=console
+                )
+                if quant == QUANT_NF4:
+                    quant_suffixes = quantised_layer_suffixes(probe)
+                del probe
 
         # One set of arguments for every header estimate of this run's cache.
         estimate_kwargs = dict(
@@ -1463,6 +1711,14 @@ class StreamingSetupMixin:
         layer_store_bytes = sum(layer_byte_sizes)
         embed_bytes = extras_resident_bytes(shard_dir)
         large_store_bytes = large_layer_store_bytes(shard_dir, index)
+        # training.l2l on a per_expert cache: the expert pool's arena (device) and host staging,
+        # from the expert files' headers. Zero everywhere else.
+        expert_pool_bytes = expert_staging_bytes = 0
+        if l2l_experts:
+            expert_pool_bytes, expert_staging_bytes = _expert_buffer_requirements(
+                shard_dir, index, device=str(self.device),
+                **({"stream_experts": stream_experts} if stream_experts is not None else {}),
+            )
         large_buffer_bytes = large_layer_buffer_bytes(shard_dir, index)
         large_budget_bytes = self._stream_large_budget_bytes(
             large_buffer_bytes, len(large_layer_specs(shard_dir, index))
@@ -1471,12 +1727,40 @@ class StreamingSetupMixin:
 
         free_ram = free_ram_bytes()
         total_ram = total_ram_bytes()
+        if stream_experts is not None and not on_cuda:
+            # On CPU the arena lies in host RAM too. The staging is charged below,
+            # as for every per_expert cache.
+            if free_ram is not None:
+                if expert_staging_bytes + expert_pool_bytes >= free_ram:
+                    raise ValueError("training.stream_experts exceeds available host RAM")
+                free_ram -= expert_pool_bytes
+            if total_ram is not None:
+                total_ram -= expert_pool_bytes
         if free_ram is None:
+            _refuse_unknown_host_ram(tcfg)
             console.print(
                 "[yellow]psutil unavailable — cannot size the RAM tier; "
                 "proceeding and letting the allocation fail loudly if it must[/]"
             )
             free_ram = (layer_bytes * index.n_layers + large_store_bytes + embed_bytes) * 10
+        if partial_config is not None or getattr(tcfg, "stream_ram_cache_mb", 0):
+            from soup_cli.utils.stream_ram_cache import available_memory
+
+            # A large host may give this process only a small cgroup. Do not
+            # select a whole-model RAM store using physical-host availability.
+            memory = available_memory(host_available=free_ram)
+            free_ram = memory["available_bytes"]
+            if "error" in memory:
+                _refuse_unknown_host_ram(tcfg)
+            if partial_config is not None:
+                ceiling = int(free_ram * RAM_TIER_HEADROOM)
+                if total_ram is not None:
+                    ceiling = min(ceiling, int(total_ram * PHYSICAL_RAM_TIER_HEADROOM))
+                if partial_config.limit_bytes > ceiling:
+                    raise ValueError(
+                        "training.stream_partial_ram.limit_bytes exceeds the current safe "
+                        "host RAM budget"
+                    )
 
         store_total = layer_store_bytes + large_store_bytes
         ngram_source = "disk"
@@ -1523,6 +1807,7 @@ class StreamingSetupMixin:
             free_ram=free_ram,
             resident_ram=embed_bytes,
             total_ram=total_ram,
+            expert_staging_bytes=expert_staging_bytes,
         )
         plan_free_ram = free_ram
         if ngram_source == "ram":
@@ -1540,6 +1825,7 @@ class StreamingSetupMixin:
             large_buffer_bytes=large_buffer_bytes,
             available_ram_bytes=plan_free_ram,
             total_ram_bytes=total_ram,
+            persistent_host_bytes=expert_staging_bytes,
             # The page-locked ceiling is a property of the box, not of free RAM;
             # rather than probe it destructively we attempt the pinned store and
             # fall back loudly (see layer_stream_runtime._build_source).
@@ -1618,7 +1904,7 @@ class StreamingSetupMixin:
         # operator has to scroll past a summary to find reads as an afterthought.
         if plan.tier == TIER_DISK:
             _validate_stream_staging_ram_fit(
-                staging_bytes=plan.staging_bytes,
+                staging_bytes=plan.staging_bytes + expert_staging_bytes,
                 read_ahead=read_ahead,
                 free_ram=free_ram,
                 resident_ram=embed_bytes,
@@ -1652,6 +1938,7 @@ class StreamingSetupMixin:
             index=index,
             on_cuda=on_cuda,
             target_modules=target_modules,
+            expert_pool_bytes=expert_pool_bytes,
         )
         console.print(render_stream_panel(plan, forecast_lines))
         console.print(
@@ -1663,15 +1950,16 @@ class StreamingSetupMixin:
             if not enabled:
                 console.print(f"[dim]expandable_segments allocator hint not enabled: {why_not}[/]")
 
-        from soup_cli.utils.peft_wiring import build_lora_config
+        if adapter_plan is None:
+            from soup_cli.utils.peft_wiring import build_lora_config
 
-        # ``target_modules`` was settled before the probe was deleted, moe_lora's
-        # additions included (already announced by resolve_moe_lora_targets).
-        lora_config = build_lora_config(
-            tcfg.lora,
-            target_modules=target_modules,
-            task_type=TaskType.CAUSAL_LM,
-        )
+            lora_config = build_lora_config(
+                tcfg.lora,
+                target_modules=target_modules,
+                task_type=TaskType.CAUSAL_LM,
+            )
+        else:
+            lora_config = adapter_plan.lora_config
 
         # #366 / #434 — CUDA host pinning is inapplicable on every non-CUDA
         # target. An explicit stream_pin=true is honoured by saying so, not by
@@ -1682,6 +1970,26 @@ class StreamingSetupMixin:
                 "[yellow]training.stream_pin=true, but no CUDA device is present: "
                 "CUDA host pinning does not apply to this target. Proceeding with "
                 "a pageable CPU source.[/]"
+            )
+
+        partial_budget = None
+        if partial_config is not None:
+            # Free RAM already excludes live allocations. This intentionally conservative
+            # envelope also reserves the caller-declared host consumers plus the resident
+            # extras.
+            from soup_cli.utils.partial_ram_source import PartialRamBudget
+
+            partial_budget = PartialRamBudget(
+                partial_config.limit_bytes,
+                partial_config.reserved_bytes
+                + embed_bytes
+                + (ngram_bytes if ngram_source == "ram" else 0),
+                partial_config.cache_bytes,
+            )
+            console.print(
+                "[yellow]training.stream_partial_ram is experimental: you reserve the other "
+                "host users, and the envelope is an allocation budget, not a process-RSS "
+                "limit. CUDA performance is not validated.[/]"
             )
 
         model, runtime = build_streamed_model(
@@ -1715,9 +2023,46 @@ class StreamingSetupMixin:
             ngram_source=ngram_source,
             refill_before_backward=self._STREAM_REFILL_BEFORE_BACKWARD,
             nf4_scale_cache=bool(getattr(tcfg, "stream_nf4_scale_cache", False)),
+            **({"partial_ram_budget": partial_budget} if partial_budget is not None else {}),
+            # Only under training.l2l on a per_expert cache: every other run builds the
+            # runtime it always built.
+            **(
+                {
+                    "expert_pool": True,
+                    "two_read_experts": two_read_experts,
+                    "grouped_expert_routes": grouped_expert_routes,
+                    **({"expert_gemm": expert_gemm} if expert_gemm != "native" else {}),
+                    **({"stream_experts": stream_experts} if stream_experts is not None else {}),
+                }
+                if l2l_experts
+                else {}
+            ),
+        )
+        self._stream_weight_dirs = tuple(
+            stripe_dirs(shard_dir, tuple(getattr(index, "stripe_roots", None) or ()))
         )
         self.model = model
         self._stream_runtime = runtime
+        self._streaming_liger_patches = {}
+        if getattr(tcfg, "use_liger", False):
+            from soup_cli.utils.liger_streaming import apply_streaming_liger
+
+            try:
+                self._streaming_liger_patches = apply_streaming_liger(
+                    model, tcfg.liger_components
+                )
+            except BaseException:
+                # Training's cleanup context has not started yet.
+                self._close_stream_runtime()
+                raise
+            # Do not set _liger_applied / use_liger_kernel: HF/TRL would apply the
+            # global patches and the fused loss on top of this instance-local graph.
+            console.print(
+                "[green]Streaming Liger installed (experimental):[/] "
+                + ", ".join(
+                    f"{name}={count}" for name, count in self._streaming_liger_patches.items()
+                )
+            )
         # #792 — on the materialised adapters, before the probe measures a step.
         from soup_cli.utils.peft_wiring import apply_fast_lora_patches, fast_lora_summary
 
@@ -1730,13 +2075,17 @@ class StreamingSetupMixin:
             raise
         if fast_lora_counts is not None:
             console.print(f"[green]{fast_lora_summary(fast_lora_counts)}[/]")
-        loss_chunk = getattr(tcfg, "stream_loss_chunk", None)
-        if loss_chunk is not None:
+        from soup_cli.utils.stream_loss_chunk import stream_loss_impl
+
+        loss_impl = stream_loss_impl(tcfg)
+        if loss_impl is not None:
             # #1693 -- before the probe, so that it measures the step that runs.
             from soup_cli.utils.stream_loss_chunk import ChunkedHeadLoss, causal_lm_of
 
             try:
-                self._stream_loss_chunk_hook = ChunkedHeadLoss(causal_lm_of(model), loss_chunk)
+                self._stream_loss_chunk_hook = ChunkedHeadLoss(
+                    causal_lm_of(model), getattr(tcfg, "stream_loss_chunk", None), loss_impl
+                )
             except Exception:
                 # As for #792's patch above: training's cleanup context has
                 # not started yet, so release the runtime here.
@@ -1776,20 +2125,75 @@ class StreamingSetupMixin:
             except Exception:
                 self._close_stream_runtime()
                 raise
+        # training.stream_resident_layers -- after the recompute mode and before
+        # the probe, so that the residency measurement and the probe both see the
+        # step that will train. Off by default: nothing is read or imported.
+        if getattr(tcfg, "stream_resident_layers", 0) != 0:
+            try:
+                self._configure_stream_residency(
+                    model, runtime, cfg, tcfg, model_config=model_config,
+                )
+            except BaseException:
+                self._close_stream_runtime()
+                raise
+        # training.stream_ram_cache_mb -- after residency, so the hotset is sized
+        # without the layers the GPU already holds. Off by default.
+        cache_mb = getattr(tcfg, "stream_ram_cache_mb", 0)
+        if cache_mb:
+            if tier == TIER_DISK:
+                try:
+                    runtime.source.configure_ram_cache(cache_mb * 2**20)
+                except BaseException:
+                    self._close_stream_runtime()
+                    raise
+            else:
+                console.print(
+                    "[dim]RAM cache is unnecessary: the complete streamed store fits in RAM.[/]"
+                )
         if probe_plan is not None:
             self._run_stream_vram_probe(model, probe_plan)
         stats = runtime.stats()
         source_line = _stream_source_line(stats)
         large_runtime_buffer = stats.get("large_buffer_bytes", 0)
-        decoder_buffers = stats["buffer_bytes"] - large_runtime_buffer
+        resident_bytes = stats.get("resident_layer_bytes", 0)
+        decoder_buffers = stats["buffer_bytes"] - large_runtime_buffer - resident_bytes
         buffer_line = (
             f"{stats['buffers']} x "
             f"{decoder_buffers / stats['buffers'] / 1e6:.0f} MB decoder buffers + "
             f"1 x {large_runtime_buffer / 1e6:.0f} MB large-layer slot"
         )
+        if resident_bytes:
+            buffer_line += (
+                f", {len(stats['resident_layer_indices'])} persistent decoder layers "
+                f"({resident_bytes / 1e6:.0f} MB)"
+            )
         console.print(
             f"[green]Layer streaming ready:[/] {stats['n_layers']} layers, "
             f"{source_line}, {buffer_line}"
+        )
+
+    def _configure_stream_residency(
+        self, model, runtime, cfg, tcfg, *, model_config
+    ) -> None:
+        """``training.stream_resident_layers``: keep a measured block of decoder
+        layers on the GPU for the whole run. Dense decoders only."""
+        from soup_cli.utils.stream_residency import configure_stream_residency
+
+        if self._stream_total_experts(model_config) > 1:
+            raise ValueError(
+                "training.stream_resident_layers supports dense decoders only; this "
+                "base routes over several experts. Remove training.stream_resident_layers."
+            )
+        rows, seq_len, vocab_size = self._stream_step_shape(cfg, tcfg, model_config)
+        self._stream_residency_plan = configure_stream_residency(
+            model,
+            runtime,
+            tcfg.stream_resident_layers,
+            rows=rows,
+            seq_len=seq_len,
+            vocab_size=vocab_size,
+            override_bytes=getattr(tcfg, "stream_vram_override", None),
+            notify=console.print,
         )
 
     def _stream_large_budget_bytes(self, slot_bytes: int, n_large_keys: int) -> int:
@@ -1940,6 +2344,90 @@ class StreamingSetupMixin:
             setattr(trainer, HOOK_ATTR, None)
         self._stream_loss_chunk_hook = None
 
+    def _build_l2l_trainer(
+        self, base_cls: Any, trainer_kwargs: dict, training_args: Any, loss: Any = None
+    ) -> Any:
+        """Build the trainer that runs each accumulation window as one L2L step.
+
+        ``loss`` is the task's ``WindowLoss``; ``None`` is SFT. The window length is HF's
+        accumulation count,
+        which this builder checks against the recipe and never changes. An activation
+        codec the launch has not opened is refused here as well as in
+        ``resolve_l2l_recipe``, so a caller that skips the recipe cannot reach the trainer.
+        """
+        import torch
+
+        from soup_cli.trainer.l2l_trainer import (
+            attach_l2l_state,
+            make_l2l_trainer_class,
+            refuse_unsupported_l2l,
+            sft_chunked_window_loss,
+            unready_task_warning,
+        )
+        from soup_cli.utils.l2l_recipe import AVAILABLE_CODECS, refuse_distributed_l2l
+        from soup_cli.utils.layer_stream import resolve_stream_dtype
+
+        # `_distributed_stream` is set by the data-parallel layer stream (#3267); absent
+        # until that lands, so this is a no-op here.
+        refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
+        cfg = self.config
+        tcfg = cfg.training
+        codec = str(tcfg.l2l_activation_codec)
+        if codec not in AVAILABLE_CODECS:
+            raise ValueError(
+                f"training.l2l_activation_codec={codec!r} is not available yet: the launch "
+                f"supports {', '.join(repr(c) for c in AVAILABLE_CODECS)}. Set it to 'none'."
+            )
+        base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        refuse_unsupported_l2l(
+            base.config,
+            n_gpu=int(training_args.n_gpu),
+            fp16=bool(training_args.fp16),
+            expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
+            task=getattr(cfg, "task", None),
+            stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
+            **({"stream_experts": tcfg.stream_experts}
+               if getattr(tcfg, "stream_experts", None) is not None else {}),
+        )
+        warning = unready_task_warning(getattr(cfg, "task", None))
+        if warning is not None:
+            console.print(f"[yellow]Warning:[/] {warning}")
+        recipe = getattr(self, "_l2l_recipe", None)
+        effective_k = (
+            recipe.effective_k if recipe is not None
+            else int(training_args.gradient_accumulation_steps)
+        )
+        if int(training_args.gradient_accumulation_steps) != effective_k:
+            raise ValueError(
+                "gradient_accumulation_steps must equal the L2L recipe's effective k; "
+                "L2L does not resize the optimizer schedule or trim batches"
+            )
+        if loss is None and getattr(tcfg, "stream_loss_chunk", None) is not None:
+            loss = sft_chunked_window_loss(int(tcfg.stream_loss_chunk))
+        trainer = make_l2l_trainer_class(base_cls)(**trainer_kwargs)
+        attach_l2l_state(
+            trainer,
+            self._stream_runtime,
+            dtype=getattr(torch, resolve_stream_dtype(str(self.device))),
+            loss=loss,
+            activation_codec=codec,
+            spill_dir=tcfg.l2l_spill_dir,
+            weight_dirs=self._stream_weight_dirs,
+            effective_k=effective_k,
+            two_read_experts=bool(getattr(tcfg, "l2l_two_read_experts", False)),
+            grouped_expert_routes=bool(getattr(tcfg, "l2l_grouped_expert_routes", False)),
+            route_preserving_mbr=getattr(tcfg, "l2l_route_preserving_mbr", False),
+            mbr_group_size=getattr(tcfg, "l2l_mbr_group_size", None),
+            mbr_split_backward=getattr(tcfg, "l2l_mbr_split_backward", False),
+            mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
+            expert_gemm=getattr(tcfg, "stream_expert_gemm", "native"),
+        )
+        console.print(
+            "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "
+            f"{effective_k} micro-batch(es)"
+        )
+        return trainer
+
     def _estimate_adapter_params(self, tcfg, model_config, target_modules=None) -> int:
         """Trainable adapter parameters, before the model exists.
 
@@ -1997,6 +2485,7 @@ class StreamingSetupMixin:
         on_cuda,
         large_layer_bytes=0,
         target_modules=None,
+        expert_pool_bytes=0,
     ):
         """Predict peak VRAM + bracket throughput, and REFUSE a run that cannot fit.
 
@@ -2004,6 +2493,9 @@ class StreamingSetupMixin:
         unless ``training.stream_vram_probe`` asked for the measured gate (#349).
         ``target_modules`` is the resolved LoRA target list the attach will use
         (see :meth:`_estimate_adapter_params`).
+        ``expert_pool_bytes`` is the arena of the expert buffer pool that ``training.l2l``
+        reads a per_expert cache through; it replaces the single in-flight expert of the
+        fetcher path in the forecast. 0 keeps the fetcher figure.
 
         Raises when the step is predicted not to fit: on Linux that would be a
         hard OOM, and on Windows something worse — WDDM spills to host memory
@@ -2065,6 +2557,9 @@ class StreamingSetupMixin:
                 dtype_bytes=dtype_bytes(index.dtype),
                 quantised=bool(getattr(index, "expert_quant_specs", None)),
             )
+            if expert_pool_bytes:
+                # One pool arena serves every lease (forward, recompute and backward).
+                expert_bytes = int(expert_pool_bytes)
 
         shape_cfg = self._stream_shape_config(model_config)
         vocab = int(getattr(shape_cfg, "vocab_size", 0) or 0)
@@ -2075,6 +2570,12 @@ class StreamingSetupMixin:
         # at one chunk. (`getattr`: the stand-in configs of #348 and #349 name
         # only the fields this method read when they were written.)
         loss_chunk = getattr(tcfg, "stream_loss_chunk", None)
+        cce_loss = loss_chunk is None and getattr(tcfg, "use_cut_ce", False)
+        if cce_loss:
+            # Cut Cross-Entropy never builds the logits; one chunk's worth is charged.
+            from soup_cli.utils.stream_loss_chunk import CCE_CHARGE_CHUNK
+
+            loss_chunk = CCE_CHARGE_CHUNK
         batch = tcfg.batch_size if isinstance(tcfg.batch_size, int) else 1
         # v0.72.4 — a paired loss concatenates chosen and rejected into ONE
         # tensor, so twice the rows reach the model per configured batch. The
@@ -2166,6 +2667,8 @@ class StreamingSetupMixin:
             "" if rows == batch else f" ({rows} rows — chosen+rejected are one concatenated tensor)"
         )
         chunked = "" if loss_chunk is None else f" in chunks of {loss_chunk} tokens"
+        if cce_loss:
+            chunked = f", Cut Cross-Entropy charged as {loss_chunk} tokens"
 
         def peak_line(value: int) -> str:
             return (
@@ -2186,8 +2689,10 @@ class StreamingSetupMixin:
             )
         if expert_bytes:
             lines.append(
-                f"  experts      {expert_bytes / 1e9:.3f} GB for the routed expert in flight "
-                "(training.stream_expert_layout='per_expert'), included above"
+                f"  experts      {expert_bytes / 1e9:.3f} GB for the "
+                + ("expert buffer pool arena (training.l2l)" if expert_pool_bytes
+                   else "routed expert in flight")
+                + " (training.stream_expert_layout='per_expert'), included above"
             )
         if calibrated > LOGITS_BYTES_PER_ELEMENT:
             lines.append(

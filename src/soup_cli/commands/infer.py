@@ -161,6 +161,18 @@ def infer(
     ),
 ):
     """Run batch inference on a JSONL file of prompts."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    refuse_embedding_cli(model, base)
+    try:
+        for reward_path in (model, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.mlx_generation import reject_native_adapter, validate_native_options
 
     if backend not in ("transformers", "mlx"):
@@ -199,6 +211,24 @@ def infer(
     if not input_path.exists():
         console.print(f"[red]Input file not found: {input_path}[/]")
         raise typer.Exit(1)
+
+    # #3394 — refuse to overwrite the prompt manifest itself: when --output
+    # resolves to the same file as --input (identical path or a hard link),
+    # streaming the result schema would replace the input rows and drop
+    # fields such as prompt_id. Detected up front, before the --task asr
+    # diversion and any model load, so every task is refused the same way
+    # and nothing is loaded for a run that can only fail; an independent
+    # --output keeps working.
+    from soup_cli.utils.paths import ensure_distinct_paths
+
+    try:
+        ensure_distinct_paths(
+            inputs=[("--input", input_file)],
+            outputs=[("--output", output_file)],
+        )
+    except ValueError as exc:
+        console.print(f"[red]{for_terminal(str(exc))}[/]")
+        raise typer.Exit(2) from exc
 
     # v0.71.32 — ASR (Whisper) transcription branch. Diverts before the chat
     # model-resolution path; _infer_asr owns its own Whisper load + output.
@@ -261,6 +291,8 @@ def infer(
         console.print("[dim]Expected JSONL with {\"prompt\": \"...\"} or plain text lines.[/]")
         raise typer.Exit(1)
 
+    output_path = Path(output_file)
+
     if cuda_graphs is True:
         from soup_cli.utils.cuda_graphs import check_cuda_graphs_preflight
 
@@ -300,6 +332,7 @@ def infer(
         try:
             model_obj, tokenizer = load_native_model(
                 model_ref, base, trust_remote_code=trust_remote_code,
+                allow_vocab_expansion=True,
             )
         except (ImportError, OSError, ValueError) as exc:
             console.print(f"[red]{for_terminal(str(exc))}[/]")
@@ -338,7 +371,6 @@ def infer(
         _warm_cuda_graphs(model_obj, tokenizer, prompts, max_tokens)
 
     # Run inference — stream results to disk as they are generated
-    output_path = Path(output_file)
     total_tokens = 0
     num_results = 0
     start_time = time.time()
@@ -768,6 +800,11 @@ def _load_model(
     is_local: Optional[bool] = None,
 ) -> tuple:
     """Load a model and tokenizer (reuses diff.py pattern)."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from soup_cli.utils.gpu import resolve_inference_device_map_and_dtype

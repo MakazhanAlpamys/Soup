@@ -634,6 +634,16 @@ def distill(
     ),
 ) -> None:
     """Distil a target model into a tiny dense speculative-decoding draft."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (target, draft_base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     try:
         enforce_under_cwd_and_no_symlink(output, "output dir")
         rows = _read_jsonl(data, "data path", _MAX_DATA_ROWS)
@@ -817,6 +827,16 @@ def measure(
     ),
 ) -> None:
     """Report a draft's acceptance rate + throughput against its target."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (target, draft):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     sweep_values: Optional[list[int]] = None
     if sweep_k is not None:
         try:
@@ -873,7 +893,7 @@ def measure(
     is_cross_tok = not same_tokenizer(target_tok, draft_tok)
     if is_cross_tok:
         console.print(
-            "[cyan]Cross-tokenizer draft detected — using decoded-span alignment "
+            "[cyan]Cross-tokenizer draft detected — scoring verified proposal prefixes "
             "& Universal Assisted Decoding.[/]"
         )
 
@@ -923,6 +943,7 @@ def measure(
         speedup=None,
         num_assistant_tokens=num_assistant_tokens,
         soup_version=__version__,
+        scoring_method="cross_tokenizer_prefix_v1" if is_cross_tok else "shared_token_ids_v1",
     )
     if output is not None:
         _write_draft_report(report, output)

@@ -137,13 +137,25 @@ class TestResolveMLXRoPEScaling:
         with pytest.raises(ValueError, match="already carries RoPE scaling"):
             resolve_mlx_rope_scaling(config, 8192, "linear")
 
-    def test_checkpoint_with_nested_per_layer_rope_is_refused(self):
+    @pytest.mark.parametrize(
+        "key,scaling,target_length",
+        [
+            ("rope_scaling", {"rope_type": "llama3", "factor": 8.0}, 1024),
+            ("rope_parameters", {"rope_type": "yarn", "factor": 4.0}, 4096),
+        ],
+    )
+    def test_native_window_preserves_checkpoint_scaling(self, key, scaling, target_length):
+        config = {"max_position_embeddings": 4096, key: scaling}
+        assert resolve_mlx_rope_scaling(config, target_length, "linear") == (None, None)
+
+    @pytest.mark.parametrize("target_length", [2048, 8192])
+    def test_checkpoint_with_nested_per_layer_rope_is_refused(self, target_length):
         config = {
             "max_position_embeddings": 4096,
             "rope_scaling": {"layer_0": {"type": "linear"}},
         }
         with pytest.raises(ValueError, match="has per-layer or nested RoPE configuration"):
-            resolve_mlx_rope_scaling(config, 8192, "linear")
+            resolve_mlx_rope_scaling(config, target_length, "linear")
 
     def test_no_extension_when_target_at_or_below_original_length(self):
         config = {"max_position_embeddings": 2048}
@@ -691,7 +703,7 @@ class TestMLXRoPELifecycleNative:
 
         assert trainer._effective_rope_scaling is None
         printed = [str(call.args[0]) for call in mock_print.call_args_list if call.args]
-        assert any("unscaled native RoPE preserved" in line for line in printed)
+        assert any("checkpoint RoPE preserved" in line for line in printed)
         scales = {
             name: float(m.scale)
             for name, m in trainer.model.named_modules()
@@ -930,3 +942,90 @@ Path(destination).write_text(json.dumps({'logits': model(mx.array([[3,5,6,7]])).
     reloaded = json.loads(reload_path.read_text())
     np.testing.assert_allclose(reloaded["logits"], expected, atol=1e-5, rtol=1e-5)
     assert reloaded["tokens"] == [5]
+
+
+def test_native_sweep_saves_and_reloads_each_commit(tmp_path, monkeypatch, revision_snapshots):
+    import mlx.core as mx
+    import yaml
+    from mlx.utils import tree_flatten
+    from mlx_lm import load
+
+    from soup_cli.cli import app
+    from soup_cli.experiment.tracker import ExperimentTracker
+    from soup_cli.trainer import mlx_optim
+    from soup_cli.trainer.mlx_sft import MLXSFTTrainerWrapper
+    from soup_cli.utils import gpu
+    from soup_cli.utils.run_provenance import read_run_provenance
+    from tests.conftest import make_cli_runner
+
+    monkeypatch.chdir(tmp_path)
+    db = tmp_path / "runs.db"
+    monkeypatch.setenv("SOUP_DB_PATH", str(db))
+    monkeypatch.setattr(gpu, "detect_device", lambda: ("cpu", "CPU"))
+    monkeypatch.setattr(gpu, "get_gpu_info", lambda: {})
+    state = revision_snapshots
+    (tmp_path / "train.jsonl").write_text(
+        '{"text":"alpha beta gamma alpha beta gamma"}\n' * 2, encoding="utf-8",
+    )
+    base = "owner/revision-fixture"
+    config = {
+        "base": base, "backend": "mlx", "output": "unused",
+        "data": {"train": "train.jsonl", "format": "plaintext", "val_split": 0,
+                 "max_length": 128, "train_on_responses_only": False},
+        "training": {"quantization": "none", "rope_scaling_type": "linear", "epochs": 1,
+                     "batch_size": 1, "gradient_accumulation_steps": 1, "lr": 0.01,
+                     "scheduler": "constant", "warmup_ratio": 0, "rewind_log": False,
+                     "lora": {"r": 4, "alpha": 8, "dropout": 0,
+                              "target_modules": ["self_attn.q_proj"]}},
+    }
+    (tmp_path / "soup.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
+    observed = []
+    setup = MLXSFTTrainerWrapper.setup
+    build_optimizer = mlx_optim.build_optimizer
+
+    def observe(wrapper, dataset):
+        setup(wrapper, dataset)
+        observed.append((wrapper, {}))
+
+    def capture_before_updates(plan):
+        wrapper, before = observed[-1]
+        before.update(tree_flatten(wrapper.model.trainable_parameters()))
+        mx.eval(before)
+        return build_optimizer(plan)
+
+    monkeypatch.setattr(MLXSFTTrainerWrapper, "setup", observe)
+    monkeypatch.setattr(mlx_optim, "build_optimizer", capture_before_updates)
+    # Explicit arm paths let both artifacts survive on main before #3409 lands.
+    result = make_cli_runner().invoke(app, [
+        "--no-audit-log", "--no-telemetry", "sweep", "--config", "soup.yaml", "--yes",
+        "--param", "output=arm-a,arm-b",
+    ])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    revisions = (state.first, state.second)
+    assert state.lookups == [base, base] and state.downloads == list(revisions)
+    assert state.configs == [(r, cached) for r in revisions for cached in (True, False)]
+    tracker = ExperimentTracker(db)
+    try:
+        rows = sorted(tracker.list_runs(), key=lambda row: row["experiment_name"])
+    finally:
+        tracker.close()
+    for (wrapper, before), row, rev, token, factor in zip(
+        observed, rows, revisions, (5, 6), (2.0, 4.0), strict=True,
+    ):
+        after = dict(tree_flatten(wrapper.model.trainable_parameters()))
+        assert before and any(not mx.array_equal(after[k], v).item() for k, v in before.items())
+        assert row["status"] == "completed" and row["base_revision"] == rev
+        artifact = row["output_dir"]
+        metadata = read_run_provenance(artifact)
+        assert metadata["base_model"] == base and metadata["base_revision"] == rev
+        assert metadata["base_revision_source"] == "hub_commit"
+        reloaded, tokenizer = load(state.snapshots[rev], adapter_path=artifact, model_config={
+            "rope_scaling": {"type": "linear", "factor": factor},
+            "max_position_embeddings": 128,
+        })
+        assert tokenizer.encode("alpha", add_special_tokens=False) == [token]
+        wrapper.model.eval()
+        reloaded.eval()
+        inputs = mx.array([[3, 5, 6, 7]])
+        np.testing.assert_allclose(reloaded(inputs), wrapper.model(inputs), atol=1e-5, rtol=1e-5)
