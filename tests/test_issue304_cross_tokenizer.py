@@ -34,6 +34,9 @@ class _FakeTok:
         self.pad_token_id = 0
         self.eos_token_id = 1
 
+    def get_vocab(self):
+        return {self._decode_map.get(i, f"<tok_{i}>"): i for i in range(self.vocab_size)}
+
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if text in self._encode_map:
             return list(self._encode_map[text])
@@ -68,10 +71,28 @@ class TestSameTokenizerRegression:
         assert same_tokenizer(tok, tok) is True
         assert same_tokenizer(_FakeTok(32000), _FakeTok(32000)) is True
 
+    def test_shared_ids_are_independent_of_class_and_map_order(self):
+        from collections import OrderedDict
+
+        from soup_cli.utils.draft import same_tokenizer
+
+        class OrderedTok(_FakeTok):
+            def get_vocab(self):
+                return OrderedDict(super().get_vocab())
+
+        class ReversedTok(OrderedTok):
+            def get_vocab(self):
+                return OrderedDict(reversed(super().get_vocab().items()))
+
+        assert same_tokenizer(OrderedTok(4), ReversedTok(4))
+
     def test_different_vocab_size_is_false(self):
         from soup_cli.utils.draft import same_tokenizer
 
-        assert same_tokenizer(_FakeTok(32000), _FakeTok(49152)) is False
+        a, b = _FakeTok(2), _FakeTok(3)
+        a.get_vocab = MagicMock(wraps=a.get_vocab)
+        assert same_tokenizer(a, b) is False
+        a.get_vocab.assert_not_called()
 
     def test_same_vocab_size_differing_ids_is_false(self):
         from soup_cli.utils.draft import PROBE_CORPUS, same_tokenizer
@@ -81,12 +102,31 @@ class TestSameTokenizerRegression:
         tok_b = _FakeTok(32000, {probe: [99, 88, 77]})
         assert same_tokenizer(tok_a, tok_b) is False
 
+    @pytest.mark.parametrize("failure", ["absent", "raises", "none", "empty", "non_mapping"])
+    def test_unavailable_maps_are_incompatible_even_if_probes_match(self, failure):
+        from types import SimpleNamespace
+
+        from soup_cli.utils.draft import same_tokenizer
+
+        def get_vocab():
+            if failure == "raises":
+                raise NotImplementedError
+            if failure == "non_mapping":
+                return ["token"]
+            return {} if failure == "empty" else None
+
+        def make_tok():
+            tok = SimpleNamespace(vocab_size=1, encode=lambda *args, **kwargs: [0])
+            if failure != "absent":
+                tok.get_vocab = get_vocab
+            return tok
+
+        assert same_tokenizer(make_tok(), make_tok()) is False
+
     def test_broken_tokenizer_is_false(self):
         from soup_cli.utils.draft import same_tokenizer
 
-        class _Broken:
-            vocab_size = 32000
-
+        class _Broken(_FakeTok):
             def encode(self, text, add_special_tokens=False):
                 raise RuntimeError("crash")
 
@@ -506,7 +546,7 @@ class TestUniversalAssistedDecodingPlumbing:
             assert call_kwargs["tokenizer"] == target_tok
             assert call_kwargs["assistant_tokenizer"] == draft_tok
 
-    def test_measure_throughput_same_tokenizer_passes_no_assistant_tokenizer(self):
+    def test_measure_throughput_same_tokenizer_passes_no_assistant_tokenizer(self, monkeypatch):
         import torch
 
         from soup_cli.utils.draft import measure_throughput
@@ -517,16 +557,20 @@ class TestUniversalAssistedDecodingPlumbing:
 
         target_tok = _FakeTok(32000)
         draft_tok = _FakeTok(32000)
+        target_map = MagicMock(wraps=target_tok.get_vocab)
+        monkeypatch.setattr(target_tok, "get_vocab", target_map)
         mock_draft = MagicMock()
 
         tok_s = measure_throughput(
             mock_target,
             target_tok,
-            ["prompt"],
+            ["first", "second"],
             assistant_model=mock_draft,
             assistant_tokenizer=draft_tok,
             max_new_tokens=4,
         )
+        target_map.assert_called_once_with()
+        assert mock_target.generate.call_count == 3  # Warm-up plus both prompts.
         assert tok_s >= 0.0
         call_kwargs = mock_target.generate.call_args[1]
         assert call_kwargs["assistant_model"] == mock_draft

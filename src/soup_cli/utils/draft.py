@@ -29,7 +29,7 @@ import os
 import tempfile
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -303,22 +303,28 @@ def modelled_best_k(a: float, c: float) -> tuple[int, float]:
 def same_tokenizer(
     tok_a: "PreTrainedTokenizerBase", tok_b: "PreTrainedTokenizerBase"
 ) -> bool:
-    """True when two tokenizers are interchangeable for speculative decoding.
+    """Check whether the tokenizers can use Soup's shared-token-ID path.
 
-    Equal ``vocab_size`` AND identical ids over :data:`PROBE_CORPUS`. The probe
-    matters: a vocab-size check alone passes two 32000-token tokenizers that
-    disagree on every token, which would make the draft's proposals pure noise
-    (and ``assistant_model=`` silently produce garbage rather than fail).
-
-    A tokenizer that raises while encoding is treated as incompatible rather
-    than crashing the caller.
+    Require equal base vocabulary sizes and complete token-to-ID maps, including
+    added tokens. Equal maps can still encode text differently, so also compare
+    encodings of :data:`PROBE_CORPUS`. An unavailable map or failed probe returns False.
     """
     try:
         if not hasattr(tok_a, "vocab_size") or not hasattr(tok_b, "vocab_size"):
             # A tokenizer that cannot report its vocab size cannot be proven
             # compatible — refuse rather than assume.
             return False
-        if int(tok_a.vocab_size) != int(tok_b.vocab_size):
+        base_size = int(tok_a.vocab_size)
+        if base_size < 0 or base_size != int(tok_b.vocab_size):
+            return False
+        vocab_a, vocab_b = tok_a.get_vocab(), tok_b.get_vocab()
+        if not isinstance(vocab_a, Mapping) or not isinstance(vocab_b, Mapping):
+            return False
+        # A complete map includes the base vocabulary and may include added tokens.
+        if not vocab_a or len(vocab_a) < base_size:
+            return False
+        # Ordered map implementations can compare unequal solely on insertion order.
+        if vocab_a.items() != vocab_b.items():
             return False
         for probe in PROBE_CORPUS:
             ids_a = tok_a.encode(probe, add_special_tokens=False)
@@ -831,14 +837,31 @@ def measure_acceptance(
 
     Returns ``(accepted, total)`` summed over prompts.
     """
+    cross_tokenizer = draft_tokenizer
+    if draft_tokenizer is not None and same_tokenizer(tokenizer, draft_tokenizer):
+        cross_tokenizer = None
+    return _score_draft_pair(
+        target_model, draft_model, tokenizer, prompts,
+        max_new_tokens=max_new_tokens, cross_tokenizer=cross_tokenizer,
+    )
+
+
+def _score_draft_pair(
+    target_model: "PreTrainedModel",
+    draft_model: "PreTrainedModel",
+    tokenizer: "PreTrainedTokenizerBase",
+    prompts: Sequence[str],
+    *,
+    max_new_tokens: int,
+    cross_tokenizer: Optional["PreTrainedTokenizerBase"],
+) -> tuple[int, int]:
+    """Score an already classified pair. A shared token-ID space uses the target tokenizer."""
     import torch
 
     accepted = 0
     total = 0
     device = next(target_model.parameters()).device
     draft_device = next(draft_model.parameters()).device
-
-    is_same = draft_tokenizer is None or same_tokenizer(tokenizer, draft_tokenizer)
 
     for prompt in prompts:
         encoded = tokenizer(prompt, return_tensors="pt")
@@ -865,7 +888,7 @@ def measure_acceptance(
 
         actual = generated.cpu().tolist()
 
-        if is_same:
+        if cross_tokenizer is None:
             with torch.no_grad():
                 logits = draft_model(input_ids=full_ids.to(draft_device)).logits
 
@@ -880,9 +903,8 @@ def measure_acceptance(
             # the off-by-one fixture pins.
             accepted += count_accepted(proposals, actual)
         else:
-            assert draft_tokenizer is not None
             accepted += _cross_tokenizer_accepted(
-                draft_model, tokenizer, draft_tokenizer, prompt, full_ids[0].tolist(), prompt_len
+                draft_model, tokenizer, cross_tokenizer, prompt, full_ids[0].tolist(), prompt_len
             )
         total += len(actual)
 
@@ -912,6 +934,21 @@ def measure_throughput(
 
     device = next(model.parameters()).device
 
+    # Compare the vocabularies once, outside the timed generation loop.
+    assistant_kwargs = {}
+    if assistant_model is not None:
+        assistant_kwargs["assistant_model"] = assistant_model
+        assistant_kwargs["num_assistant_tokens"] = num_assistant_tokens
+        if assistant_tokenizer is not None and not same_tokenizer(tokenizer, assistant_tokenizer):
+            if not supports_universal_assisted_decoding():
+                raise RuntimeError(
+                    "Universal Assisted Decoding (cross-tokenizer speculative decoding) "
+                    "requires transformers with cross-tokenizer support. "
+                    "Please upgrade transformers (pip install --upgrade transformers)."
+                )
+            assistant_kwargs["tokenizer"] = tokenizer
+            assistant_kwargs["assistant_tokenizer"] = assistant_tokenizer
+
     def _generate(prompt: str) -> int:
         encoded = tokenizer(prompt, return_tensors="pt")
         input_ids = encoded["input_ids"].to(device)
@@ -924,22 +961,8 @@ def measure_throughput(
         mask = encoded.get("attention_mask", None)
         if mask is not None:
             kwargs["attention_mask"] = mask.to(device)
-        if assistant_model is not None:
-            kwargs["assistant_model"] = assistant_model
-            kwargs["num_assistant_tokens"] = num_assistant_tokens
-            if assistant_tokenizer is not None and not same_tokenizer(
-                tokenizer, assistant_tokenizer
-            ):
-                if not supports_universal_assisted_decoding():
-                    raise RuntimeError(
-                        "Universal Assisted Decoding (cross-tokenizer speculative decoding) "
-                        "requires transformers with cross-tokenizer support. "
-                        "Please upgrade transformers (pip install --upgrade transformers)."
-                    )
-                kwargs["tokenizer"] = tokenizer
-                kwargs["assistant_tokenizer"] = assistant_tokenizer
         with torch.no_grad():
-            out = model.generate(**kwargs)
+            out = model.generate(**kwargs, **assistant_kwargs)
         return int(out.shape[1] - input_ids.shape[1])
 
     _generate(prompts[0])  # warm-up, discarded

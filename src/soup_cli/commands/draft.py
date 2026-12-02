@@ -42,13 +42,13 @@ from soup_cli.utils.draft import (
     DRAFT_K_MAX,
     DRAFT_K_MIN,
     AcceptanceReport,
+    _score_draft_pair,
     acceptance_rate,
     breakeven_acceptance,
     classify_acceptance,
     draft_report_to_dict,
     latency_ratio,
     list_drafts,
-    measure_acceptance,
     measure_throughput,
     modelled_best_k,
     register_draft,
@@ -898,13 +898,13 @@ def measure(
         )
 
     try:
-        accepted, total = measure_acceptance(
+        accepted, total = _score_draft_pair(
             target_model,
             draft_model,
             target_tok,
             prompt_texts,
             max_new_tokens=max_new_tokens,
-            draft_tokenizer=draft_tok,
+            cross_tokenizer=draft_tok if is_cross_tok else None,
         )
     except Exception as exc:  # noqa: BLE001 — friendly error
         _fail(f"acceptance measurement failed: {exc}")

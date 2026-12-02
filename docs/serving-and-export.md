@@ -967,6 +967,8 @@ automatically routes through cross-tokenizer Universal Logit Distillation (`uld_
 A `soup shrink` output makes a good draft base: same tokenizer by construction.
 
 **Cross-tokenizer measurement.** When tokenizers differ, raw token IDs cannot be compared directly.
+Soup compares raw IDs only when both tokenizers report the same base vocabulary size, the same
+token-to-ID map (including added tokens), and matching encodings on its five probe strings.
 `soup draft measure` checks the draft's decoded continuation from the verified target prefix.
 After a mismatch, later tokens can earn credit when proposed again from the corrected prefix.
 JSON reports identify the method in `scoring_method` (`cross_tokenizer_prefix_v1` or
