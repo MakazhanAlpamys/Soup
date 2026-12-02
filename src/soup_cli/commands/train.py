@@ -41,6 +41,7 @@ from soup_cli.utils.gpu import (
     detect_device,
     get_gpu_info,
 )
+from soup_cli.utils.lora_scaling import lora_scaling_factor
 
 if TYPE_CHECKING:  # pragma: no cover - type hints only, no runtime import
     from soup_cli.config.schema import SoupConfig
@@ -1866,6 +1867,16 @@ def train(
             receipt.refuse("soup.config.invalid", exc)
         raise
 
+    # Preserve default provenance before runtime overrides assign config values.
+    default_quantization = (
+        cfg.training.quantization if "quantization" not in cfg.training.model_fields_set else None
+    )
+    default_lora_values = {
+        field: getattr(cfg.training.lora, field)
+        for field in ("r", "alpha")
+        if field not in cfg.training.lora.model_fields_set
+    }
+
     if cfg.backend == "mlx" and cfg.task == "embedding":
         for flag, requested in (
             ("--resume", resume), ("--hf-resume", hf_resume), ("--push-as", push_as),
@@ -2658,10 +2669,30 @@ def train(
         backend_label = "unsloth [green](fast mode)[/]"
 
     quant_label = cfg.training.quantization
+    if quant_label == default_quantization:
+        quant_label += " (default)"
     if cfg.training.quantization_aware == "quest":
         quant_label = "mixed W4/A4+A16 (QuEST fake quant)"
     elif cfg.training.quantization_aware:
         quant_label += " + QAT"
+
+    lora_cfg = cfg.training.lora
+    rank_label = f"r={lora_cfg.r}"
+    alpha_label = f"alpha={lora_cfg.alpha}"
+    if lora_cfg.r == default_lora_values.get("r"):
+        rank_label += " (default)"
+    if lora_cfg.alpha == default_lora_values.get("alpha"):
+        alpha_label += " (default)"
+    lora_label = f"{rank_label}, {alpha_label}"
+    if lora_cfg.r > 0:
+        try:
+            lora_scale = lora_scaling_factor(
+                lora_cfg.r, lora_cfg.alpha, use_rslora=lora_cfg.use_rslora,
+            )
+        except OverflowError:
+            lora_label += ", scale=out of range"
+        else:
+            lora_label += f", scale={lora_scale:.6g}"
 
     # v0.53.2 review-fix: classifier-family tasks train a sequence-classification
     # head, not a causal-LM LoRA — render "head" instead of LoRA r/alpha.
@@ -2672,19 +2703,12 @@ def train(
             f"Head:    [bold]num_labels={cfg.training.num_labels}, "
             f"kind={cfg.training.classifier_kind}[/]"
         )
-        if getattr(cfg.training, "classifier_lora", False) and cfg.training.lora.r > 0:
-            peft_line = (
-                head_line
-                + f"\nLoRA:    [bold]r={cfg.training.lora.r}, "
-                + f"alpha={cfg.training.lora.alpha} (SEQ_CLS)[/]"
-            )
+        if getattr(cfg.training, "classifier_lora", False) and lora_cfg.r > 0:
+            peft_line = f"{head_line}\nLoRA:    [bold]{lora_label} (SEQ_CLS)[/]"
         else:
             peft_line = head_line
     else:
-        peft_line = (
-            f"LoRA:    [bold]r={cfg.training.lora.r}, "
-            f"alpha={cfg.training.lora.alpha}[/]"
-        )
+        peft_line = f"LoRA:    [bold]{lora_label}[/]"
     # #353 review-fix: a wrong seed is invisible, which is how `training.seed`
     # reaching one wrapper out of nineteen survived releases. Report the value
     # the run actually trains at, and say when it is the unset default, so
