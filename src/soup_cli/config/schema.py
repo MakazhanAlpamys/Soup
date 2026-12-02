@@ -1410,7 +1410,7 @@ class LoraLayersConfig(BaseModel):
 
     @field_validator("k", "probe_rows", "interval_steps", "seed", mode="before")
     @classmethod
-    def _reject_boolean_numeric_inputs(cls, value: Any, info: ValidationInfo) -> Any:
+    def _reject_boolean_numeric_inputs(cls, value: Any, info: Any) -> Any:
         return _reject_boolean_numeric_field(cls, info.field_name, value)
 
     @field_validator("layers", mode="before")
