@@ -126,7 +126,8 @@ def sweep(
     max_runs: Optional[int] = typer.Option(
         None,
         "--max-runs",
-        help="Max number of runs (useful for random strategy)",
+        min=1,
+        help="Max number of runs (>= 1; default: every grid combination, up to 10 random draws)",
     ),
     name: Optional[str] = typer.Option(
         None,
@@ -457,6 +458,9 @@ def _generate_combinations(
     max_runs: Optional[int],
 ) -> list[dict]:
     """Generate parameter combinations based on strategy."""
+    if max_runs is not None and (isinstance(max_runs, bool) or max_runs < 1):
+        raise ValueError(f"max_runs must be >= 1, got {max_runs!r}")
+
     keys = list(sweep_params.keys())
     value_lists = [sweep_params[k] for k in keys]
 
@@ -472,7 +476,7 @@ def _generate_combinations(
         for vals in value_lists:
             total_possible *= len(vals)
 
-        num_runs = max_runs or min(total_possible, 10)
+        num_runs = min(total_possible, 10) if max_runs is None else max_runs
         num_runs = min(num_runs, total_possible)
 
         if num_runs >= total_possible:
@@ -489,7 +493,7 @@ def _generate_combinations(
     else:
         combos = []
 
-    if max_runs and len(combos) > max_runs:
+    if max_runs is not None and len(combos) > max_runs:
         combos = combos[:max_runs]
 
     return combos

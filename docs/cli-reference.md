@@ -3774,7 +3774,7 @@ Usage: `soup sweep [OPTIONS]`
 | `--param`, `-p` | text, repeatable |  |  | Parameter to sweep: key=val1,val2,val3 (e.g., lr=1e-5,2e-5,5e-5) |
 | `--sweep-config` | text |  |  | Path to a standalone sweep YAML (strategy/n_runs/seed/params) instead of --param; its strategy, n_runs and seed take precedence over --strategy/--max-runs |
 | `--strategy`, `-s` | text | `grid` |  | Search strategy: grid, random |
-| `--max-runs` | integer |  |  | Max number of runs (useful for random strategy) |
+| `--max-runs` | integer, at least 1 |  |  | Max number of runs (>= 1; default: every grid combination, up to 10 random draws) |
 | `--name`, `-n` | text |  |  | Sweep experiment name prefix |
 | `--dry-run` | flag | off |  | Show planned runs without executing |
 | `--early-stop` | float, at least 1.0 |  |  | Stop early if run's loss exceeds best loss by this factor, 1.0 or more (e.g. 1.5 = 50% worse). Unset: no early stop. |
