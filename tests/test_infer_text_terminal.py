@@ -36,8 +36,9 @@ def run_infer(tmp_path, monkeypatch):
 
 
 def _lines(result):
+    # An active Rich progress display clears the current line before diagnostics.
     return [
-        " ".join(line.strip("│ ").split())
+        " ".join(line.removeprefix("\x1b[2K").strip("│ ").split())
         for line in strip_ansi(result.output).splitlines()
     ]
 
@@ -108,6 +109,8 @@ def test_text_infer_load_error_is_literal_and_red(run_infer, monkeypatch):
 
 
 def test_text_infer_graph_generation_error_is_literal_and_red(run_infer, monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+
     def fail(*args, **kwargs):
         raise RuntimeError("generation stopped at batch-[copy]:rocket:")
 
