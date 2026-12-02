@@ -504,6 +504,12 @@ due within an accumulation group waits for its completed optimizer update. Load
 any saved directory with `mlx_lm.load("./llama-full")`, without the original base
 directory or `adapter_path`. Use a fresh output directory for each run.
 
+Dense MLX does not prune periodic checkpoints. Budget space for a complete
+model at each scheduled save and at the end of training. A new periodic
+checkpoint appears under `checkpoint-*` only after all its files have been
+written. If the process is killed during a save, a hidden `.soup-checkpoint-*`
+directory can remain. Remove it after confirming the run has stopped.
+
 LoRA plus freeze settings, non-default LoRA controls, vocabulary expansion, LISA,
 Spectrum, distributed training, `--resume` and `--hf-resume` remain refused.
 Checkpoints contain model weights rather than exact optimizer/RNG training state

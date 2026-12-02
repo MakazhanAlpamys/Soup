@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Callable
 
 from soup_cli.config.schema import SoupConfig
@@ -81,15 +83,27 @@ def prepare_full_model(model: Any, config: SoupConfig) -> dict:
 def save_full_model(
     path: Path, model: Any, tokenizer: Any, model_config: dict, metadata: dict,
 ) -> None:
-    """Save all parameters, including frozen tensors, without depending on the base path."""
+    """Save a standalone model, publishing a new directory after all files are written."""
     import json
 
     from mlx_lm.utils import save_config, save_model
 
-    save_model(path, model)
-    save_config(dict(model_config), path / "config.json")
-    tokenizer.save_pretrained(path)
-    (path / "training_config.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    with ExitStack() as stack:
+        # The final run directory already holds checkpoints and logs. Stage only new directories.
+        target = path
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            staging = stack.enter_context(
+                TemporaryDirectory(prefix=".soup-checkpoint-", dir=path.parent)
+            )
+            target = Path(staging) / path.name
+
+        save_model(target, model)
+        save_config(dict(model_config), target / "config.json")
+        tokenizer.save_pretrained(target)
+        (target / "training_config.json").write_text(json.dumps(metadata, indent=2) + "\n")
+        if target != path:
+            target.rename(path)
 
 
 def train_full(
