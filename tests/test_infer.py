@@ -1,6 +1,7 @@
 """Tests for soup infer — batch inference command."""
 
 import json
+import os
 from unittest.mock import MagicMock, PropertyMock
 
 import pytest
@@ -233,6 +234,53 @@ class TestReadPrompts:
             {"prompt": prompt, "response": f"echo: {prompt}", "tokens_generated": 1}
             for prompt in prompts
         ]
+
+    @pytest.mark.parametrize(
+        "alias", ["same-path", "hard-link", "asr-task"]
+    )
+    def test_cli_refuses_output_that_aliases_the_input(
+        self, tmp_path, monkeypatch, alias,
+    ):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        input_path = tmp_path / "prompts.jsonl"
+        input_path.write_text(
+            json.dumps({"prompt": "first", "prompt_id": "retain_me"}) + "\n",
+            encoding="utf-8",
+        )
+        original = input_path.read_bytes()
+        output_path = (
+            input_path
+            if alias in ("same-path", "asr-task")
+            else tmp_path / "prompts-alias.jsonl"
+        )
+        if alias == "hard-link":
+            os.link(input_path, output_path)
+
+        def fail_model_load(*args, **kwargs):
+            raise AssertionError(
+                "the model must not load when --output aliases --input"
+            )
+
+        monkeypatch.setattr(
+            "soup_cli.commands.infer._load_model", fail_model_load
+        )
+        task = ["--task", "asr"] if alias == "asr-task" else []
+        result = CliRunner().invoke(app, [
+            "infer", "--model", "fake/model",
+            "--input", str(input_path), "--output", str(output_path),
+            "--device", "cpu",
+            *task,
+        ])
+
+        assert result.exit_code == 2, (result.output, repr(result.exception))
+        collapsed = " ".join(strip_ansi(result.output).split())
+        assert "same file" in collapsed
+        assert "--output" in collapsed
+        assert input_path.read_bytes() == original
 
 
 class TestPromptDependentBatchPairing:
