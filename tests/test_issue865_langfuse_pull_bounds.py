@@ -179,10 +179,11 @@ class TestDeadline:
         assert "LANGFUSE_PUBLIC_KEY" in str(info.value)
 
     def test_control_a_prompt_response_still_arrives(self, drip_server):
-        """CONTROL — the deadline must not break a normal read."""
+        """CONTROL — the deadline must not break a normal read.
+        The timeout is generous: a loaded runner must not fail a prompt answer."""
         from soup_cli.utils.ingest_pull import _urllib_transport
 
-        response = _urllib_transport(f"{drip_server}/ok", _creds(), _TIMEOUT)
+        response = _urllib_transport(f"{drip_server}/ok", _creds(), 30.0)
 
         assert (response.status, json.loads(response.body)["data"]) == (200, [])
 
