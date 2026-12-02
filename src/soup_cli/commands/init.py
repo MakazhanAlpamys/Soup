@@ -166,15 +166,47 @@ def init(
         config_text = _interactive_wizard()
 
     _write_config(output, config_text)
+
+    train_path = None
+    if template == "chat":
+        import yaml
+
+        from soup_cli.utils.yaml_limits import (
+            MAX_CONFIG_BYTES,
+            YamlLimitError,
+            load_yaml_limited,
+        )
+
+        try:
+            parsed = load_yaml_limited(config_text, "soup.yaml", max_bytes=MAX_CONFIG_BYTES)
+            if isinstance(parsed, dict) and isinstance(parsed.get("data"), dict):
+                train_path = parsed["data"].get("train")
+        except (yaml.YAMLError, YamlLimitError):
+            pass
+
+    if isinstance(train_path, str) and not Path(train_path).exists():
+        receipt_text = Text.assemble(
+            ("Config saved to ", "bold green"),
+            terminal_text(output_path, style="bold green"),
+            "\n\nNext step: ",
+            ("soup train --config ", "bold"),
+            terminal_text(output_path, style="bold"),
+            "\n\nProvide training data at ",
+            (str(train_path), "bold"),
+            " (or edit data.train in the config) before running.",
+        )
+    else:
+        receipt_text = Text.assemble(
+            ("Config saved to ", "bold green"),
+            terminal_text(output_path, style="bold green"),
+            "\n\nNext step: ",
+            ("soup train --config ", "bold"),
+            terminal_text(output_path, style="bold"),
+        )
+
     console.print(
         Panel(
-            Text.assemble(
-                ("Config saved to ", "bold green"),
-                terminal_text(output_path, style="bold green"),
-                "\n\nNext step: ",
-                ("soup train --config ", "bold"),
-                terminal_text(output_path, style="bold"),
-            ),
+            receipt_text,
             title="Ready!",
         )
     )

@@ -1,4 +1,4 @@
-"""HostMemoryBudget: atomic leases that two consumers share without overbooking."""
+"""Host-memory budget: atomic leases and the weights source that draws on one."""
 
 import pytest
 
@@ -61,4 +61,54 @@ def test_two_concurrent_consumers_cannot_overbook():
     for lease in leases:
         if lease:
             lease.close()
+    assert budget.used_bytes == 0
+
+
+def test_weights_source_leases_its_share_and_releases_it_on_close(tmp_path):
+    from soup_cli.utils.partial_ram_source import PartialRamBudget, PartialRamSource
+    from tests.test_stream_partial_ram import shards
+
+    paths, specs = shards(tmp_path)
+    budget = HostMemoryBudget(1_000_000, reserved_bytes=200)
+    source = PartialRamSource(
+        str(tmp_path),
+        5,
+        specs,
+        pin=False,
+        shard_paths=paths,
+        budget=PartialRamBudget(1_000_000, 200, 136),
+        host_budget=budget,
+    )
+    try:
+        assert 200 < budget.used_bytes < 1_000_000
+        assert budget.used_bytes == 200 + source.host_allocated_bytes
+    finally:
+        source.close()
+    assert budget.used_bytes == 200
+
+
+def test_weights_source_refuses_a_budget_that_does_not_match_its_envelope(tmp_path):
+    from soup_cli.utils.partial_ram_source import PartialRamBudget, PartialRamSource
+    from tests.test_stream_partial_ram import shards
+
+    paths, specs = shards(tmp_path)
+    with pytest.raises(ValueError, match="shared host budget must match"):
+        PartialRamSource(
+            str(tmp_path),
+            5,
+            specs,
+            pin=False,
+            shard_paths=paths,
+            budget=PartialRamBudget(1_000_000, 200, 136),
+            host_budget=HostMemoryBudget(900_000, reserved_bytes=200),
+        )
+
+
+def test_a_failed_second_reservation_leaves_the_first_charged():
+    budget = HostMemoryBudget(100)
+    lease = budget.reserve("stream.weights", 90)
+    with pytest.raises(MemoryError):
+        budget.reserve("second.consumer", 20)
+    assert budget.used_bytes == 90
+    lease.close()
     assert budget.used_bytes == 0

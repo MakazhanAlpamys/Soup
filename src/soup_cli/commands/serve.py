@@ -630,16 +630,27 @@ def serve(
         )
         raise typer.Exit(1)
 
-    # The conversation log, the thumbs database and the feedback log live in the
-    # transformers app. The vLLM, SGLang and MII apps never receive them, so the
-    # flags used to be accepted and then do nothing: refuse instead.
+    # #1811 — the conversation log, the thumbs database, the feedback log,
+    # the structured-output constraint, the reasoning parser and the trace
+    # writer live in the transformers app. The vLLM, SGLang and MII apps never
+    # receive them, so the flags used to be accepted and then do nothing:
+    # refuse instead. ``structured_output`` is compared stripped and lowered,
+    # like ``validate_mode`` does, so ``off``, ``OFF`` and `` Off `` all mean
+    # "no constraint" and are not refused.
     if backend != "transformers":
-        for _flag, _value in (
-            ("--trace-log", trace_log),
-            ("--record-thumbs", record_thumbs),
-            ("--feedback-log", feedback_log),
+        for _flag, _given in (
+            (
+                "--structured-output",
+                (structured_output or "off").strip().lower() != "off",
+            ),
+            ("--json-schema", json_schema is not None),
+            ("--regex-pattern", regex_pattern is not None),
+            ("--reasoning-parser", reasoning_parser is not None),
+            ("--trace-log", trace_log is not None),
+            ("--record-thumbs", record_thumbs is not None),
+            ("--feedback-log", feedback_log is not None),
         ):
-            if _value is not None:
+            if _given:
                 console.print(
                     f"[red]{_flag} requires --backend transformers[/] "
                     f"(the {for_terminal(backend)} backend does not support it, so the "

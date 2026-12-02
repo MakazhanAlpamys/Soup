@@ -670,7 +670,7 @@ Usage: `soup bench infer [OPTIONS] MODEL`
 | `--prompts-file` | text |  |  | Path to custom prompts file (.txt or .jsonl) |
 | `--p50` | flag | off |  | Print p50 (median) per-prompt latency. v0.53.9 #26. |
 | `--p95` | flag | off |  | Print p95 per-prompt latency. v0.53.9 #26. |
-| `--backend` | text | `auto` |  | Inference backend hint: auto (default) \| transformers \| mlx. v0.53.9 #28. |
+| `--backend` | text | `auto` |  | auto (default) \| transformers. soup bench measures the transformers engine; another backend is refused, and an auto-detected one is named and benchmarked as transformers (#1811). |
 | `--cuda-graphs` | flag | off |  | Experimental CUDA graph decode for resident, unquantized Qwen2/Llama models. |
 
 ### `soup bench train`
@@ -1528,7 +1528,7 @@ Usage: `soup data recipe [OPTIONS] PATH`
 
 ### `soup data register`
 
-Register a local dataset by name for use in soup.yaml.
+Record a local dataset under a name in \~/.soup/datasets.json (listed by 'soup data registry'); data.train in soup.yaml takes the file path, not the registered name.
 
 Usage: `soup data register [OPTIONS] [NAME_ARG] [PATH_ARG]`
 
@@ -2259,7 +2259,7 @@ Usage: `soup eval export-check [OPTIONS]`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `--adapter` | text |  | yes | Path to the LoRA adapter directory used as the reference. Its base model is auto-detected from adapter_config.json unless --base is supplied. |
-| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge'). Standalone GGUF, ONNX, and MLX fused directories are refused with a diagnostic. |
+| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge') or a standalone .gguf file (run through llama-cli). Standalone ONNX and MLX fused directories are refused with a diagnostic. |
 | `--base` | text |  |  | Base model path or HuggingFace Hub id. Auto-detected from adapter_config.json when absent. |
 | `--prompts` | text |  |  | Path to prompts file (JSONL or plain text, one per line). Must be provided: give --prompts to specify representative evaluation prompts. |
 | `--min-agreement` | float, 0.0 to 1.0 | `0.8` |  | Minimum required average character-overlap agreement between the exported model and adapter reference on prompts where the adapter changes behavior. Range \[0.0, 1.0]. Default 0.80. |
@@ -2437,7 +2437,7 @@ Usage: `soup export [OPTIONS]`
 | `--base`, `-b` | text |  |  | Base model ID (for LoRA adapters). Auto-detected if not set. |
 | `--llama-cpp` | text |  |  | Path to llama.cpp directory. Auto-detected or cloned to \~/.soup/llama.cpp |
 | `--onnx-task` | text | `text-generation` |  | ONNX export task: text-generation (causal LM) or feature-extraction (embedding) |
-| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. |
+| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. Validation loads the source model on CPU in float32 (about 4 bytes per parameter for weights alone). |
 | `--prompts` | text |  |  | Explicit text/JSONL prompts for --validate-onnx (at most 32). |
 | `--atol` | float |  |  | Absolute logits tolerance for --validate-onnx. Default 1e-4 (FP32 smoke check, not a quality threshold). |
 | `--deploy` | text |  |  | Auto-deploy after export. Currently supported: ollama |
@@ -3239,7 +3239,7 @@ Usage: `soup quantize [OPTIONS] MODEL_PATH`
 |---|---|---|---|---|
 | `MODEL_PATH` | text |  | yes | Source checkpoint (safetensors directory or single .safetensors). |
 | `--to` | text | `gguf` |  | Target format: gguf \| onnx \| tensorrt. |
-| `--bits` | integer | `4` |  | Quantization bits (1-16; respected by gguf). |
+| `--bits` | integer | `4` |  | Quantization bits (gguf: 4, 5, 8, or 16; 1-16 accepted for onnx/tensorrt). |
 | `--output`, `-o` | text |  |  | Destination directory (default: &lt;model_path>-&lt;to>). |
 
 ## `soup quickstart`

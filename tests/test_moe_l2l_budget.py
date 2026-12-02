@@ -51,6 +51,20 @@ def test_expert_input_dtype_is_independent_of_host_storage():
     assert plan.host_bytes == 3840
 
 
+@pytest.mark.parametrize(("pin", "oracle_bytes"), [(False, 1760), (True, 2048)])
+def test_oracle_slabs_are_charged_in_addition_to_mbr_records(pin, oracle_bytes):
+    args = {**PLAN_ARGS, "pin": pin}
+    baseline = plan_moe_l2l(HostMemoryBudget(100_000), **args)
+    limit = baseline.host_bytes + oracle_bytes
+    plan = plan_moe_l2l(HostMemoryBudget(limit), **args, routing_oracle=True, num_experts=8)
+    assert plan.effective_k == 4
+    assert plan.host_bytes == limit
+    assert plan.routing_record_bytes == baseline.routing_record_bytes
+    assert plan.routing_oracle_bytes == oracle_bytes
+    short = plan_moe_l2l(HostMemoryBudget(limit - 1), **args, routing_oracle=True, num_experts=8)
+    assert short.effective_k == 3
+
+
 def test_selection_uses_remaining_budget_and_all_integer_window_sizes():
     budget = HostMemoryBudget(40_000, reserved_bytes=961)
     staging = budget.reserve("reader staging", 4600)
@@ -239,3 +253,30 @@ def test_fp8_scale_slab_rounding_changes_the_admitted_window(limit, expected_k):
     )
     assert plan.effective_k == expected_k
     assert plan.host_bytes == (74 if expected_k == 2 else 114)
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"routing_oracle": 1}, "MoE L2L routing_oracle must be a bool"),
+        (
+            {"codec": "fp8_e4m3"},
+            "MoE L2L routing_oracle requires uncompressed L2L activations",
+        ),
+        ({"num_experts": None}, "MoE L2L routing_oracle requires num_experts >= experts_per_token"),
+        ({"num_experts": True}, "MoE L2L routing_oracle requires num_experts >= experts_per_token"),
+        ({"num_experts": 2}, "MoE L2L routing_oracle requires num_experts >= experts_per_token"),
+    ],
+)
+def test_a_bad_oracle_plan_is_refused(options, message):
+    settings = {**PLAN_ARGS, "routing_oracle": True, "num_experts": 8, **options}
+    with pytest.raises(ValueError) as caught:
+        plan_moe_l2l(HostMemoryBudget(10**6), **settings)
+    assert str(caught.value) == message
+
+
+def test_an_oracle_plan_accepts_every_expert_chosen():
+    plan = plan_moe_l2l(
+        HostMemoryBudget(10**6), **PLAN_ARGS, routing_oracle=True, num_experts=3,
+    )
+    assert plan.routing_oracle_bytes > 0

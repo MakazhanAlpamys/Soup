@@ -29,20 +29,28 @@ Verdict taxonomy (matching the Soup gate taxonomy):
   NO_EVIDENCE   — no live prompts exposed an adapter change, or only stubs
                   ran, so fidelity cannot be verified; exit 2.
 
-Only HuggingFace safetensors directories are supported for live
-generation.  Standalone GGUF files, MLX-fused directories, and other
-formats are refused with exit 3 and a diagnostic naming the limitation.
+Only HuggingFace safetensors directories and standalone GGUF files are
+supported for live generation. A GGUF file is run through the pinned
+llama.cpp ``llama-cli`` binary (the same toolchain ``soup export`` pins
+for conversion); its verdict rests on greedy-output agreement alone,
+because llama.cpp's perplexity tool is not wired through the llama proxy
+allowlist and the logprobs of a generated continuation are not the
+prompt-text NLL the HuggingFace stages report. ONNX, TensorRT, and
+MLX-fused artifacts are refused with exit 3 and a diagnostic naming the
+limitation.
 """
 
 from __future__ import annotations
 
 import math
 import os
+import subprocess  # noqa: S404 — list-args invocation only, never a shell
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Protocol, Union
 
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, strip_control
 
 if TYPE_CHECKING:
     from rich.table import Table
@@ -53,8 +61,9 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 
 #: Suffixes that belong to formats we cannot run live generation against.
+#: (GGUF is handled separately above — it runs through llama-cli.)
 _REFUSED_SUFFIXES: frozenset[str] = frozenset({
-    ".gguf", ".onnx", ".plan", ".engine", ".trt",
+    ".onnx", ".plan", ".engine", ".trt",
 })
 
 #: Weight filenames that indicate an MLX-fused directory.
@@ -67,9 +76,10 @@ def classify_artifact(path: Path) -> str:
     """Return a short format label or raise ValueError for unsupported formats.
 
     Returns ``'hf'`` for directories that look like HuggingFace
-    safetensors models (or merged LoRA outputs).
+    safetensors models (or merged LoRA outputs) and ``'gguf'`` for
+    standalone GGUF files, which are run through ``llama-cli``.
 
-    Raises ``ValueError`` with a human-readable message for GGUF, ONNX,
+    Raises ``ValueError`` with a human-readable message for ONNX,
     TensorRT, and MLX-fused artifacts so the CLI can exit with
     EXIT_USAGE_ERROR (3) and a clear diagnostic.
     """
@@ -80,17 +90,13 @@ def classify_artifact(path: Path) -> str:
     if path.is_file():
         suffix = path.suffix.lower()
         if suffix == ".gguf":
-            raise ValueError(
-                f"'{path}' is a standalone GGUF file. "
-                "export-check does not support standalone GGUF files; "
-                "run 'soup llama cli' or use llama-cli directly to "
-                "validate GGUF generation."
-            )
+            return "gguf"
         if suffix in _REFUSED_SUFFIXES:
             raise ValueError(
                 f"'{path}' has suffix '{suffix}'. "
                 "export-check only supports HuggingFace merged-model directories "
-                f"(safetensors). Unsupported format: '{suffix}'."
+                f"(safetensors) and standalone GGUF files. "
+                f"Unsupported format: '{suffix}'."
             )
         raise ValueError(
             f"'{path}' is a file with an unrecognised suffix '{path.suffix}'. "
@@ -188,6 +194,12 @@ class GenerationOutput:
 class ModelEvaluator(Protocol):
     """Protocol for model evaluation in export-check."""
 
+    #: False when this evaluator cannot report prompt-text NLL (the GGUF
+    #: evaluator runs through llama-cli, which has no prompt-NLL path).
+    #: The run functions then skip NLL for that stage and the verdict rests
+    #: on greedy-output agreement alone.
+    supports_nll: bool
+
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
         """Run greedy decoding on prompt and return text and generated token IDs."""
         ...
@@ -199,6 +211,8 @@ class ModelEvaluator(Protocol):
 
 class FunctionModelEvaluator:
     """Adapts a text or token-aware callable into a ModelEvaluator."""
+
+    supports_nll = True
 
     def __init__(
         self,
@@ -266,6 +280,10 @@ class ExportCheckPromptRow:
     #: Similarity of exported vs base (1.0 = identical).
     agree_export_base: float
     #: 0-based index of first divergent token between exported and ref (None if identical).
+    #: None for GGUF runs: llama-cli prints text, not token IDs, so the
+    #: exported token list is UTF-8 bytes and the column would report a
+    #: divergence at 0 even when the texts are equal. The character
+    #: position below is reported instead.
     first_divergent_token: Optional[int]
     #: Position of first divergent character between exported and ref (legacy char offset).
     first_divergent_char: Optional[int]
@@ -307,6 +325,9 @@ class ExportCheckResult:
     exported_nll: Optional[float] = None
     verdict: str = "PASS"
     stub: bool = False
+    #: Absolute path of the llama-cli binary that ran the exported stage,
+    #: for GGUF runs; None for safetensors runs and stub runs.
+    llama_cli: Optional[str] = None
 
     def to_json(self) -> str:
         import json
@@ -327,6 +348,16 @@ class ExportCheckResult:
             for field in ("prompt", "base_output", "ref_output", "exported_output"):
                 row[field] = for_terminal(row[field])
 
+        # What the verdict rested on: without an exported NLL (GGUF runs —
+        # llama-cli has no prompt-text NLL path) it is greedy-output
+        # agreement only; with one, the NLL closer-to-base check also ran.
+        if self.stub:
+            verdict_basis = "stub generators"
+        elif self.exported_nll is None:
+            verdict_basis = "greedy agreement only"
+        else:
+            verdict_basis = "greedy agreement and NLL"
+
         payload: dict[str, Any] = {
             "overall_agreement": self.overall_agreement,
             "exact_match_rate": self.exact_match_rate,
@@ -334,9 +365,11 @@ class ExportCheckResult:
             "delta_lost": self.delta_lost,
             "passed": self.passed,
             "verdict": self.verdict,
+            "verdict_basis": verdict_basis,
             "base_nll": self.base_nll,
             "ref_nll": self.ref_nll,
             "exported_nll": self.exported_nll,
+            "llama_cli": self.llama_cli,
             "rows": rows,
         }
         if self.stub:
@@ -453,6 +486,18 @@ def load_prompts_file(path: str) -> list[str]:
     return result
 
 
+def _normalize_completion(text: str) -> str:
+    """Strip trailing newlines for comparison — one rule, both sides.
+
+    The GGUF parser used to strip them while the HF stages did not, so a
+    completion ending in newlines counted as a difference of the export
+    even when the text was the same. The rule lives here only and is
+    applied to all three stages in the comparison functions; the raw
+    generation text stays untouched everywhere else.
+    """
+    return text.rstrip("\n")
+
+
 def _compare_one(
     *,
     prompt: str,
@@ -465,15 +510,26 @@ def _compare_one(
     ref_res = ref_eval.generate(prompt)
     exp_res = exported_eval.generate(prompt)
 
-    base_out = base_res.text
-    ref_out = ref_res.text
-    exp_out = exp_res.text
+    # One trailing-newline rule for both sides (see _normalize_completion):
+    # the rows hold the compared text, so the rule is applied here, before
+    # any agreement, exact-match, or divergence is computed.
+    base_out = _normalize_completion(base_res.text)
+    ref_out = _normalize_completion(ref_res.text)
+    exp_out = _normalize_completion(exp_res.text)
 
     adapter_active = (base_out != ref_out) or (base_res.token_ids != ref_res.token_ids)
     agree_exp_ref = _char_overlap_ratio(exp_out, ref_out)
     agree_exp_base = _char_overlap_ratio(exp_out, base_out)
     first_div_char = _first_divergent_pos(exp_out, ref_out)
-    first_div_tok = _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+    # A GGUF run has no token IDs: llama-cli prints text, so the exported
+    # token list is UTF-8 bytes and comparing it against HF token IDs
+    # reports a divergence at 0 even when the texts are equal. The row
+    # keeps the character position instead; the token column stays empty.
+    first_div_tok = (
+        None
+        if isinstance(exported_eval, LlamaCppGGUFBackendEvaluator)
+        else _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+    )
 
     if not adapter_active:
         verdict = "INACTIVE"
@@ -510,21 +566,31 @@ def _aggregate_rows_and_nll(
     exp_nll_val: Optional[float],
     min_agreement: float,
     stub: bool,
+    llama_cli: Optional[str] = None,
 ) -> ExportCheckResult:
     """Shared aggregation logic used by run_export_check and
     run_export_check_from_factories.
     """
     rows: list[ExportCheckPromptRow] = []
     for prompt, base_res, ref_res, exp_res in zip(prompts, base_outputs, ref_outputs, exp_outputs):
-        base_out = base_res.text
-        ref_out = ref_res.text
-        exp_out = exp_res.text
+        # One trailing-newline rule for both sides (see _normalize_completion).
+        base_out = _normalize_completion(base_res.text)
+        ref_out = _normalize_completion(ref_res.text)
+        exp_out = _normalize_completion(exp_res.text)
 
         adapter_active = (base_out != ref_out) or (base_res.token_ids != ref_res.token_ids)
         agree_exp_ref = _char_overlap_ratio(exp_out, ref_out)
         agree_exp_base = _char_overlap_ratio(exp_out, base_out)
         first_div_char = _first_divergent_pos(exp_out, ref_out)
-        first_div_tok = _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+        # A GGUF run has no token IDs (llama_cli is set only for GGUF
+        # runs): the exported token list is UTF-8 bytes, and comparing it
+        # against HF token IDs reports a divergence at 0 even when the
+        # texts are equal. The row keeps the character position instead.
+        first_div_tok = (
+            None
+            if llama_cli is not None
+            else _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+        )
 
         if not adapter_active:
             row_verdict = "INACTIVE"
@@ -608,6 +674,7 @@ def _aggregate_rows_and_nll(
         exported_nll=exp_nll_val,
         verdict=verdict,
         stub=stub,
+        llama_cli=llama_cli,
     )
 
 
@@ -669,8 +736,11 @@ def run_export_check_from_factories(
     base_eval = base_factory()
     base_outputs = [base_eval.generate(p) for p in effective_prompts]
     base_nll_val: Optional[float] = None
-    if compute_nll and not stub:
+    if compute_nll and not stub and getattr(base_eval, "supports_nll", True):
         base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
+    # Keep the base tokenizer and its prompt limit for the GGUF check in
+    # pass 3: the model itself is released, the tokenizer is small.
+    base_tokenizer, base_prompt_limit = _hf_prompt_tokenizer_and_limit(base_eval)
     del base_eval
     gc.collect()
 
@@ -678,17 +748,25 @@ def run_export_check_from_factories(
     ref_eval = ref_factory()
     ref_outputs = [ref_eval.generate(p) for p in effective_prompts]
     ref_nll_val: Optional[float] = None
-    if compute_nll and not stub:
+    if compute_nll and not stub and getattr(ref_eval, "supports_nll", True):
         ref_nll_val = _validate_finite_nll("reference", ref_eval.compute_nll(effective_prompts))
     del ref_eval
     gc.collect()
 
     # --- Pass 3: exported model ---
     exp_eval = exported_factory()
+    _refuse_gguf_overlong_prompts(
+        prompts=effective_prompts,
+        exported_eval=exp_eval,
+        tokenizer=base_tokenizer,
+        max_prompt_tokens=base_prompt_limit,
+    )
     exp_outputs = [exp_eval.generate(p) for p in effective_prompts]
     exp_nll_val: Optional[float] = None
-    if compute_nll and not stub:
+    if compute_nll and not stub and getattr(exp_eval, "supports_nll", True):
         exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
+    # The report names the binary that ran the exported stage (GGUF runs).
+    exp_llama_cli = getattr(exp_eval, "llama_cli_path", None)
     del exp_eval
     gc.collect()
 
@@ -702,6 +780,7 @@ def run_export_check_from_factories(
         exp_nll_val=exp_nll_val,
         min_agreement=min_agreement,
         stub=stub,
+        llama_cli=exp_llama_cli,
     )
 
 
@@ -751,18 +830,35 @@ def run_export_check(
     ref_eval = _coerce_evaluator(ref_gen)
     exp_eval = _coerce_evaluator(exported_gen)
 
+    _base_tokenizer, _base_prompt_limit = _hf_prompt_tokenizer_and_limit(base_eval)
+    _refuse_gguf_overlong_prompts(
+        prompts=effective_prompts,
+        exported_eval=exp_eval,
+        tokenizer=_base_tokenizer,
+        max_prompt_tokens=_base_prompt_limit,
+    )
+
     base_outputs = [base_eval.generate(p) for p in effective_prompts]
     ref_outputs = [ref_eval.generate(p) for p in effective_prompts]
     exp_outputs = [exp_eval.generate(p) for p in effective_prompts]
 
-    # NLL over the --prompts texts (all three evaluators are still in scope here)
+    # NLL over the --prompts texts (all three evaluators are still in scope here).
+    # A stage whose evaluator cannot report NLL (supports_nll False, e.g. the
+    # GGUF evaluator) keeps None; the aggregate then skips the NLL
+    # closer-to-base check and the verdict rests on generation agreement.
     base_nll_val: Optional[float] = None
     ref_nll_val: Optional[float] = None
     exp_nll_val: Optional[float] = None
     if compute_nll and not stub:
-        base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
-        ref_nll_val = _validate_finite_nll("reference", ref_eval.compute_nll(effective_prompts))
-        exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
+        if getattr(base_eval, "supports_nll", True):
+            base_nll_val = _validate_finite_nll("base", base_eval.compute_nll(effective_prompts))
+        if getattr(ref_eval, "supports_nll", True):
+            ref_nll_val = _validate_finite_nll("reference", ref_eval.compute_nll(effective_prompts))
+        if getattr(exp_eval, "supports_nll", True):
+            exp_nll_val = _validate_finite_nll("exported", exp_eval.compute_nll(effective_prompts))
+
+    # The report names the binary that ran the exported stage (GGUF runs).
+    exp_llama_cli = getattr(exp_eval, "llama_cli_path", None)
 
     return _aggregate_rows_and_nll(
         prompts=effective_prompts,
@@ -774,6 +870,7 @@ def run_export_check(
         exp_nll_val=exp_nll_val,
         min_agreement=min_agreement,
         stub=stub,
+        llama_cli=exp_llama_cli,
     )
 
 
@@ -784,20 +881,30 @@ def run_export_check(
 class HFCausalLMEvaluator:
     """Evaluates a causal LM: greedy text generation and masked NLL computation."""
 
+    supports_nll = True
+
     def __init__(self, model: Any, tokenizer: Any) -> None:
         self.model = model
         self.tokenizer = tokenizer
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
 
+    def max_prompt_tokens(self, max_new_tokens: int = 128) -> int:
+        """Longest prompt, in tokens, that :meth:`generate` passes uncut.
+
+        generate() truncates the prompt to the model context minus the new
+        tokens it will generate; a longer prompt loses its head there.
+        """
+        max_pos = getattr(self.model.config, "n_positions", None) or getattr(
+            self.model.config, "max_position_embeddings", 2048
+        )
+        return max(1, max_pos - max_new_tokens)
+
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
         if not prompt:
             return GenerationOutput(text="", token_ids=[])
 
-        max_pos = getattr(self.model.config, "n_positions", None) or getattr(
-            self.model.config, "max_position_embeddings", 2048
-        )
-        max_prompt_len = max(1, max_pos - max_new_tokens)
+        max_prompt_len = self.max_prompt_tokens(max_new_tokens)
         inputs = self.tokenizer(
             prompt, return_tensors="pt", truncation=True, max_length=max_prompt_len
         )
@@ -844,6 +951,23 @@ class HFCausalLMEvaluator:
         total_loss = float(loss_flat.sum().item())
         total_tokens = float(shift_mask.sum().item())
         return total_loss / total_tokens if total_tokens > 0 else 0.0
+
+
+def _hf_prompt_tokenizer_and_limit(
+    evaluator: ModelEvaluator,
+) -> tuple[Optional[Any], Optional[int]]:
+    """Return (tokenizer, prompt-token limit) for an HF evaluator.
+
+    Returns (None, None) for evaluators without a tokenizer or a prompt
+    limit (stubs, the GGUF evaluator): there is nothing to check a prompt
+    length against. The tokenizer alone is small (no model weights), so
+    callers may hold it while the model itself is released.
+    """
+    tokenizer = getattr(evaluator, "tokenizer", None)
+    limit_fn = getattr(evaluator, "max_prompt_tokens", None)
+    if tokenizer is None or not callable(limit_fn):
+        return None, None
+    return tokenizer, limit_fn()
 
 
 def make_hf_evaluator(
@@ -924,6 +1048,331 @@ def make_hf_adapter_generator(
     return _generate
 
 
+# ---------------------------------------------------------------------------
+# GGUF evaluation through llama.cpp (#2048, GGUF slice)
+# ---------------------------------------------------------------------------
+
+#: Default per-prompt wall-clock budget for one llama-cli run, in seconds.
+#: A tiny CPU model answers in seconds; 120 s bounds a hung binary without
+#: failing a slow cold start, and the whole GGUF stage stays bounded by
+#: prompts x timeout.
+_DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS = 120
+
+#: Maximum stderr tail kept in a llama-cli failure message, in characters.
+#: The binary prints model-load lines on failure; the tail is where the
+#: cause is, and the cap keeps the diagnostic readable.
+_LLAMA_CLI_STDERR_TAIL_CHARS = 500
+
+#: Jinja chat template passed to llama-cli so it feeds the prompt through
+#: untouched. llama-cli wraps ``-p`` in a chat template — the model's own,
+#: or its ChatML default when the GGUF carries none — so without this the
+#: model sees ``<|im_start|>user ... <|im_end|>`` around the prompt and
+#: generates template echo instead of a continuation. This template renders
+#: only the message content, which is exactly the raw prompt the HF stages
+#: run. Verified on b12423: with it, llama-cli's greedy output matches the
+#: HF greedy output byte-for-byte on real GPT-2 and on the tiny trained
+#: models; without it, the same runs diverge (the GGUF answered
+#: ``<|im_end|>`` on real GPT-2).
+_LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH = (
+    "{%- for message in messages -%}{{ message.content }}{%- endfor -%}"
+)
+
+
+def find_llama_cli(*, explicit: Optional[str] = None) -> str:
+    """Return the absolute path of the llama-cli binary export-check runs.
+
+    Search order (first hit wins):
+    1. ``explicit`` — a path passed by the caller (e.g. ``--llama-cli``).
+    2. The ``build/bin``, ``bin``, and top-level directories of the
+       llama.cpp checkout named by ``$LLAMA_CPP_PATH`` — the same variable
+       ``soup export`` reads for its ``--llama-cpp`` checkout.
+    3. The same three directories of ``~/.soup/llama.cpp`` — the pinned
+       build ``soup export`` creates when it converts a model.
+    4. The directories on PATH — the same lookup ``soup llama cli`` uses.
+
+    The pinned build wins over PATH on purpose: the completion parser is
+    written against llama.cpp b12423, the tag ``soup export`` pins, and a
+    newer binary may print its output differently.
+
+    Raises FileNotFoundError naming every place searched when nothing is found.
+    """
+    from soup_cli.utils.llama_proxy import resolve as _resolve_llama_cli
+
+    if explicit:
+        candidate = Path(explicit)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return os.path.realpath(candidate)
+        raise FileNotFoundError(
+            f"llama-cli not found at '{explicit}': not an executable file."
+        )
+
+    search_entries: list[str] = []
+    llama_cpp_path = os.environ.get("LLAMA_CPP_PATH")
+    if llama_cpp_path:
+        checkout = os.path.abspath(llama_cpp_path)
+        search_entries.append(os.path.join(checkout, "build", "bin"))
+        search_entries.append(os.path.join(checkout, "bin"))
+        search_entries.append(checkout)
+    from soup_cli.utils.constants import SOUP_DIR
+
+    soup_llama = Path.home() / SOUP_DIR / "llama.cpp"
+    search_entries.append(str(soup_llama / "build" / "bin"))
+    search_entries.append(str(soup_llama / "bin"))
+    search_entries.append(str(soup_llama))
+    search_entries.append(os.environ.get("PATH", os.defpath))
+    search_path = os.pathsep.join(entry for entry in search_entries if entry)
+    try:
+        return _resolve_llama_cli("cli", [], binary_search_path=search_path).binary_path
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "llama-cli not found. Install llama.cpp (the pinned b12423 build "
+            "from 'soup export' lands in ~/.soup/llama.cpp), put llama-cli on "
+            "PATH, or set LLAMA_CPP_PATH to the llama.cpp checkout. Searched: "
+            f"{search_path}"
+        ) from exc
+
+
+def _echo_prompt(prompt: str) -> str:
+    """Return *prompt* as it appears in llama-cli stdout.
+
+    The binary's stdout is decoded with universal newlines and then
+    stripped of control characters, so the ``> {prompt}`` echo line holds
+    the prompt with those two steps applied — not the raw prompt. A prompt
+    with ``\\r\\n`` or a control character would otherwise never match its
+    own echo.
+    """
+    return strip_control(prompt.replace("\r\n", "\n").replace("\r", "\n"))
+
+
+def _extract_completion(stdout: str, prompt: str) -> str:
+    """Return the generated completion from llama-cli stdout.
+
+    The pinned binary always enters its REPL after the first generation, so
+    stdout holds the banner, the ``> {prompt}`` echo, the completion, and a
+    ``[ Prompt: ... | Generation: ... ]`` stats line. The completion is the
+    text between the echo and the stats line. Raises RuntimeError when the
+    echo is absent, so a format change fails loudly instead of comparing
+    banner text. The raw text is returned as-is, trailing newlines
+    included: the comparison strips them under one rule for both sides
+    (see :func:`_normalize_completion`), so the parser must not strip
+    them first.
+    """
+    marker = f"> {_echo_prompt(prompt)}\n"
+    start = stdout.find(marker)
+    if start < 0:
+        raise RuntimeError(
+            "llama-cli output did not contain the expected prompt echo; "
+            "the binary's output format may have changed."
+        )
+    rest = stdout[start + len(marker):]
+    end = rest.find("\n[ Prompt:")
+    if end < 0:
+        end = rest.find("\n> \n")
+    if end >= 0:
+        rest = rest[:end]
+    return rest
+
+
+class LlamaCppGGUFBackendEvaluator:
+    """Runs a GGUF file through the pinned llama.cpp ``llama-cli`` binary.
+
+    Greedy generation only (``--temp 0``), one subprocess per prompt. The
+    binary is resolved once in :meth:`__init__`; the same argv shape is
+    reused for every prompt.
+
+    The flags are the pinned b12423 set, verified against that binary's
+    ``--help``: ``--temp 0`` for greedy decoding, ``--no-display-prompt``
+    and ``--log-disable`` to keep the run log out of stdout, ``--simple-io``
+    for plain subprocess capture, and ``--chat-template`` with a
+    passthrough template (see :data:`_LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH`)
+    so the prompt reaches the model raw instead of wrapped in ChatML.
+
+    The prompt reaches the binary through a file (``-f``), never as an
+    argv value: a prompt starting with ``-`` or ``@file`` would otherwise
+    be read by the binary's option parser instead of as the prompt. ``-f``
+    feeds the file through the same chat template and the binary echoes
+    the prompt the same way, so the completion parser is unchanged
+    (verified on b12423: identical echo and completion for the same
+    prompt via ``-p`` and ``-f``).
+
+    Two behaviours of the binary are handled explicitly. It enters its REPL
+    after the first generation and waits on stdin, so stdin is
+    ``DEVNULL``: end-of-file there makes it exit after one generation
+    instead of waiting forever. And its stdout still carries the banner,
+    the prompt echo and a stats line, so :func:`_extract_completion` cuts
+    the completion out of those instead of comparing the whole stream.
+
+    NLL is not supported (``supports_nll = False``): llama.cpp's
+    perplexity tool is not wired through the llama proxy allowlist, and the
+    logprobs of a generated continuation are not the prompt-text NLL the
+    HuggingFace stages report, so the verdict for a GGUF export rests on
+    greedy-output agreement alone. The base/reference NLLs are still
+    computed and shown.
+
+    Token IDs are the UTF-8 bytes of the completion, the same approximation
+    :class:`FunctionModelEvaluator` uses for generators without a tokenizer:
+    llama-cli prints text, not token IDs. They are not used as a token
+    position: the comparison reports a character position for GGUF runs
+    instead (see :func:`_compare_one`), because byte offsets are not
+    token offsets.
+
+    The prompt file is written with ``newline=""`` so a multiline prompt
+    reaches the binary exactly as the HF stages see it: without it, the
+    file write would translate ``\\n`` to ``\\r\\n`` on Windows. And the
+    binary's output is decoded as UTF-8 with replacement characters
+    (``encoding="utf-8"``, ``errors="replace"``): llama-cli prints UTF-8,
+    and the locale code page on Windows would otherwise change a
+    non-ASCII completion or raise on an undefined byte.
+    """
+
+    supports_nll = False
+
+    def __init__(
+        self,
+        gguf_path: str,
+        *,
+        llama_cli: Optional[str] = None,
+        timeout_seconds: int = _DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS,
+    ) -> None:
+        if timeout_seconds < 1:
+            raise ValueError("timeout_seconds must be at least 1")
+        self._gguf_path = gguf_path
+        self._llama_cli = find_llama_cli(explicit=llama_cli)
+        self._timeout_seconds = timeout_seconds
+        from soup_cli.utils.llama_proxy import LLAMA_ENV_ALLOWLIST
+        from soup_cli.utils.tool_paths import filtered_environment
+
+        self._env = filtered_environment(LLAMA_ENV_ALLOWLIST, os.environ)
+
+    @property
+    def llama_cli_path(self) -> str:
+        """Absolute path of the llama-cli binary this evaluator runs."""
+        return self._llama_cli
+
+    def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
+        if not prompt:
+            return GenerationOutput(text="", token_ids=[])
+        # The prompt goes through a temp file (see the class docstring):
+        # it must never appear in argv, where a leading ``-`` or ``@file``
+        # would be read as an option. The file holds the exact prompt and
+        # is removed after the run, even when the run fails or times out.
+        # ``newline=""`` keeps ``\n`` as ``\n``: without it the write
+        # translates newlines to ``\r\n`` on Windows and the binary sees a
+        # different prompt than the HF stages.
+        prompt_file = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", suffix=".txt", delete=False
+        )
+        try:
+            prompt_file.write(prompt)
+            prompt_file.close()
+            argv = [
+                self._llama_cli,
+                "-m", self._gguf_path,
+                "-f", prompt_file.name,
+                "-n", str(max_new_tokens),
+                "--temp", "0",
+                "--no-display-prompt",
+                "--log-disable",
+                "--simple-io",
+                "--chat-template", _LLAMA_CLI_CHAT_TEMPLATE_PASSTHROUGH,
+            ]
+            try:
+                # UTF-8 with replacement: llama-cli prints UTF-8, and the
+                # locale code page on Windows would otherwise change a
+                # non-ASCII completion or raise on an undefined byte.
+                proc = subprocess.run(  # noqa: S603 — list args, no shell
+                    argv,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=self._timeout_seconds,
+                    env=self._env,
+                    stdin=subprocess.DEVNULL,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError(
+                    f"llama-cli timed out after {self._timeout_seconds}s on a prompt "
+                    f"starting {prompt[:40]!r}; the GGUF run is stuck or far slower "
+                    "than a tiny CPU model should be."
+                ) from exc
+            except OSError as exc:
+                raise RuntimeError(f"failed to launch llama-cli: {exc}") from exc
+            if proc.returncode != 0:
+                tail = strip_control(proc.stderr[-_LLAMA_CLI_STDERR_TAIL_CHARS:])
+                raise RuntimeError(
+                    f"llama-cli exited {proc.returncode} for '{self._gguf_path}'"
+                    + (f": {tail}" if tail else "")
+                )
+            text = _extract_completion(strip_control(proc.stdout), prompt)
+            return GenerationOutput(text=text, token_ids=list(text.encode("utf-8")))
+        finally:
+            try:
+                os.unlink(prompt_file.name)
+            except OSError:
+                pass
+
+    def compute_nll(self, texts: list[str]) -> float:  # noqa: ARG002
+        raise NotImplementedError(
+            "llama-cli has no prompt-text NLL path; the GGUF verdict uses "
+            "greedy-output agreement only (supports_nll is False)."
+        )
+
+
+def _refuse_gguf_overlong_prompts(
+    *,
+    prompts: list[str],
+    exported_eval: ModelEvaluator,
+    tokenizer: Optional[Any],
+    max_prompt_tokens: Optional[int],
+) -> None:
+    """Refuse prompts the HF stages would truncate, for a GGUF run.
+
+    The HF stages cut a prompt at the model context minus the new tokens;
+    llama-cli takes the prompt whole, so an over-long prompt would count
+    as a difference of the export instead of a difference of the inputs.
+    Raises ValueError naming the prompt, its token count, and the limit.
+    No-op unless the exported stage is a GGUF evaluator and the base stage
+    supplied a tokenizer and a limit: without them there is nothing to
+    check the prompt length against.
+    """
+    if not isinstance(exported_eval, LlamaCppGGUFBackendEvaluator):
+        return
+    if tokenizer is None or max_prompt_tokens is None:
+        return
+    for prompt in prompts:
+        token_ids = tokenizer(prompt, truncation=False)["input_ids"]
+        if len(token_ids) > max_prompt_tokens:
+            raise ValueError(
+                f"prompt of {len(token_ids)} tokens exceeds the "
+                f"{max_prompt_tokens}-token prompt limit the HuggingFace "
+                f"stages truncate to; refusing the GGUF run for prompt "
+                f"starting {prompt[:40]!r}"
+            )
+
+
+def make_gguf_evaluator(
+    gguf_path: str,
+    *,
+    llama_cli: Optional[str] = None,
+    max_new_tokens: int = 128,
+    timeout_seconds: int = _DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS,
+) -> LlamaCppGGUFBackendEvaluator:
+    """Return a llama-cli evaluator for the GGUF file at *gguf_path*.
+
+    Raises ``FileNotFoundError`` when no llama-cli binary can be resolved,
+    or ``ValueError`` on an out-of-range ``max_new_tokens``.
+    """
+    if max_new_tokens < 1 or max_new_tokens > 4096:
+        raise ValueError("max_new_tokens must be in [1, 4096]")
+    return LlamaCppGGUFBackendEvaluator(
+        gguf_path,
+        llama_cli=llama_cli,
+        timeout_seconds=timeout_seconds,
+    )
+
+
 def stub_generator(label: str) -> Callable[[str], str]:
     """Return a deterministic stub generator for tests and ``--allow-stub``.
 
@@ -950,6 +1399,23 @@ def _verdict_color(verdict: str) -> str:
     }.get(verdict, verdict)
 
 
+def _first_divergence_cell(result: ExportCheckResult, row: ExportCheckPromptRow) -> str:
+    """Text for the divergence column of one row.
+
+    A GGUF run reports a character position: llama-cli prints text, not
+    token IDs, so a token index would be a byte offset and would read 0
+    even when the texts are equal. Any other run reports the token index,
+    falling back to the character position when there is none.
+    """
+    if result.llama_cli is not None:
+        return str(row.first_divergent_char) if row.first_divergent_char is not None else "-"
+    if row.first_divergent_token is not None:
+        return str(row.first_divergent_token)
+    if row.first_divergent_char is not None:
+        return str(row.first_divergent_char)
+    return "-"
+
+
 def render_table(result: ExportCheckResult) -> "Table":
     """Render an :class:`ExportCheckResult` as a Rich table."""
     from rich.table import Table
@@ -963,22 +1429,20 @@ def render_table(result: ExportCheckResult) -> "Table":
     table.add_column("Agree ref", justify="right")
     table.add_column("Exact", justify="center")
     table.add_column("Agree base", justify="right")
-    table.add_column("1st div tok", justify="right")
+    table.add_column(
+        "1st div char" if result.llama_cli is not None else "1st div tok",
+        justify="right",
+    )
     table.add_column("Verdict")
     for row in result.rows:
         prompt = row.prompt[:38] + ".." if len(row.prompt) > 40 else row.prompt
-        first_div = (
-            str(row.first_divergent_token)
-            if row.first_divergent_token is not None
-            else (str(row.first_divergent_char) if row.first_divergent_char is not None else "-")
-        )
         table.add_row(
             for_terminal(prompt),
             "yes" if row.adapter_active else "no",
             f"{row.agree_export_ref:.2f}",
             "yes" if row.exact_match_export_ref else "no",
             f"{row.agree_export_base:.2f}",
-            first_div,
+            _first_divergence_cell(result, row),
             _verdict_color(row.verdict),
         )
     return table
@@ -988,24 +1452,21 @@ def render_markdown(result: ExportCheckResult) -> str:
     lines = []
     if result.stub:
         lines.append("> **Warning**: Stub generators — not a live model measurement.\n")
+    div_header = "1st div char" if result.llama_cli is not None else "1st div tok"
     lines.extend([
-        "| Prompt (truncated) | Active | Agree ref | Exact | Agree base | 1st div tok | Verdict |",
+        "| Prompt (truncated) | Active | Agree ref | Exact | Agree base | "
+        f"{div_header} | Verdict |",
         "|--------------------|--------|-----------|-------|------------|-------------|---------|",
     ])
     for row in result.rows:
         prompt_trunc = (row.prompt[:38] + "..") if len(row.prompt) > 40 else row.prompt
-        prompt_trunc = for_terminal(prompt_trunc).replace("|", r"\|")
-        first_div = (
-            str(row.first_divergent_token)
-            if row.first_divergent_token is not None
-            else (str(row.first_divergent_char) if row.first_divergent_char is not None else "-")
-        )
+        prompt_trunc = for_terminal(prompt_trunc, single_line=True).replace("|", r"\|")
         lines.append(
             f"| {prompt_trunc} | {'yes' if row.adapter_active else 'no'} "
             f"| {row.agree_export_ref:.2f} "
             f"| {'yes' if row.exact_match_export_ref else 'no'} "
             f"| {row.agree_export_base:.2f} "
-            f"| {first_div} "
+            f"| {_first_divergence_cell(result, row)} "
             f"| {row.verdict} |"
         )
     lines.append(f"\n**Adapter-active prompts:** {result.active_prompt_count}")
@@ -1017,6 +1478,8 @@ def render_markdown(result: ExportCheckResult) -> str:
         lines.append(f"**Reference NLL:** {result.ref_nll:.4f}")
     if result.exported_nll is not None:
         lines.append(f"**Exported NLL:** {result.exported_nll:.4f}")
+    if result.llama_cli is not None:
+        lines.append(f"**llama-cli:** {for_terminal(result.llama_cli)}")
     lines.append(f"**Delta lost:** {'yes' if result.delta_lost else 'no'}")
     lines.append(f"**Result:** {'PASS' if result.passed else 'FAIL'} ({result.verdict})")
     return "\n".join(lines)
