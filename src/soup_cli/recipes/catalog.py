@@ -69,7 +69,7 @@ def search_recipes(
 
 
 # ---------------------------------------------------------------------------
-# Recipe catalog (187 recipes)
+# Recipe catalog (188 recipes)
 # ---------------------------------------------------------------------------
 
 RECIPES: Dict[str, RecipeMeta] = {
@@ -5154,6 +5154,41 @@ training:
   quantization: 4bit
   moe_lora: true
   moe_aux_loss_coeff: 0.01
+  gradient_checkpointing: true
+
+output: ./output
+""",
+    ),
+    "glm-5-dpo": RecipeMeta(
+        model="zai-org/GLM-5",
+        task="dpo",
+        size="744B",
+        tags=("glm", "zai-org", "dpo", "alignment", "preference", "moe", "large", "multi-gpu"),
+        description="Text DPO for the original GLM-5 (744B MoE, MIT), using GLM-5.1 DPO settings.",
+        yaml_str="""\
+# Model config checked at Hub revision c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2.
+base: zai-org/GLM-5
+task: dpo
+
+data:
+  train: ./data/preference_train.jsonl
+  format: dpo
+  max_length: 8192
+
+training:
+  epochs: 1
+  lr: 5e-6
+  batch_size: 1
+  gradient_accumulation_steps: 16
+  lora:
+    dropout: 0.0
+    r: 32
+    alpha: 64
+    target_modules: auto
+  # The fused routed-expert weights stay floating point (see docs/models.md).
+  quantization: 4bit
+  dpo_beta: 0.1
+  moe_lora: true
   gradient_checkpointing: true
 
 output: ./output
