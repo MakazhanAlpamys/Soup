@@ -1,6 +1,7 @@
 """Shared pytest fixtures and helpers."""
 
 import functools
+import gc
 import json
 import os
 import re
@@ -169,6 +170,19 @@ def can_hardlink() -> bool:
         except (OSError, NotImplementedError, AttributeError):
             return False
     return True
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Keep the collected items out of every later garbage collection.
+
+    Each worker collects the whole suite and keeps it to the end: about 2.5 million tracked
+    objects. Every ``gc.collect()`` in a test (accelerate and the HF Trainer call it) walked all
+    of them, 1.5 s on a Linux box and much longer on a macOS runner short of memory. Frozen
+    objects are still alive and still freed when their reference count reaches zero; only a
+    cycle that was made before this point and dies later is not collected any more.
+    """
+    gc.collect()
+    gc.freeze()
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:

@@ -39,7 +39,7 @@ class _FakeTok:
             return list(self._encode_map[text])
         return [1, 2, 3]
 
-    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+    def decode(self, token_ids: Sequence[int], **kwargs) -> str:
         pieces = []
         for tid in token_ids:
             tid_int = int(tid)
@@ -130,9 +130,9 @@ class TestCrossTokenizerAcceptanceKernel:
 
         target = ["The", " quick", " brown", " fox"]
         draft = ["The", " fast", " brown", " fox"]
-        # Target tokens: "The" (match), " quick" (mismatch), " brown" (match), " fox" (match)
-        assert count_accepted_spans(draft, target) == 3
-        assert compute_acceptance_spans(draft, target) == 0.75
+        # Only the first target token was proposed before the mismatch.
+        assert count_accepted_spans(draft, target) == 1
+        assert compute_acceptance_spans(draft, target) == 0.25
 
     def test_completely_different_text_scores_zero(self):
         from soup_cli.utils.draft import compute_acceptance_spans, count_accepted_spans
@@ -147,12 +147,11 @@ class TestCrossTokenizerAcceptanceKernel:
 
         target = ["", "你好", " ", "мир"]
         draft = ["你好", " ", "мир"]
-        assert count_accepted_spans(draft, target) == 4
-        assert compute_acceptance_spans(draft, target) == 1.0
+        assert count_accepted_spans(draft, target) == 0
+        assert compute_acceptance_spans(draft, target) == 0.0
+        assert count_accepted_spans(draft, target[1:]) == 3
 
-    def test_boundary_merge_bias_is_pinned(self):
-        """Regression test for #462: a merged prompt/generation boundary token
-        costs exactly 1/n_gen, always downward."""
+    def test_missing_first_piece_cannot_shift_the_proposal(self):
         from soup_cli.utils.draft import compute_acceptance_spans, count_accepted_spans
 
         target = ["c", "d", "e", "f"]
@@ -164,8 +163,8 @@ class TestCrossTokenizerAcceptanceKernel:
         # merged boundary: the first generated character merges with the prompt tail
         # and is excluded from the draft's proposal list.
         draft_merged = ["d", "e", "f"]
-        assert count_accepted_spans(draft_merged, target) == 3
-        assert compute_acceptance_spans(draft_merged, target) == 0.75
+        assert count_accepted_spans(draft_merged, target) == 0
+        assert compute_acceptance_spans(draft_merged, target) == 0.0
 
     def test_repeated_substrings_and_interrupted_spans(self):
         """Verify repeated words and interrupted spans do not produce false positives."""
@@ -174,14 +173,14 @@ class TestCrossTokenizerAcceptanceKernel:
         # Repeated words: "foo bar foo" vs "foo baz foo"
         target = ["foo", " bar", " foo"]
         draft = ["foo", " baz", " foo"]
-        assert count_accepted_spans(draft, target) == 2
-        assert compute_acceptance_spans(draft, target) == pytest.approx(2 / 3)
+        assert count_accepted_spans(draft, target) == 1
+        assert compute_acceptance_spans(draft, target) == pytest.approx(1 / 3)
 
         # Interrupted span: draft inserts text in middle of target token
         target_interrupted = ["start", "unbroken", "end"]
         draft_interrupted = ["start", "un", "EXTRA", "broken", "end"]
-        # "unbroken" is interrupted, so only "start" and "end" match
-        assert count_accepted_spans(draft_interrupted, target_interrupted) == 2
+        # The partial target token and the following suffix earn no credit.
+        assert count_accepted_spans(draft_interrupted, target_interrupted) == 1
 
 
 # ---------------------------------------------------------------------------
