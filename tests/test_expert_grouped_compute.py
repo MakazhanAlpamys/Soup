@@ -713,7 +713,7 @@ def test_a_cpu_run_with_grouped_experts_keeps_the_trainer_on_the_cpu(
     if grouped:
         wrapper.config.training.stream_experts = ExpertStreamConfig()
     wrapper.setup(dataset)
-    assert wrapper.trainer.args.use_cpu is grouped
+    assert wrapper.trainer.args.use_cpu is True
 
 
 def test_the_cuda_arena_is_not_charged_to_host_ram(expert_setup, monkeypatch):  # noqa: F811
@@ -745,13 +745,19 @@ def test_the_cuda_arena_is_not_charged_to_host_ram(expert_setup, monkeypatch):  
             {"expert_gemm": "batch_invariant"},
             "requires synchronous expert transfer and native expert GEMM",
         ),
+        (
+            {"expert_gemm": "segmented", "stream_experts": {"backend": "triton"}},
+            "segmented' requires training.stream_experts.backend='sequential' or CPU 'grouped'",
+        ),
     ],
 )
 def test_the_runtime_names_a_lever_grouped_experts_cannot_use(tmp_path, levers, message):
     from soup_cli.config.schema import ExpertStreamConfig
 
+    options = {"expert_pool": True, **levers}
+    options["stream_experts"] = ExpertStreamConfig(**options.pop("stream_experts", {}))
     with pytest.raises(ValueError, match=message):
-        _build(tmp_path, **{"expert_pool": True, **levers}, stream_experts=ExpertStreamConfig())
+        _build(tmp_path, **options)
 
 
 def test_the_builder_refuses_olmoe_without_grouped_experts():

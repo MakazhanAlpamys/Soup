@@ -1159,9 +1159,11 @@ class StreamingSetupMixin:
 
         from soup_cli.utils.expert_stream import EXPERT_LAYOUT_PER_EXPERT
         from soup_cli.utils.fp8_block import (
+            FP8_DOUBLE_QUANT_WARNING,
             check_source_quantization,
             is_serialized_nf4_config,
             quantization_config_of,
+            resolve_fp8_double_quant,
         )
         from soup_cli.utils.layer_shard import (
             PER_EXPERT_LAYOUT_ARCHS,
@@ -1344,7 +1346,9 @@ class StreamingSetupMixin:
         if stream_experts is not None:
             from soup_cli.utils.expert_training import validate_expert_training
 
-            validate_expert_training(stream_experts, device=str(self.device), dtype=dtype)
+            validate_expert_training(
+                stream_experts, device=str(self.device), dtype=dtype, expert_gemm=expert_gemm,
+            )
         if fp8_block is not None:
             console.print(
                 f"[dim]FP8 block-quantised base ({fp8_block[0]}x{fp8_block[1]} blocks): "
@@ -1362,7 +1366,25 @@ class StreamingSetupMixin:
         # claim breaks. Read the flag once here (resolving the tri-state unset to
         # the shipped default) and thread it into both the sharder (its cache
         # already keys on double_quant) and the skeleton.
-        double_quant = tcfg.double_quant_on
+        # An FP8 block base sharded as NF4 resolves unset to OFF and warns on an explicit
+        # true (resolve_fp8_double_quant); every other run reads the shipped default.
+        if fp8_block is not None and quant == QUANT_NF4:
+            double_quant = resolve_fp8_double_quant(
+                getattr(tcfg, "bnb_4bit_use_double_quant", None),
+                fp8_block=fp8_block,
+                quant_nf4=True,
+            )
+            if double_quant:
+                console.print(f"[yellow]{FP8_DOUBLE_QUANT_WARNING}[/]")
+            elif getattr(tcfg, "stream_nf4_scale_cache", False):
+                raise ValueError(
+                    "training.stream_nf4_scale_cache caches the expanded nested scales of "
+                    "double quantisation, and an FP8 block-quantised base is sharded "
+                    "without it; unset stream_nf4_scale_cache or set "
+                    "bnb_4bit_use_double_quant to true for this base."
+                )
+        else:
+            double_quant = tcfg.double_quant_on
 
         shard_dir = resolve_shard_dir(cfg.base)
         # R4: extra NVMe roots, validated once here (the ~9 s disk probe runs per volume only
