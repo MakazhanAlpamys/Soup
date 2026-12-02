@@ -277,6 +277,8 @@ artifacts = [
   "src/soup_cli/data/_fixtures/unlearning/*.jsonl",
   "src/soup_cli/data/_fixtures/behavior/*.jsonl",
   "src/soup_cli/data/_fixtures/gate/*.jsonl",
+  "src/soup_cli/utils/expert_gemm_lt.cpp",
+  "src/soup_cli/utils/expert_gemm_lt.cu",
 ]
 
 # Package the 17 canonical reference guides from docs/ (outside src/soup_cli)

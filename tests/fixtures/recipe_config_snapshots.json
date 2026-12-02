@@ -290,6 +290,7 @@
     "training.stream_buffers": 2,
     "training.stream_disk_kind": null,
     "training.stream_expert_gemm": "native",
+    "training.stream_expert_gemm_strict": null,
     "training.stream_expert_layout": "fused",
     "training.stream_experts": null,
     "training.stream_layers": false,

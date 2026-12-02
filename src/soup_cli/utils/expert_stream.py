@@ -443,6 +443,7 @@ class ExpertBufferPool:
         self.group_width = group_width
         self.groups_loaded = 0
         self.group_compute: Any = None
+        self.expert_lt: Any = None
         self.packed_only = packed_only
         self._lease_token = None
         self._slots: list[dict] = []
@@ -961,6 +962,7 @@ class ExpertBufferPool:
                 self._slots.clear()
                 self._arena = self._staging_owner = self._staging = self._pinned = None
                 self._host_cache = None
+                self.expert_lt = None
         finally:
             self._lock.release()
 
@@ -1314,6 +1316,13 @@ def _build_streamed_experts_class():
             "cache_enabled": torch.is_autocast_cache_enabled(),
         }
 
+    def lt_input(hidden: Any, autocast: Dict[str, Any]) -> Any:
+        if not autocast["enabled"]:
+            return hidden
+        if autocast["dtype"] == torch.bfloat16 and hidden.dtype in (torch.float32, torch.bfloat16):
+            return hidden.to(torch.bfloat16)
+        return None
+
     def weighted_expert_vjp(
         hidden: Any, weights: Any, grad_out: Any, gate_up: Any, down: Any, owner: Any,
         act_fn: Any, autocast_kwargs: Dict[str, Any], *, need_hidden: bool, need_weights: bool,
@@ -1469,7 +1478,7 @@ def _build_streamed_experts_class():
             ctx.device_type = hidden.device.type
             ctx.autocast_kwargs = _autocast_state(ctx.device_type)
             ctx.segments = segments
-            ctx.direct_vjp = segments is not None and owner.expert_gemm == "segmented"
+            ctx.direct_vjp = segments is not None and owner.expert_gemm in ("segmented", "lt_fused")
             ctx.save_for_backward(hidden, weights)
             if replay:
                 # The consumers of this product (the cast and index_add_) keep it for its
@@ -1484,6 +1493,17 @@ def _build_streamed_experts_class():
             ) as (gate_up, down):
                 for hint in nxt:
                     owner.pool.prefetch(owner.reader, hint)
+                if segments is not None and owner.expert_lt is not None:
+                    compute_hidden = lt_input(hidden, ctx.autocast_kwargs)
+                    if compute_hidden is not None:
+                        with torch.autocast(ctx.device_type, enabled=False):
+                            backend = owner.expert_lt.prepare(
+                                compute_hidden, gate_up, down, segments,
+                            )
+                            if backend is not None:
+                                return backend.expert_forward(
+                                    compute_hidden, weights, gate_up, down, segments,
+                                )
                 if segments is not None and len(segments) > 1:
                     return torch.cat([
                         weighted_mlp(rows, routing, gate_up, down, owner, ctx.act_fn)
@@ -1531,6 +1551,23 @@ def _build_streamed_experts_class():
             ) as (gate_up, down):
                 for hint in ctx.hint_prev:
                     ctx.owner.pool.prefetch(ctx.owner.reader, hint)
+                if ctx.segments is not None and ctx.owner.expert_lt is not None:
+                    compute_hidden = lt_input(hidden, ctx.autocast_kwargs)
+                    if compute_hidden is not None:
+                        with torch.autocast(ctx.device_type, enabled=False):
+                            backend = ctx.owner.expert_lt.prepare(
+                                compute_hidden, gate_up, down, ctx.segments,
+                            )
+                            if backend is not None:
+                                dx, dw = backend.expert_backward(
+                                    compute_hidden, weights, gate_up, down, grad_out, ctx.segments,
+                                    need_hidden, need_weights,
+                                )
+                                return (
+                                    dx.to(hidden.dtype) if need_hidden else None,
+                                    dw if need_weights else None,
+                                    None, None, None, None, None, None, None,
+                                )
                 if ctx.segments is None or len(ctx.segments) == 1:
                     grads = vjp(hidden, weights, grad_out)
                 else:
@@ -1573,7 +1610,7 @@ def _build_streamed_experts_class():
 
         def __init__(
             self, reader, source, act_fn, layer_idx, two_reads=False, grouped_expert_routes=False,
-            expert_gemm="native",
+            expert_gemm="native", expert_lt=None,
         ):
             super().__init__()
             if type(grouped_expert_routes) is not bool:
@@ -1592,18 +1629,30 @@ def _build_streamed_experts_class():
             self.num_experts = reader.count
             self.two_reads = bool(two_reads)
             self.grouped_expert_routes = grouped_expert_routes
-            if expert_gemm == "segmented":
+            if expert_gemm in ("segmented", "lt_fused"):
                 if not (self.pool is not None and self.two_reads and grouped_expert_routes):
                     raise ValueError(
-                        "training.stream_expert_gemm='segmented' requires pooled experts, "
+                        f"training.stream_expert_gemm={expert_gemm!r} requires pooled experts, "
                         "two_reads=True and grouped_expert_routes=True"
                     )
                 if self.pool.group_compute is not None:
+                    if expert_gemm == "lt_fused":
+                        raise ValueError(
+                            "training.stream_expert_gemm='lt_fused' requires "
+                            "training.stream_experts to be unset"
+                        )
                     from soup_cli.utils.expert_training import validate_segmented_group_backend
 
                     validate_segmented_group_backend(
                         self.pool.group_compute.options.backend, device=self.pool.device,
                     )
+            if expert_gemm == "lt_fused":
+                if expert_lt is None:
+                    from soup_cli.utils.expert_gemm_lt import FusedExpert, check_supported
+
+                    check_supported(self.pool.device)
+                    expert_lt = FusedExpert(str(self.pool.device), strict=True)
+                self.pool.expert_lt = expert_lt
             self.expert_gemm = expert_gemm
             self.linear, self.scale = functional.linear, torch.mul
             if expert_gemm == "batch_invariant":
@@ -1615,6 +1664,10 @@ def _build_streamed_experts_class():
             #: leases add no rows (``pool.fetches`` counts them).
             self.last_trace: list = []
             self._forward_lock = threading.Lock()
+
+        @property
+        def expert_lt(self) -> Any:
+            return self.pool.expert_lt if self.expert_gemm == "lt_fused" else None
 
         def fetch(self, expert):
             if self.fetcher is None:
@@ -1715,7 +1768,7 @@ def _build_streamed_experts_class():
                 if len(segments) > 1:
                     order = batch.argsort(stable=True)
                     return token_idx[order], top_k_pos[order], segments
-            if group_sizes is not None and self.expert_gemm == "segmented":
+            if group_sizes is not None and self.expert_gemm in ("segmented", "lt_fused"):
                 # An expert reached by only one micro-batch still uses the direct VJP.
                 return token_idx, top_k_pos, (token_idx.numel(),)
             return token_idx, top_k_pos, None
@@ -1843,7 +1896,8 @@ def _build_streamed_experts_class():
                     hidden_states.requires_grad or top_k_weights.requires_grad
                 )
                 self._validate_pooled_routing(
-                    hidden_states, top_k_index, top_k_weights, differentiable=differentiable
+                    hidden_states, top_k_index, top_k_weights,
+                    differentiable=differentiable or self.expert_lt is not None,
                 )
                 if group_sizes is not None:
                     rows = hidden_states.shape[0]
@@ -1978,6 +2032,7 @@ def install_expert_streaming(
     two_reads: bool = False,
     grouped_expert_routes: bool = False,
     expert_gemm: str = "native",
+    expert_gemm_strict: bool = True,
 ) -> int:
     """Replace each MoE layer's experts module with a ``StreamedExperts``.
 
@@ -1996,6 +2051,8 @@ def install_expert_streaming(
     routing-weight reduction for pooled, two-read experts with grouped routes.
     ``expert_gemm="segmented"`` uses native per-micro-batch projections and a direct VJP
     for those experts when called with group sizes.
+    ``expert_gemm="lt_fused"`` uses that visit geometry and can fuse BF16 CUDA visits.
+    ``expert_gemm_strict=False`` allows a warned fallback if the fused extension build fails.
 
     Two-read contract. Each checkpointed layer call keeps its own record, so gradient
     accumulation, several forwards before one backward, ``retain_graph`` backwards, no-grad
@@ -2041,6 +2098,18 @@ def install_expert_streaming(
         from soup_cli.utils.layer_stream_runtime import _torch_dtype
 
         check_supported(source.device, _torch_dtype(source.dtype))
+    lt_options = {}
+    if expert_gemm == "lt_fused":
+        if not (pooled and two_reads and grouped_expert_routes):
+            raise ValueError(
+                "training.stream_expert_gemm='lt_fused' requires pooled experts, "
+                "two_reads=True and grouped_expert_routes=True"
+            )
+        from soup_cli.utils.expert_gemm_lt import FusedExpert
+        from soup_cli.utils.expert_gemm_lt import check_supported as check_lt_supported
+
+        check_lt_supported(source.device)
+        lt_options["expert_lt"] = FusedExpert(str(source.device), strict=expert_gemm_strict)
     cls = streamed_experts_class()
     replacements = []
     experts_modules = []
@@ -2114,6 +2183,7 @@ def install_expert_streaming(
                 reader, source, module.act_fn, idx,
                 two_reads=two_reads, grouped_expert_routes=grouped_expert_routes,
                 expert_gemm=expert_gemm,
+                **lt_options,
             ),
             router,
         ))
