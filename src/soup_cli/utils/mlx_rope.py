@@ -6,6 +6,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+_MAX_CHECKPOINT_CONFIG_BYTES = 4 * 1024 * 1024
+
+
+def _load_checkpoint_config_file(path: Path) -> dict[str, Any]:
+    from soup_cli.utils.yaml_limits import read_text_limited
+
+    config = json.loads(
+        read_text_limited(path, "config.json", max_bytes=_MAX_CHECKPOINT_CONFIG_BYTES)
+    )
+    if not isinstance(config, dict):
+        raise ValueError("config.json must contain a JSON object")
+    return config
+
 
 def _read_checkpoint_config(
     model_or_config: str | Path | dict[str, Any],
@@ -22,8 +35,8 @@ def _read_checkpoint_config(
                 f"Base checkpoint directory {str(model_path)!r} is missing config.json"
             )
         try:
-            return json.loads(config_path.read_text(encoding="utf-8")), str(model_path)
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return _load_checkpoint_config_file(config_path), str(model_path)
+        except (OSError, ValueError) as exc:
             raise ValueError(f"Failed to read config.json in {str(model_path)!r}: {exc}") from exc
 
     # Treat as HF Hub repo id
@@ -44,7 +57,7 @@ def _read_checkpoint_config(
             downloaded = hf_hub_download(
                 repo_id=repo_id, filename="config.json", **revision_kwargs,
             )
-        return json.loads(Path(downloaded).read_text(encoding="utf-8")), repo_id
+        return _load_checkpoint_config_file(Path(downloaded)), repo_id
     except Exception as exc:
         raise ValueError(
             f"Cannot resolve base checkpoint configuration for {repo_id!r}: {exc}"
