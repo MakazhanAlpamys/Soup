@@ -361,3 +361,51 @@ def test_trainer_keeps_frozen_adapter_weights_at_their_last_update(tmp_path):
         assert (layer.lora_weight in trainer.optimizer.state) == (idx >= 2)
     assert _record(checkpoint)["layers"] == [2, 3, 4, 5]
     assert [entry["step"] for entry in _record(tmp_path)["norms"]] == [1, 2, 3]
+
+
+@pytest.mark.parametrize("settings", [{"k": 2}, {"layers": (0, 1)}])
+def test_a_progressive_policy_takes_neither_k_nor_layers(settings):
+    from soup_cli.utils.layer_select import LayerSelectPolicy
+
+    with pytest.raises(ValueError) as caught:
+        LayerSelectPolicy("progressive", **settings)
+    assert str(caught.value) == (
+        "training.lora_layers: method='progressive' takes neither k nor layers"
+    )
+
+
+@pytest.mark.parametrize(
+    "damage",
+    ["empty", "not_a_suffix", "no_history", "not_the_last_freeze"],
+)
+def test_a_resume_whose_progressive_mask_does_not_fit_is_refused(tmp_path, damage):
+    from soup_cli.utils.layer_select import RECORD_NAME
+
+    settings = {"interval_steps": 2, "freeze_smoothing": 0.8}
+    cb = _callback(tmp_path, **settings)
+    args, state = _start(cb, _model(), tmp_path)
+    for _ in range(1, 6):
+        _step(cb, args, state, lambda idx, step: 1.0)
+    cb.on_save(args, state)
+    path = tmp_path / "checkpoint-5" / RECORD_NAME
+    record = json.loads(path.read_text(encoding="utf-8"))
+    if damage == "empty":
+        record["layers"] = []
+    elif damage == "not_a_suffix":
+        gapped = [idx for idx in record["layers"] if idx != record["layers"][1]]
+        record["layers"] = gapped
+        record["history"][-1]["layers"] = gapped
+    elif damage == "no_history":
+        record["history"] = []
+    else:
+        record["history"][-1]["layers"] = record["history"][-1]["layers"][1:]
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+    resumed = _callback(tmp_path / "resumed", **settings)
+    resumed.resume_checkpoint = str(tmp_path / "checkpoint-5")
+    with pytest.raises(ValueError) as caught:
+        _start(resumed, _model(), tmp_path / "resumed", step=5)
+    assert str(caught.value) == (
+        f"training.lora_layers cannot resume from {path}: "
+        "the saved progressive mask differs from the model or last freeze"
+    )
