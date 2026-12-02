@@ -35,6 +35,13 @@ Soup works with **any** of the **340,000+** text-generation models on [HuggingFa
 | **InternLM 3** | InternLM3-8B-Instruct | 8B | Chinese + English |
 | **Falcon** | Falcon-11B, Falcon-40B-Instruct | 7B–180B | Open-weight |
 
+Use `soup recipes use glm-5-dpo` for text preference training on the original
+`zai-org/GLM-5`. On Transformers 5.16.1, bitsandbytes quantizes eligible linear
+layers and leaves the fused routed-expert weights in floating point. At BF16,
+those expert weights alone occupy about 1.32 TiB across devices, before
+adapters, activations, and optimizer state. To train on the reviewed revision, set
+`base` to a local snapshot of [that revision](https://huggingface.co/zai-org/GLM-5/tree/c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2).
+
 **Mistral-Large-3 is not shipped as a recipe.** `mistralai` publishes it in Mistral's native layout (`params.json` + `consolidated-*.safetensors`), with no `config.json`, which `AutoConfig` cannot read, and no flag changes that. A Hugging Face-format conversion exists on the Hub as `FriendliAI/Mistral-Large-3-675B-Instruct-2512-BF16`; it is a third party's re-upload, so Soup does not point a recipe at it (#1145).
 
 **Resident Kimi K2 trains natively for `sft` and `grpo` on Kimi-K2-Base and
