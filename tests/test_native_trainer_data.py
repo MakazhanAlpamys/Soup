@@ -115,6 +115,40 @@ def test_collator_output():
         assert torch.equal(from_tensors[key], from_lists[key])
 
 
+@pytest.mark.parametrize("pad_to_multiple_of", [None, 4])
+def test_padding_is_ignored_without_an_assistant_mask(pad_to_multiple_of):
+    """Rows without ``assistant_masks``: only the label padding keeps padding out of the loss.
+
+    The pad id is a real token here, so padding the labels with it would train on it.
+    """
+    from trl.trainer.sft_trainer import DataCollatorForLanguageModeling
+
+    from soup_cli.trainer.native.data import SFTCollator
+
+    pad = 9
+    rows = [
+        {"input_ids": [5, 6, 7, 8, pad], "labels": [5, 6, 7, 8, pad]},
+        {"input_ids": [5, 6], "labels": [IGNORE, 6]},
+        {"input_ids": [1, 2, 3], "labels": [1, 2, 3]},
+    ]
+    batch = SFTCollator(pad, pad_to_multiple_of=pad_to_multiple_of)(rows)
+    width = 8 if pad_to_multiple_of else 5
+    assert batch["labels"].tolist() == [
+        row["labels"] + [IGNORE] * (width - len(row["labels"])) for row in rows
+    ]
+    assert batch["input_ids"].tolist() == [
+        row["input_ids"] + [pad] * (width - len(row["input_ids"])) for row in rows
+    ]
+    theirs = DataCollatorForLanguageModeling(
+        pad_token_id=pad,
+        completion_only_loss=False,
+        padding_free=False,
+        pad_to_multiple_of=pad_to_multiple_of,
+    )(rows)
+    for key in theirs:
+        assert torch.equal(batch[key], theirs[key]), key
+
+
 def test_truncation():
     """The first ``max_length`` items of every column, before lengths are compared."""
     from soup_cli.trainer.native.data import SFTCollator

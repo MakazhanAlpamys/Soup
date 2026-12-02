@@ -489,36 +489,11 @@ class TestCountAcceptedAndRate:
         with pytest.raises(ValueError, match="non-negative"):
             acceptance_rate(-1, 3)
 
-    def test_count_accepted_spans_uses_max_align_chars_cap(self, monkeypatch):
-        """regression: count_accepted_spans respects the _MAX_ALIGN_CHARS cap."""
-        import difflib
-
-        from soup_cli.utils import uld
+    def test_long_proposal_stops_at_the_first_disagreement(self):
         from soup_cli.utils.draft import count_accepted_spans
 
-        monkeypatch.setattr(uld, "_MAX_ALIGN_CHARS", 10)
-
-        captured: list[tuple[str, str]] = []
-        real_matcher = difflib.SequenceMatcher
-
-        def _spy_matcher(isjunk, a, b, autojunk=False):
-            captured.append((a, b))
-            return real_matcher(isjunk, a, b, autojunk=autojunk)
-
-        monkeypatch.setattr(difflib, "SequenceMatcher", _spy_matcher)
-
-        # 16-character non-matching strings: d_text != t_text triggers SequenceMatcher.
-        draft_pieces = ["abcdef", "ghijkl", "mnop"]
-        target_pieces = ["_bcdef", "ghijkl", "mnop"]
-
-        count_accepted_spans(draft_pieces, target_pieces)
-
-        assert len(captured) == 1
-        a_str, b_str = captured[0]
-        assert a_str == "abcdefghij"
-        assert b_str == "_bcdefghij"
-        assert len(a_str) == 10
-        assert len(b_str) == 10
+        target = ["a" * 9000, "b", "a" * 9000]
+        assert count_accepted_spans(["a" * 9000, "x", "a" * 9000], target) == 1
 
 
 class TestClassify:
@@ -907,7 +882,7 @@ class _CrossTokenizerMock:
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return list(self._encode_map.get(text, [0]))
 
-    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+    def decode(self, token_ids: Sequence[int], **kwargs) -> str:
         return "".join(self._decode_map.get(int(tid), "") for tid in token_ids)
 
     def __call__(self, text: str, return_tensors: str | None = None, **kwargs):
@@ -1089,9 +1064,7 @@ class TestMeasureAcceptance:
         assert total == 3
         assert accepted == 3
 
-    def test_cross_tokenizer_unextendable_prompt_scores_zero_zero(self):
-        """When draft tokenizer produces no continuation beyond draft_prompt_len,
-        measure_acceptance skips counting and returns exactly (0, 0)."""
+    def test_unalignable_draft_still_counts_all_generated_target_ids(self):
         from soup_cli.utils.draft import measure_acceptance
 
         target_tok = _CrossTokenizerMock(
@@ -1116,7 +1089,7 @@ class TestMeasureAcceptance:
             max_new_tokens=8,
             draft_tokenizer=draft_tok,
         )
-        assert (accepted, total) == (0, 0)
+        assert (accepted, total) == (0, 3)
 
     def test_cross_tokenizer_extendable_prompt_measures_acceptance(self):
         """When draft tokenizer produces tokens beyond draft_prompt_len,
