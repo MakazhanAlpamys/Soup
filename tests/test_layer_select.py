@@ -880,3 +880,113 @@ def test_an_unknown_module_attribute_is_an_attribute_error():
 
     with pytest.raises(AttributeError, match="has no attribute 'NoSuchCallback'"):
         layer_select.NoSuchCallback  # noqa: B018
+
+
+def _saved_lisa(tmp_path):
+    from soup_cli.utils.layer_select import RECORD_NAME
+
+    args = SimpleNamespace(device="cpu", output_dir=str(tmp_path))
+    state = SimpleNamespace(global_step=0)
+    model = _model()
+    cb = _callback("lisa", tmp_path, k=2, interval_steps=1, seed=5)
+    cb.on_train_begin(args, state, model=model)
+    (tmp_path / "checkpoint-1").mkdir()
+    state.global_step = 1
+    cb.on_step_end(args, state, model=model)
+    cb.on_save(args, state, model=model)
+    return args, state, tmp_path / "checkpoint-1" / RECORD_NAME
+
+
+def _resume(tmp_path, args, state):
+    resumed = _callback("lisa", tmp_path, k=2, interval_steps=1, seed=5)
+    resumed.resume_checkpoint = str(tmp_path / "checkpoint-1")
+    with pytest.raises(ValueError) as caught:
+        resumed.on_train_begin(args, state, model=_model())
+    return str(caught.value)
+
+
+def _edit(path, change):
+    import json
+
+    record = json.loads(path.read_text(encoding="utf-8"))
+    change(record)
+    path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def test_a_resume_at_another_step_is_refused(tmp_path):
+    args, state, path = _saved_lisa(tmp_path)
+    state.global_step = 2
+    assert _resume(tmp_path, args, state) == (
+        f"training.lora_layers cannot resume from {path}: policy or optimizer step differs"
+    )
+
+
+def test_a_resume_with_tampered_lisa_draws_is_refused(tmp_path):
+    args, state, path = _saved_lisa(tmp_path)
+
+    def change(record):
+        first = record["history"][0]["layers"]
+        record["history"][0]["layers"] = [idx for idx in range(N_LAYERS) if idx not in first][:2]
+
+    _edit(path, change)
+    assert _resume(tmp_path, args, state) == (
+        f"training.lora_layers cannot resume from {path}: "
+        "the saved LISA draws differ from this model or policy"
+    )
+
+
+def test_a_resume_whose_mask_is_not_the_last_draw_is_refused(tmp_path):
+    args, state, path = _saved_lisa(tmp_path)
+
+    def change(record):
+        last = record["history"][-1]["layers"]
+        record["layers"] = [idx for idx in range(N_LAYERS) if idx not in last][:2]
+
+    _edit(path, change)
+    assert _resume(tmp_path, args, state) == (
+        f"training.lora_layers cannot resume from {path}: "
+        "the saved LISA mask differs from the last draw"
+    )
+
+
+def test_a_resume_without_draws_is_refused(tmp_path):
+    args, state, path = _saved_lisa(tmp_path)
+    _edit(path, lambda record: record.update(history=[]))
+    assert _resume(tmp_path, args, state) == (
+        f"training.lora_layers cannot resume from {path}: "
+        "the saved LISA mask differs from the last draw"
+    )
+
+
+def test_a_resume_without_a_record_names_the_missing_file(tmp_path):
+    args, state, path = _saved_lisa(tmp_path)
+    path.unlink()
+    message = _resume(tmp_path, args, state)
+    assert message.startswith(f"training.lora_layers cannot resume from {path}: ")
+
+
+def test_the_selection_is_reported_on_the_console(tmp_path):
+    from io import StringIO
+
+    from rich.console import Console
+
+    out = StringIO()
+    cb = _callback("fixed", tmp_path, layers=(0, 5))
+    cb.console = Console(file=out, width=200)
+    cb.on_train_begin(
+        SimpleNamespace(device="cpu", output_dir=str(tmp_path)),
+        SimpleNamespace(global_step=0),
+        model=_model(),
+    )
+    assert f"LoRA layers (fixed): training 2 of {N_LAYERS} decoder layers [0, 5]" in out.getvalue()
+
+
+def test_a_resume_under_another_policy_is_refused(tmp_path):
+    args, state, path = _saved_lisa(tmp_path)
+    resumed = _callback("lisa", tmp_path, k=2, interval_steps=1, seed=6)
+    resumed.resume_checkpoint = str(tmp_path / "checkpoint-1")
+    with pytest.raises(ValueError) as caught:
+        resumed.on_train_begin(args, state, model=_model())
+    assert str(caught.value) == (
+        f"training.lora_layers cannot resume from {path}: policy or optimizer step differs"
+    )
