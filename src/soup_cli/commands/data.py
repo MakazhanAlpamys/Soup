@@ -5319,6 +5319,10 @@ def leakage(
             train_rows = load_jsonl_rows(train, strict=True)
             eval_rows = load_jsonl_rows(evaluation, strict=True)
         report = check_leakage(train_rows, eval_rows, samples=samples, near=near)
+    except MemoryError as error:
+        detail = str(error).strip() or "out of memory while checking leakage; use a smaller split"
+        console.print(f"[red]Leakage input error: {for_terminal(detail)}[/]", emoji=False)
+        raise typer.Exit(EXIT_USAGE_ERROR) from error
     except (TypeError, ValueError, OSError) as error:
         console.print(f"[red]Leakage input error: {for_terminal(error)}[/]", emoji=False)
         raise typer.Exit(EXIT_USAGE_ERROR) from error
