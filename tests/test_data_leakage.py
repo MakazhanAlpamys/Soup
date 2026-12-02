@@ -450,3 +450,24 @@ def test_datasketch_required_only_in_lexical_mode(tmp_path, monkeypatch):
     result = _cli(tmp_path, monkeypatch, train, evaluation, "--near-duplicates")
     assert result.exit_code == 3
     assert 'pip install "soup-cli[data]"' in _plain(result.output)
+
+
+@pytest.mark.parametrize("nested_in", ["train", "eval"])
+@pytest.mark.parametrize("near_duplicates", [False, True], ids=["exact", "near-duplicates"])
+def test_deeply_nested_line_is_refused(tmp_path, monkeypatch, nested_in, near_duplicates):
+    from soup_cli.cli import app
+
+    monkeypatch.chdir(tmp_path)
+    nested = "[" * 100_000 + "]" * 100_000
+    good = '{"text":"q"}\n'
+    bad = good + nested + "\n"
+    Path("train.jsonl").write_text(bad if nested_in == "train" else good, encoding="utf-8")
+    Path("eval.jsonl").write_text(bad if nested_in == "eval" else good, encoding="utf-8")
+    args = ["data", "leakage", "--train", "train.jsonl", "--eval", "eval.jsonl"]
+    if near_duplicates:
+        args.append("--near-duplicates")
+    result = CliRunner().invoke(app, args)
+    assert result.exit_code == 3, f"{type(result.exception).__name__}: {result.exception}"
+    assert isinstance(result.exception, SystemExit)
+    assert _plain(result.output) == "Leakage input error: line 2 is not valid JSON"
+    assert nested not in result.output
