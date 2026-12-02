@@ -80,13 +80,6 @@ def test_native_trainer_passes_packed_splits_to_sampler(tmp_path, monkeypatch):
     }
     seen = []
 
-    class CachedRows:
-        def __init__(self, rows):
-            self.rows = rows
-
-        def __getitem__(self, index):
-            return self.rows.process(self.rows[index])
-
     def train(*, train_dataset, val_dataset, **_kwargs):
         for split in (train_dataset, val_dataset):
             ids, labels = split[0]
@@ -96,7 +89,6 @@ def test_native_trainer_passes_packed_splits_to_sampler(tmp_path, monkeypatch):
             assert labels.tolist() == [-100, 4, 3]
             seen.append(split)
 
-    monkeypatch.setattr(modules["mlx_lm.tuner.datasets"], "CacheDataset", CachedRows)
     monkeypatch.setattr(modules["mlx_lm.tuner.trainer"], "train", train)
     wrapper.train()
     assert len(seen) == 2

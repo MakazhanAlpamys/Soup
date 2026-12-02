@@ -14,7 +14,7 @@ import stat
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterable, Mapping, Sequence
 
 from rich.console import Console
 
@@ -354,7 +354,7 @@ def _parse_batch_line(raw_line: str) -> BatchRecord | None:
         return None  # missing step/micro, or a non-numeric field — skip the line
 
 
-def dataset_fingerprint(rows: Sequence[Mapping[str, Any]]) -> str:
+def dataset_fingerprint(rows: Iterable[Mapping[str, Any]]) -> str:
     """Stable sha256 hex digest of ``rows``, independent of dict key order.
 
     Stable only for JSON-serialisable rows: anything else falls back to
@@ -362,5 +362,12 @@ def dataset_fingerprint(rows: Sequence[Mapping[str, Any]]) -> str:
     default for an object without ``__repr__`` — changes between processes.
     Callers pass plain dict rows.
     """
-    payload = json.dumps(list(rows), sort_keys=True, default=str, ensure_ascii=False)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    # Match the JSON array's original bytes without materializing all rows.
+    digest = hashlib.sha256(b"[")
+    for index, row in enumerate(rows):
+        if index:
+            digest.update(b", ")
+        encoded = json.dumps(row, sort_keys=True, default=str, ensure_ascii=False)
+        digest.update(encoded.encode("utf-8"))
+    digest.update(b"]")
+    return digest.hexdigest()
