@@ -117,8 +117,14 @@ out.flush()
 '''
 
 
-def _fake_llama_cli(tmp_path, name="llama-cli"):
-    """Write the fake binary and return its path."""
+def _fake_llama_cli(tmp_path, name=None):
+    """Write the fake binary and return its path.
+
+    On Windows the lookup only finds names with a PATHEXT extension, so
+    the fake is named ``llama-cli.exe`` there; elsewhere ``llama-cli``.
+    """
+    if name is None:
+        name = "llama-cli.exe" if os.name == "nt" else "llama-cli"
     script = tmp_path / name
     script.write_text(_FAKE_LLAMA_CLI, encoding="utf-8")
     script.chmod(script.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
@@ -212,6 +218,8 @@ def test_find_llama_cli_finds_soup_build_dir(monkeypatch, tmp_path):
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Path.home() reads USERPROFILE, not HOME, on Windows.
+    monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
     assert find_llama_cli() == os.path.realpath(script)
@@ -225,6 +233,8 @@ def test_find_llama_cli_finds_soup_bin_dir(monkeypatch, tmp_path):
     empty_bin = tmp_path / "empty-bin"
     empty_bin.mkdir()
     monkeypatch.setenv("HOME", str(home))
+    # Path.home() reads USERPROFILE, not HOME, on Windows.
+    monkeypatch.setattr(Path, "home", lambda: home)
     monkeypatch.setenv("PATH", str(empty_bin))
     monkeypatch.delenv("LLAMA_CPP_PATH", raising=False)
     assert find_llama_cli() == os.path.realpath(script)
