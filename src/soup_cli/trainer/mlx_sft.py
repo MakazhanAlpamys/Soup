@@ -619,7 +619,7 @@ class MLXSFTTrainerWrapper:
                 console.print(
                     f"[dim]RoPE scaling ({cfg.training.rope_scaling_type}) requested but "
                     f"data.max_length ({cfg.data.max_length}) <= base context length; "
-                    "unscaled native RoPE preserved.[/]"
+                    "checkpoint RoPE preserved.[/]"
                 )
         console.print(
             f"[green]MLX model loaded:[/] {for_terminal(cfg.base)} "

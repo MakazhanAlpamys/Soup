@@ -995,7 +995,8 @@ Use with `data.format: pre_tokenized` and `data.tokenized_path: ./.soup-tokenize
 
 ## Data Pipeline Pro
 
-Soup speaks the same dataset surface as Axolotl + LlamaFactory + Unsloth — remote URIs, streaming, sharding, multi-dataset interleaving, vocab expansion, and document ingestion all live in one schema.
+The data configuration covers remote URIs, streaming, multi-dataset interleaving,
+vocabulary expansion and document ingestion.
 
 **Remote datasets** are loaded through the matching fsspec backend:
 
@@ -1004,13 +1005,24 @@ data:
   train: s3://my-bucket/datasets/train.jsonl   # also gs:// gcs:// az:// abfs:// abfss:// oci://
   streaming: true
   buffer_size: 8192
-  shards: 4
 ```
 
-**HuggingFace Hub names** (a single `data.train` like `org/dataset`): `data.streaming: true`
-is forwarded to `datasets.load_dataset(..., streaming=True)` and `buffer_size` shuffles
-that stream, then Soup materialises up to 1M rows — the same shape as remote (#689).
-An all-hub *list* with `streaming: true` is still refused (#459). `buffer_size` shuffles the train split only; a capped validation split takes the first N rows unshuffled.
+| `data.train` | `streaming: true` | `buffer_size` | `shards` |
+|---|---|---|---|
+| Single local file | Refused | Refused | Refused |
+| Single Hugging Face Hub dataset name | Passed to HF datasets | Shuffles the streaming train split | Refused |
+| Single remote URI | Uses HF datasets when available | Shuffles on the HF streaming path | Refused |
+| List of local files or remote URIs with `data.interleave` | Uses HF datasets | Shuffles the combined stream | Refused |
+| List of Hub dataset names with `data.interleave` | Refused | Refused | Refused |
+
+Soup materialises up to one million rows on each streaming path and prints a warning
+when it reaches the cap. For a single Hub dataset, the validation split takes the first
+rows up to the cap in their original order. A remote URI falls back to reading JSONL
+with fsspec if HF datasets cannot stream it.
+
+Remove `data.shards` and remove `data.streaming: true` and
+`data.buffer_size` for a single local file. A shard count alone cannot select the shard
+to keep.
 
 **Image and audio paths** in `llava` / `sharegpt4v` / `audio` / `asr` rows resolve the same
 way on every load path: a local file, a local or streaming interleave, a remote URI, a Hub
@@ -1588,6 +1600,22 @@ soup data preprocess soup.yaml --output ./tokenized_cache
 SFT and Pretrain trainers short-circuit at schema validation when
 `format: pre_tokenized` + `tokenized_path: ./tokenized_cache` is set, eliminating
 the per-epoch tokenization tax. Cache keys reject incompatible configured inputs.
+
+For a single local `.jsonl` text dataset (`task: sft` or `task: pretrain`), the
+producer spools parsed and normalized rows to a private SQLite file, then tokenizes
+each split in bounded batches into Arrow shards. Automatic format detection, validation splitting
+and local JSONL text replay keep the existing row selection and seeded order. This
+uses extra temporary disk space and I/O to avoid keeping the corpus in Python lists.
+The working set depends on the largest source row and configured `max_length`, plus
+bounded SQLite and Arrow buffers. Final shard filenames/metadata grow with the number
+of shards, within the existing ten-million-row cap per split. The cap is applied after
+splitting/replay, as before; it does not limit the size of the input spool.
+
+Other file types, dataset lists, remote/Hub sources and nontext replay still use the
+existing eager input loader. Token output and staged validation use bounded batches
+on those paths too, but their raw input can still grow with the corpus. Temporary
+spools and Arrow preparation are removed on handled failures; they are never reused
+as restart progress. The cache key, row labels and public directory format are unchanged.
 
 The writer completes Arrow and `metadata.json` in a unique sibling staging directory,
 then reopens them for validation before changing the target. Rebuilding with `--yes`

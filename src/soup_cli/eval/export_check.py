@@ -26,8 +26,8 @@ Verdict taxonomy (matching the Soup gate taxonomy):
                   output the exported model reverted to the base; exit 2.
   LOW_AGREEMENT — agreement fell below ``min_agreement`` without a clean
                   delta-lost case; exit 2.
-  NO_EVIDENCE   — none of the prompts exposed an adapter change, so fidelity
-                  cannot be verified; exit 2.
+  NO_EVIDENCE   — no live prompts exposed an adapter change, or only stubs
+                  ran, so fidelity cannot be verified; exit 2.
 
 Only HuggingFace safetensors directories are supported for live
 generation.  Standalone GGUF files, MLX-fused directories, and other
@@ -198,21 +198,23 @@ class ModelEvaluator(Protocol):
 
 
 class FunctionModelEvaluator:
-    """Adapts a simple callable or stub generator into a ModelEvaluator."""
+    """Adapts a text or token-aware callable into a ModelEvaluator."""
 
     def __init__(
         self,
-        gen_fn: Callable[[str], str],
+        gen_fn: Callable[[str], str | GenerationOutput],
         nll_fn: Optional[Callable[[list[str]], float]] = None,
     ) -> None:
         self._gen_fn = gen_fn
         self._nll_fn = nll_fn
 
     def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:  # noqa: ARG002
-        out_text = self._gen_fn(prompt)
+        output = self._gen_fn(prompt)
+        if isinstance(output, GenerationOutput):
+            return output
         # Approximate tokens via utf-8 bytes for synthetic / stub functions without a tokenizer
-        token_ids = list(out_text.encode("utf-8"))
-        return GenerationOutput(text=out_text, token_ids=token_ids)
+        token_ids = list(output.encode("utf-8"))
+        return GenerationOutput(text=output, token_ids=token_ids)
 
     def compute_nll(self, texts: list[str]) -> float:
         if self._nll_fn is not None:
@@ -230,9 +232,9 @@ def _coerce_evaluator(
         return evaluator_or_callable  # type: ignore[return-value]
 
     # It's a callable
-    def _adapted(prompt: str) -> str:
+    def _adapted(prompt: str) -> str | GenerationOutput:
         res = evaluator_or_callable(prompt)  # type: ignore[operator]
-        return res.text if isinstance(res, GenerationOutput) else str(res)
+        return res if isinstance(res, GenerationOutput) else str(res)
 
     return FunctionModelEvaluator(_adapted)
 
@@ -420,13 +422,14 @@ def load_prompts_file(path: str) -> list[str]:
                             f"{path}:{lineno}: 'messages' field must be a list, "
                             f"got {type(msgs).__name__}"
                         )
-                    content_parts = []
-                    for m in msgs:
-                        if isinstance(m, dict) and "content" in m and isinstance(m["content"], str):
-                            content_parts.append(m["content"])
+                    content_parts = [
+                        m["content"] for m in msgs
+                        if isinstance(m, dict) and m.get("role") in ("user", "system")
+                        and isinstance(m.get("content"), str)
+                    ]
                     if not content_parts:
                         raise ValueError(
-                            f"{path}:{lineno}: 'messages' list contained no text content"
+                            f"{path}:{lineno}: 'messages' needs text from a user or system turn"
                         )
                     prompt = "\n\n".join(content_parts)
                 else:
@@ -578,12 +581,12 @@ def _aggregate_rows_and_nll(
             if dist_exp_base < dist_exp_ref:
                 nll_delta_lost = True
 
-    delta_lost = delta_lost_generation or nll_delta_lost
+    delta_lost = not stub and (delta_lost_generation or nll_delta_lost)
 
     if delta_lost:
         verdict = "DELTA_LOST"
         passed = False
-    elif not active_rows:
+    elif stub or not active_rows:
         verdict = "NO_EVIDENCE"
         passed = False
     elif overall_agreement < min_agreement:
@@ -991,7 +994,7 @@ def render_markdown(result: ExportCheckResult) -> str:
     ])
     for row in result.rows:
         prompt_trunc = (row.prompt[:38] + "..") if len(row.prompt) > 40 else row.prompt
-        prompt_trunc = for_terminal(prompt_trunc).replace("|", r"\|")
+        prompt_trunc = for_terminal(prompt_trunc, single_line=True).replace("|", r"\|")
         first_div = (
             str(row.first_divergent_token)
             if row.first_divergent_token is not None

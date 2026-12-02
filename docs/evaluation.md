@@ -481,6 +481,10 @@ Exit codes are CI-gateable: **0 = SHIP, 2 = DON'T SHIP, 3 = usage/flag error, 1 
 single regressed benchmark, or a missing baseline all yield DON'T SHIP (a missing baseline
 *refuses* rather than silently shipping).
 
+The verdict panel names shared benchmarks on which both models scored zero. These scores
+provide no evidence of absolute performance. The verdict JSON and MCP `ship_evidence`
+list their names in sorted order in `zero_tie_benchmarks` (an empty list when none qualify).
+
 An output may not replace one of the run's inputs: `--output` and `--emit-evidence` are refused
 (exit 3, before any model loads and before anything is read beyond the config and the gate's files) when either is the
 same file, by real path, as `--evidence`, `--task-eval`, `--config`, `--corrections`,
@@ -632,6 +636,35 @@ soup ship --base <m> --tuned ./out --task-eval tasks.jsonl \
 # Offline: decide from pre-computed scores, persist the verdict JSON
 soup ship --evidence evidence.json --output verdict.json
 ```
+
+### External benchmark load settings
+
+External names in `--general-suite` use the same resolved device and precision as
+the task and bundled suites. Full-precision loads use the device-selected dtype;
+`--config` reuses `training.quantization: 4bit` or `8bit`, including NF4 compute
+precision and double quantization. Soup loads the models and adapters through its
+shared loader, then passes them to lm-eval for task-specific scoring. The existing
+`numerics` stamp records that shared precision.
+
+Without `--device`, external benchmarks previously defaulted to CPU; they now use
+the live device (CUDA when available, otherwise CPU), so scores can change. The
+external pass loads its own model copies while both live models remain loaded,
+increasing GPU memory demand. Use `--device cpu` to keep both paths on CPU.
+
+lm-eval 0.4.1 is the loaded-model API minimum; this path was tested with 0.4.13 and
+Transformers 5.19.0. Install the model-loading dependencies with
+`pip install "soup-cli[train,eval]"`. Version 0.4.0 cannot accept the loaded model;
+upgrade before retrying. Version 0.4.1 failed to import against the tested dependency
+stack and is not runtime-qualified; upgrade if evaluator imports fail.
+An incompatible evaluator API, missing dependencies, devices outside CPU/CUDA/MPS,
+invalid/unavailable devices and quantized MPS are refused before model loading
+(exit `3`). These preflight refusals and model names containing `,` or `=` now
+exit `3` instead of the previous runtime exit `1`. For MPS, use
+`training.quantization: none` or select a supported CPU/CUDA environment.
+Model-loading or benchmark execution failures remain runtime errors (exit `1`).
+The harness keeps its own task prompts; `--chat-template-kwargs` remains live-only.
+The evidence schema and legacy replay rules are unchanged: older external scores
+cannot be verified from their combined numerics stamp and should be remeasured.
 
 ### Reference-guided judging
 
@@ -2222,7 +2255,7 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
   $$\text{shift\_logits} = \text{logits}[:, :-1, :], \quad \text{shift\_labels} = \text{input\_ids}[:, 1:]$$
   Padding tokens are masked out so mean NLL is weighted by real tokens across the base, reference, and exported models.
 
-  The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2`.
+  The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2` with an aggregate verdict of `NO_EVIDENCE` (`passed: false` in JSON).
 
 ### Prompts File Format
 
@@ -2230,7 +2263,10 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - Plain text: One prompt per non-empty line.
 - JSONL with `"prompt"` key: `{"prompt": "Summarize this article..."}`
 - Alpaca format: `{"instruction": "...", "input": "..."}`
-- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`
+- ChatML format: `{"messages": [{"role": "user", "content": "..."}]}`.
+  The reader joins text from user and system turns in order. To evaluate a prompt
+  that deliberately includes assistant history or tool output, put that text in
+  the JSONL `"prompt"` field.
 - JSON strings: `"What is 7 * 8?"`
 
 A decoded JSONL prompt must contain non-whitespace text. A blank prompt exits `3`

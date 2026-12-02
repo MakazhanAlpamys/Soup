@@ -893,7 +893,7 @@ def measure(
     is_cross_tok = not same_tokenizer(target_tok, draft_tok)
     if is_cross_tok:
         console.print(
-            "[cyan]Cross-tokenizer draft detected — using decoded-span alignment "
+            "[cyan]Cross-tokenizer draft detected — scoring verified proposal prefixes "
             "& Universal Assisted Decoding.[/]"
         )
 
@@ -943,6 +943,7 @@ def measure(
         speedup=None,
         num_assistant_tokens=num_assistant_tokens,
         soup_version=__version__,
+        scoring_method="cross_tokenizer_prefix_v1" if is_cross_tok else "shared_token_ids_v1",
     )
     if output is not None:
         _write_draft_report(report, output)

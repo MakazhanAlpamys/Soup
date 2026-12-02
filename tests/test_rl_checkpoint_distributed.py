@@ -13,7 +13,12 @@ from pathlib import Path
 
 import pytest
 
-pytestmark = pytest.mark.timeout(120)
+pytestmark = pytest.mark.timeout(300)
+
+#: A loaded macOS runner still imported torch and peft after 45 seconds (Soup #3539), so the
+#: start of the workers has its own budget and the deadline of a case begins when both are ready.
+_STARTUP_SECONDS = 150
+_CASE_SECONDS = 45
 
 
 @pytest.fixture(autouse=True)
@@ -136,6 +141,8 @@ def _worker(rank, directory, case):
             options["rl_checkpoint_save_every_steps"] = 100
         if case in {"prune", "pruned_target"}:
             options["rl_checkpoint_keep_last"] = 2 if case == "prune" else 1
+        if case == "retention_after_partial":
+            options.update(rl_checkpoint_save_every_steps=10, rl_checkpoint_keep_last=2)
         if case in {"fsdp", "deepspeed"}:
             options["sharding"] = f"is_{case}_enabled"
         options["mock_trainer"] = case == "mock_flags"
@@ -145,10 +152,19 @@ def _worker(rank, directory, case):
         model, optimizer, trainer, callbacks = _fixture(
             rank, task=task, output_dir=output_dir, expect_callback_pair=True, **options
         )
+        Path(f"ready-{rank}").touch()
         checkpoint, controller = callbacks
         handler = CallbackHandler(callbacks, trainer.model, None, optimizer, None)
         state = SimpleNamespace(global_step=1)
         control = TrainerControl()
+        if case == "retention_after_partial":
+            for step in (10, 30):
+                state.global_step = step
+                checkpoint.on_step_end(trainer.args, state, control,
+                                       model=model, optimizer=optimizer)
+                assert not control.should_training_stop
+            assert checkpoint._saved == [10, 30], (rank, checkpoint._saved)
+            return
         controller._observe = lambda snapshot, step: ({}, {"info_rm": 0.0})
         if case in {"real_detector", "binary_reward"}:
             del controller._observe
@@ -425,6 +441,149 @@ def _abort_hung_worker(process):
         pass
 
 
+def _watched_globals():
+    """Functions a case is known to replace for the whole process. A case that leaves one of them
+    replaced would change every later case of a shared pair."""
+    import peft
+
+    from soup_cli.utils import paths
+
+    return paths.open_no_follow, peft.load_peft_weights
+
+
+def _serve_cases(rank):
+    """One worker of a pair that runs many cases: one ``directory<TAB>case`` line per case.
+
+    The imports cost about ten seconds on a CI runner and are paid once for the pair. A case that
+    fails ends the process (its traceback is in its own log), so no later case can inherit its
+    state.
+    """
+    home = os.getcwd()
+    for line in sys.stdin:
+        directory, case = line.rstrip("\n").split("\t")
+        log = os.open(os.path.join(directory, f"worker-{rank}.log"),
+                      os.O_WRONLY | os.O_CREAT | os.O_TRUNC)
+        os.dup2(log, 1)
+        os.dup2(log, 2)
+        os.close(log)
+        before = _watched_globals()
+        try:
+            _worker(rank, directory, case)
+            changed = [first is not second
+                       for first, second in zip(before, _watched_globals(), strict=True)]
+            assert not any(changed), f"case {case} left a global replaced: {changed}"
+        except BaseException:
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(1)
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os.chdir(home)
+        (Path(directory) / f"done-{rank}").touch()
+    os._exit(0)
+
+
+#: Cases that end normally on both ranks and leave the process clean. A case that patches a
+#: module (manifest_invisible, manifest_unreadable, asymmetric_adapter), breaks the group or kills
+#: a rank keeps a pair of its own.
+_SHARED_CASES = frozenset({
+    "restore", "unequal_grpo", "unequal_ppo", "mock_flags", "prune", "adapter_only",
+    "real_detector", "silent_peer",
+    "nan", "nan_root", "infinite", "invalid_computed_vote", "missing_signal",
+    "missing_buffer", "prepare_error", "manifest_disagreement",
+    "missing_manifest", "include_off_manifest", "missing_optimizer", "corrupt_manifest",
+    "optimizer_only", "corrupt_optimizer", "adapter_missing_key", "optimizer_only_outcome",
+    "save_error", "save_after_append", "apply_error",
+})
+
+
+class _Pair:
+    """Two workers kept alive across cases. Any failure kills the pair; the next case starts one."""
+
+    def __init__(self):
+        self.processes = []
+
+    def _start(self):
+        environment = dict(
+            os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", PYTHONIOENCODING="utf-8"
+        )
+        self.processes = [
+            subprocess.Popen([sys.executable, __file__, "--serve", str(rank)],
+                             stdin=subprocess.PIPE, text=True, encoding="utf-8", env=environment,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            for rank in range(2)
+        ]
+
+    def close(self):
+        processes, self.processes = self.processes, []
+        for process in processes:
+            if process.poll() is None:
+                process.kill()
+            process.wait(timeout=10)
+
+    def run(self, tmp_path, case):
+        assert case in _SHARED_CASES, f"{case} needs a pair of its own"
+        (tmp_path / "run").mkdir(exist_ok=True)
+        if not self.processes:
+            self._start()
+        failure = None
+        try:
+            for process in self.processes:
+                process.stdin.write(f"{tmp_path}\t{case}\n")
+                process.stdin.flush()
+            failure = self._wait(tmp_path, case)
+        except OSError as exc:
+            failure = f"Gloo worker pair could not take {case}: {exc}"
+        if failure is None:
+            return
+        self.close()
+        logs = [path.read_text(encoding="utf-8", errors="replace") for path in
+                sorted(tmp_path.glob("worker-*.log"))]
+        pytest.fail("\n".join([failure, *logs]))
+
+    def _wait(self, tmp_path, case):
+        started = False
+        deadline = time.monotonic() + _STARTUP_SECONDS
+        while True:
+            done = [(tmp_path / f"done-{rank}").exists() for rank in range(2)]
+            if all(done):
+                return None
+            for rank, process in enumerate(self.processes):
+                code = process.poll()
+                if code is not None:
+                    return f"Gloo worker {rank} exited {code} for {case}"
+            if not started and all((tmp_path / f"ready-{rank}").exists() for rank in range(2)):
+                started = True
+                deadline = time.monotonic() + _CASE_SECONDS
+            if time.monotonic() >= deadline:
+                rank = done.index(False)
+                phase = "timed out" if started else "timed out before it was ready"
+                _abort_hung_worker(self.processes[rank])
+                return f"Gloo worker {rank} {phase} for {case}"
+            time.sleep(0.05)
+
+
+@pytest.fixture(scope="module")
+def pair():
+    shared = _Pair()
+    yield shared
+    shared.close()
+
+
+def _run_case(pair, tmp_path, case):
+    """Run ``case`` on the shared pair when it may share one, on a pair of its own otherwise."""
+    import torch
+
+    if case not in _SHARED_CASES:
+        return _run_workers(tmp_path, case)
+    if case == "unequal_ppo":
+        pytest.importorskip("trl", reason="PPO wrapper recovery requires TRL")
+    if not torch.distributed.is_available() or not torch.distributed.is_gloo_available():
+        pytest.skip("installed torch has no CPU Gloo backend")
+    pair.run(tmp_path, case)
+
+
 def _run_workers(tmp_path, case):
     import torch
 
@@ -434,7 +593,7 @@ def _run_workers(tmp_path, case):
         pytest.skip("installed torch has no CPU Gloo backend")
     # A peer creating run during realpath() can change the Windows error for the
     # missing log file from PATH_NOT_FOUND to FILE_NOT_FOUND, leaving a \\?\ prefix.
-    (tmp_path / "run").mkdir()
+    (tmp_path / "run").mkdir(exist_ok=True)
     expected = (0, 17 if case == "hard_exit" else 0)
     processes = []
     try:
@@ -449,7 +608,8 @@ def _run_workers(tmp_path, case):
                 ))
 
         waiting_for = 0
-        deadline = time.monotonic() + 45
+        started = False
+        deadline = time.monotonic() + _STARTUP_SECONDS
         while True:
             returncodes = [process.poll() for process in processes]
             unexpected = next((
@@ -462,11 +622,16 @@ def _run_workers(tmp_path, case):
             if None not in returncodes:
                 return
             pending_rank = returncodes.index(None)
+            if not started and all((tmp_path / f"ready-{rank}").exists() for rank in range(2)):
+                started = True
+                deadline = time.monotonic() + _CASE_SECONDS
             if pending_rank != waiting_for:
                 waiting_for = pending_rank
-                deadline = time.monotonic() + 45
+                if started:
+                    deadline = time.monotonic() + _CASE_SECONDS
             if time.monotonic() >= deadline:
-                failure = f"Gloo worker {pending_rank} timed out for {case}"
+                phase = "timed out" if started else "timed out before it was ready"
+                failure = f"Gloo worker {pending_rank} {phase} for {case}"
                 _abort_hung_worker(processes[pending_rank])
                 break
             time.sleep(0.05)
@@ -505,6 +670,17 @@ _run_and_leave(case)
     )
     assert result.returncode == code, (result.stdout, result.stderr)
     assert text in result.stdout + result.stderr
+
+
+def test_collective_retention_ignores_an_older_partial_save(tmp_path):
+    root = tmp_path / "run/rl-checkpoints"
+    partial = root / "step-20/adapter_model.safetensors"
+    partial.parent.mkdir(parents=True)
+    partial.write_bytes(b"left by a previous run")
+    _run_workers(tmp_path, "retention_after_partial")
+    assert partial.read_bytes() == b"left by a previous run"
+    published = sorted(path.parent.name for path in root.glob("*/manifest.json"))
+    assert published == ["step-10", "step-30"]
 
 
 def test_callback_setup_failure_is_reported_while_peer_is_running(tmp_path, monkeypatch):
@@ -551,16 +727,154 @@ def test_watchdog_aborts_hung_worker_before_killing_it(tmp_path, monkeypatch):
     def start_worker(command, *, stdout, **_kwargs):
         return hung if command[2] == "0" else peer
 
-    # First call sets the 45 s deadline, the next one is already past it.
+    # First call sets the startup deadline, the next one is already past it.
     monotonic = iter([0.0, 1000.0])
     monkeypatch.setattr(time, "monotonic", lambda: next(monotonic, 1000.0))
     monkeypatch.setattr(subprocess, "Popen", start_worker)
     with pytest.raises(pytest.fail.Exception) as error:
         _run_workers(tmp_path, "mock_flags")
 
-    assert "Gloo worker 0 timed out" in str(error.value)
+    assert "Gloo worker 0 timed out before it was ready for mock_flags" in str(error.value)
     hung.send_signal.assert_called_once_with(signal.SIGABRT)
     hung.kill.assert_called_once()
+
+
+def _fake_pair(monkeypatch, *, code=None):
+    """A pair whose two processes are mocks; returns the pair and the list of started mocks."""
+    from unittest.mock import Mock
+
+    started = []
+
+    def start(command, **_kwargs):
+        process = Mock(stdin=Mock())
+        process.poll.return_value = code
+        process.rank = int(command[-1])
+        started.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", start)
+    return _Pair(), started
+
+
+def test_the_shared_pair_is_started_once_and_reused(tmp_path, monkeypatch):
+    shared, started = _fake_pair(monkeypatch)
+    for name in ("one", "two"):
+        directory = tmp_path / name
+        directory.mkdir()
+        for rank in range(2):
+            (directory / f"done-{rank}").touch()
+        shared.run(directory, "restore")
+    assert len(started) == 2
+    assert started[0].stdin.write.call_count == 2
+    assert started[0].stdin.write.call_args[0][0] == f"{tmp_path / 'two'}\trestore\n"
+    shared.close()
+    assert all(process.kill.called for process in started)
+    assert shared.processes == []
+
+
+def test_a_failed_case_reports_its_log_and_ends_the_pair(tmp_path, monkeypatch):
+    shared, started = _fake_pair(monkeypatch, code=1)
+    (tmp_path / "worker-0.log").write_text("Traceback: rank 0 broke\n", encoding="utf-8")
+    with pytest.raises(pytest.fail.Exception, match="Gloo worker 0 exited 1 for nan") as error:
+        shared.run(tmp_path, "nan")
+    assert "rank 0 broke" in str(error.value)
+    assert shared.processes == []
+
+    again = tmp_path / "again"
+    again.mkdir()
+    for rank in range(2):
+        (again / f"done-{rank}").touch()
+    shared.run(again, "nan")
+    assert len(started) == 4, "the next case must get fresh workers"
+
+
+def test_the_shared_pair_watchdog_aborts_the_hung_worker_and_ends_the_pair(tmp_path, monkeypatch):
+    shared, started = _fake_pair(monkeypatch)
+    monotonic = iter([0.0, 1000.0])
+    monkeypatch.setattr(time, "monotonic", lambda: next(monotonic, 1000.0))
+    (tmp_path / "done-0").touch()
+    with pytest.raises(pytest.fail.Exception, match="Gloo worker 1 timed out before it was ready"):
+        shared.run(tmp_path, "nan")
+    started[1].send_signal.assert_called_once_with(signal.SIGABRT)
+    assert started[0].kill.called and started[1].kill.called
+
+
+@pytest.mark.parametrize("case", [
+    "manifest_invisible", "manifest_unreadable", "asymmetric_adapter", "hard_exit",
+    "skipped_exchange", "step_mismatch",
+])
+def test_a_case_that_pollutes_or_breaks_the_process_never_shares_a_pair(
+    tmp_path, monkeypatch, case
+):
+    shared, started = _fake_pair(monkeypatch)
+    with pytest.raises(AssertionError, match="needs a pair of its own"):
+        shared.run(tmp_path, case)
+    assert started == []
+
+
+def _serve_one(monkeypatch, tmp_path, worker):
+    """Run the serving loop for one case in this process and return its log and exit code."""
+    import io
+
+    def leave(code):
+        raise SystemExit(code)
+
+    saved = [os.dup(1), os.dup(2)]
+    monkeypatch.setattr(sys, "stdin", io.StringIO(f"{tmp_path}\tnan\n"))
+    monkeypatch.setattr(sys.modules[__name__], "_worker", worker)
+    monkeypatch.setattr(os, "_exit", leave)
+    try:
+        with pytest.raises(SystemExit) as error:
+            _serve_cases(0)
+        code = error.value.code
+    finally:
+        for target, fd in enumerate(saved, 1):
+            os.dup2(fd, target)
+            os.close(fd)
+    return (tmp_path / "worker-0.log").read_text(encoding="utf-8", errors="replace"), code
+
+
+def test_serving_marks_a_clean_case_done_and_returns_to_its_directory(monkeypatch, tmp_path):
+    home = os.getcwd()
+    _log, code = _serve_one(monkeypatch, tmp_path, lambda *_args: os.chdir(tmp_path))
+    assert code == 0 and (tmp_path / "done-0").exists()
+    assert os.getcwd() == home
+
+
+def test_serving_ends_when_a_case_leaves_a_global_replaced(monkeypatch, tmp_path, capsys):
+    from soup_cli.utils import paths
+
+    original = paths.open_no_follow
+    monkeypatch.setattr(paths, "open_no_follow", original)  # put back after the test
+
+    def worker(*_args):
+        paths.open_no_follow = lambda *_a: None
+
+    _log, code = _serve_one(monkeypatch, tmp_path, worker)
+    assert code == 1
+    assert "left a global replaced" in capsys.readouterr().err
+    assert not (tmp_path / "done-0").exists()
+
+
+@pytest.mark.parametrize("ready,allowed", [((), 150), ((0,), 150), ((0, 1), 45)])
+def test_the_case_deadline_begins_when_both_workers_are_ready(
+    tmp_path, monkeypatch, ready, allowed,
+):
+    from unittest.mock import Mock
+
+    for rank in ready:
+        (tmp_path / f"ready-{rank}").touch()
+    worker = Mock()
+    worker.poll.return_value = None
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(time, "sleep", lambda _seconds: now.__setitem__(0, now[0] + 1.0))
+    monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: worker)
+    with pytest.raises(pytest.fail.Exception) as error:
+        _run_workers(tmp_path, "mock_flags")
+
+    assert now[0] == allowed
+    assert ("before it was ready" in str(error.value)) == (len(ready) < 2)
 
 
 def test_watchdog_does_not_abort_a_finished_worker():
@@ -577,10 +891,10 @@ def test_watchdog_does_not_abort_a_finished_worker():
 
 @pytest.mark.parametrize("case", ["restore", "unequal_grpo", "unequal_ppo", "mock_flags",
                                  "prune", "adapter_only", "real_detector", "silent_peer"])
-def test_both_ranks_restore_and_make_the_same_next_update(tmp_path, case):
+def test_both_ranks_restore_and_make_the_same_next_update(pair, tmp_path, case):
     import torch
 
-    _run_workers(tmp_path, case)
+    _run_case(pair, tmp_path, case)
     first, second = [torch.load(tmp_path / f"rank-{rank}.pt", weights_only=True)
                      for rank in range(2)]
     assert _same(first, second)
@@ -594,10 +908,10 @@ def test_both_ranks_restore_and_make_the_same_next_update(tmp_path, case):
     "corrupt_optimizer", "adapter_missing_key", "optimizer_only_outcome",
     "save_error", "save_after_append", "apply_error",
 ])
-def test_one_rank_failure_stops_every_rank_with_matching_controller_state(tmp_path, case):
+def test_one_rank_failure_stops_every_rank_with_matching_controller_state(pair, tmp_path, case):
     import torch
 
-    _run_workers(tmp_path, case)
+    _run_case(pair, tmp_path, case)
     first, second = [torch.load(tmp_path / f"rank-{rank}.pt", weights_only=True)
                      for rank in range(2)]
     assert _same(first, second)
@@ -779,4 +1093,6 @@ if __name__ == "__main__":
     # Dump the Python traceback if the watchdog aborts a hung worker
     # (Soup #3539): the timeout used to SIGKILL the worker silently.
     faulthandler.enable(all_threads=True)
+    if sys.argv[1] == "--serve":
+        _run_and_leave(_serve_cases, int(sys.argv[2]))
     _run_and_leave(_worker, int(sys.argv[1]), sys.argv[2], sys.argv[3])

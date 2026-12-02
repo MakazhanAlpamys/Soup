@@ -142,7 +142,7 @@ soup data search --sort likes --limit 10     Sort and paginate search results
 soup data preview teknium/OpenHermes-2.5     Preview remote dataset metadata
 soup data download user/dataset -o data.jsonl  Download HF dataset as JSONL
 soup data download user/ds --samples 1000    Stream first 1000 samples
-soup data register --name my-ds --path d.jsonl --format alpaca  Register dataset
+soup data register --name my-ds --path d.jsonl --format alpaca  Record dataset in local registry (~/.soup/datasets.json; soup.yaml takes the file path)
 soup data unregister --name my-ds            Remove from registry
 soup data push --input d.jsonl --hf-dataset user/name  Upload local JSONL as HF dataset
 soup data push --input d.jsonl --hf-dataset u/n --hub modelscope|modelers  Upload to an alternative hub
@@ -196,7 +196,7 @@ soup migrate --from llamafactory config.yaml  Import config from LLaMA-Factory
 soup migrate --from axolotl config.yml        Import config from Axolotl
 soup migrate --from unsloth notebook.ipynb    Import config from Unsloth notebook
 soup migrate --from llamafactory c.yaml --dry-run  Preview without writing
-soup recipes list                             List all 187 ready-made recipes
+soup recipes list                             List all 188 ready-made recipes
 soup recipes show llama3.1-8b-sft            Print recipe YAML
 soup recipes show qwen3.5-0.8b-dpo           Print the tiny Qwen3.5 text-preference recipe
 soup recipes use llama3.1-8b-sft             Copy recipe to soup.yaml
@@ -285,7 +285,7 @@ soup bench <model>                            Inference speed + memory (same as 
 soup bench infer <model> --p50 --p95          Bench with tail-latency percentiles (v0.53.9)
 soup bench infer <model> --cuda-graphs         Bench with experimental CUDA graph decode
 soup bench train --config soup.yaml --steps 20 --warmup 3 -o bench-train.json  Timed SFT steps; exits 1 when the model was not training (#836)
-soup bench <model> --backend auto             Auto-detect transformers/mlx backend (v0.53.9)
+soup bench <model> --backend auto             Measures transformers; another backend is refused, an auto-detected one is named (#1811)
 soup serve --model ./output --reasoning-parser deepseek-r1   Strip <think> blocks from responses (v0.53.9)
 soup docs search <query> [-k N] [-f json]  Offline BM25 search over the guides; -f json prints the hits as a JSON array
 soup doctor [--nccl] [--disk] [--config F]    Check environment (optionally check NCCL bandwidth, media type; --disk ~9s cold / ~2.4s warm).
@@ -406,6 +406,46 @@ soup version [--full] [--json]                Show version (--full: system info,
 soup --version                                Show version (prints the same text as soup version)
 soup --verbose <command>                      Full traceback on errors
 ```
+
+### Documentation search ranking
+
+`soup docs search "<query>"` uses offline BM25 in the base install. It needs no
+model download or optional dependency. `--top-k` / `-k` and `--format` / `-f`
+(`table` or `json`) keep their existing behavior. Search results can change for
+the same query; a successful search still exits with code 0.
+
+The literal query keeps its original BM25 contribution, including repeated
+terms. A small set of query-side rules adds lower-weight terms:
+
+| Prose input | Added term and weight | Inactive example |
+| --- | --- | --- |
+| `Mac` or `Macs` | The other form, at 0.70 | `foo/mac`, `--macs`, `C:\\mac` |
+| `Mac`/`Macs` with `train`, `training` or `fine-tune` | `mlx`, at 0.65 | `Mac address` |
+| `continue training` | `resume`, at 0.65 | `--continue training` |
+| `batch size` | `batch-size`, at 0.65 | `--batch size` |
+
+Each inferred term contributes once and is omitted when already present
+literally. Rules inspect whole input tokens before flag/path decomposition.
+Numbers and units such as `24GB`, dotted keys, paths and version strings are
+not rewritten.
+
+The prose phrases `without a reference model`, `without reference model`,
+`no reference model` and `reference-free` add an 8-point bonus to an already
+matching section whose own heading explicitly says `no reference model`,
+`without [a] reference model`, `reference-free` or `reference free`. The rule
+applies to every matching heading; it does not map generic `preference` to
+ORPO. `--no reference model` does not activate the phrase rule.
+
+The section's own heading receives an additional signal from unique literal
+alphabetic prose terms. The bonus is 0.30 times the sum of their positive
+BM25 IDFs, capped at 25% of the section's score. Ancestor breadcrumbs already
+participate in BM25 and receive no separate boost. Scores are combined before
+the result cutoff, with ties still ordered by ascending document ID. Nonpositive
+results remain excluded.
+
+All rules run at query time. Existing version-1 index caches remain valid and
+are not rewritten by a cache hit. JSON results still have exactly `doc_name`,
+`section`, `heading_prefix`, `text` and `score`.
 
 ### Estimating training time from local runs
 

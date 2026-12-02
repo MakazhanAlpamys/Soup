@@ -423,7 +423,16 @@ def convert(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
-    src_fmt = detect_format(data)
+    try:
+        src_fmt = detect_format(data)
+    except ValueError as exc:
+        console.print(terminal_text(exc, "red"))
+        console.print(
+            "soup data convert reads the source format from the rows and has no --from "
+            "option: convert each source file on its own (before merging them), or fix "
+            "the rows so one format is detected."
+        )
+        raise typer.Exit(1) from exc
     console.print(f"[dim]Detected source format: {for_terminal(src_fmt)}[/]")
 
     if src_fmt == to:
@@ -1436,6 +1445,31 @@ def split_data(
     if not data:
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
+
+    if stratify and not any(isinstance(row, dict) and stratify in row for row in data):
+        available_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for row in data:
+            if isinstance(row, dict):
+                for key in row:
+                    key_str = str(key)
+                    if key_str not in seen_keys:
+                        seen_keys.add(key_str)
+                        available_keys.append(key_str)
+                        if len(available_keys) >= 8:
+                            break
+            if len(available_keys) >= 8:
+                break
+        keys_hint = (
+            f" Available fields: {', '.join(available_keys)}." if available_keys else ""
+        )
+        console.print(
+            terminal_text(
+                f"Stratify field '{stratify}' was not found in any row.{keys_hint}",
+                "red",
+            )
+        )
+        raise typer.Exit(EXIT_USAGE_ERROR)
 
     total = len(data)
 
@@ -2451,10 +2485,13 @@ def register_data(
         help="Dataset format: alpaca, sharegpt, chatml, dpo, kto, auto",
     ),
 ):
-    """Register a local dataset by name for use in soup.yaml.
+    """Record a local dataset under a name in ~/.soup/datasets.json (listed by
+    'soup data registry'); data.train in soup.yaml takes the file path, not
+    the registered name.
 
     Accepts both ``--name X --path Y`` and positional ``X Y``.
     """
+    from soup_cli.data.formats import VALID_FORMATS
     from soup_cli.utils.registry import register_dataset
 
     # Resolve positional vs option, with conflict detection
@@ -2485,6 +2522,22 @@ def register_data(
         )
         raise typer.Exit(1)
     resolved = Path(_os.path.realpath(final_path))
+    if not resolved.is_file():
+        console.print(
+            Text.assemble("Dataset file not found: ", terminal_text(final_path), style="red")
+        )
+        raise typer.Exit(1)
+    if fmt != "auto" and fmt not in VALID_FORMATS:
+        supported = ", ".join(sorted(VALID_FORMATS))
+        console.print(
+            Text.assemble(
+                "Unknown format '",
+                terminal_text(fmt),
+                f"'. Use 'auto' or one of: {supported}.",
+                style="red",
+            )
+        )
+        raise typer.Exit(1)
 
     registry_path = _get_registry_path()
 
@@ -3189,46 +3242,25 @@ def _publish_preprocess_cache(
     import shutil
     import tempfile
 
-    from datasets import DatasetDict, load_from_disk
-
     from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
+    from soup_cli.utils.preprocess_arrow import PreparedDatasetDict, validate_staged_arrow
 
     target.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=".tmp_" + target.name + ".", dir=target.parent))
     try:
-        if isinstance(dataset, DatasetDict) and any(
-            len(split_ds) == 0 for split_ds in dataset.values()
-        ):
-            empty_shards = {
-                name: 1 for name, split_ds in dataset.items() if len(split_ds) == 0
-            }
-            dataset.save_to_disk(str(staging), num_shards=empty_shards)
-        else:
-            dataset.save_to_disk(str(staging))
+        dataset.save_to_disk(str(staging))
         metadata_path = staging / "metadata.json"
         with open(metadata_path, "w", encoding="utf-8") as handle:
             json.dump(metadata, handle, indent=2)
         with open(metadata_path, encoding="utf-8") as handle:
             if json.load(handle) != metadata:
                 raise ValueError("preprocess staged metadata does not match")
-        # No validation mmap may outlive this check: Windows must be able to move the shards.
-        validated = load_from_disk(str(staging), keep_in_memory=True)
-        if isinstance(dataset, DatasetDict):
-            if (
-                not isinstance(validated, DatasetDict)
-                or set(validated.keys()) != set(dataset.keys())
-                or "train" not in validated
-                or len(validated["train"]) != metadata["row_count"]
-                or any(
-                    len(validated[split]) != len(dataset[split])
-                    or validated[split].features != dataset[split].features
-                    for split in dataset
-                )
-            ):
-                raise ValueError("preprocess staged Arrow does not match")
-        elif len(validated) != metadata["row_count"] or validated.features != dataset.features:
-            raise ValueError("preprocess staged Arrow does not match")
-        del validated
+        if isinstance(dataset, PreparedDatasetDict):
+            validate_staged_arrow(
+                staging, metadata["row_count"], dataset.features, dataset.split_counts,
+            )
+        else:
+            validate_staged_arrow(staging, metadata["row_count"], dataset.features)
 
         with _preprocess_publish_lock(target):
             enforce_under_cwd_and_no_symlink(str(target), "preprocess target")
@@ -3273,6 +3305,148 @@ def _publish_preprocess_cache(
         shutil.rmtree(staging, ignore_errors=True)
 
 
+_MAX_PREPROCESS_ROWS = 10_000_000
+
+
+def _tokenize_cache_rows(
+    raw_rows, tokenizer, mask_mode, max_length, is_pretrain, tokenizer_name, *, split_label="Train",
+):
+    # #876: measured once, not per row -- how many leading BOS the tokenizer's
+    # post-processor prepends, so the chat path can keep only the template's own.
+    bos_added_by_post_processor = None
+    if not is_pretrain:
+        from soup_cli.data.loss_mask import post_processor_leading_bos_count
+
+        bos_added_by_post_processor = post_processor_leading_bos_count(tokenizer)
+
+    if not is_pretrain and not getattr(tokenizer, "chat_template", None):
+        # #1180 review: a whole-dataset problem, reported once rather than blamed
+        # on the first row -- removing a row cannot fix it.
+        console.print(
+            f"[red]The tokenizer for {for_terminal(tokenizer_name)} has no chat_template,[/] "
+            "so no chat row can be rendered. Set data.chat_template, or use a base "
+            "whose tokenizer ships one. Nothing was written."
+        )
+        raise typer.Exit(1)
+
+    for idx, row in enumerate(raw_rows):
+        if idx >= _MAX_PREPROCESS_ROWS:
+            console.print(
+                f"[yellow]Reached row cap {_MAX_PREPROCESS_ROWS}, truncating.[/]"
+            )
+            break
+        if is_pretrain:
+            # Pretrain uses raw text.
+            text = ""
+            if isinstance(row, dict):
+                text = row.get("text") or row.get("content") or ""
+            if not isinstance(text, str):
+                continue
+            if not text:
+                continue
+        else:
+            # #1180: a chat row that cannot be rendered stops the command, as the
+            # live training path stops on it. Skipping it wrote a smaller dataset
+            # than the one configured, exited 0, and the cached run trained on it.
+            messages = row.get("messages") if isinstance(row, dict) else None
+            if not messages:
+                _refuse_row(idx, row, "it has no messages", split=split_label)
+            try:
+                text = tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=False
+                )
+            except Exception as exc:  # noqa: BLE001 — tokenizer template errors vary
+                _refuse_row(idx, row, f"{type(exc).__name__}: {exc}", split=split_label)
+            if not isinstance(text, str) or not text:
+                _refuse_row(
+                    idx, row, "the chat template rendered it as empty text", split=split_label,
+                )
+        try:
+            tokens = tokenizer(
+                text,
+                max_length=max_length,
+                truncation=True,
+                padding=False,
+                return_attention_mask=True,
+                # Tokenise exactly as ``main`` (add_special_tokens defaults to
+                # True). This keeps ``main``'s truncation reservation — a
+                # truncated row still ends on the post-processor's EOS — and the
+                # post-processor BOS/EOS. #785 removed the one doubled leading BOS
+                # here; #791 then applies TRL's training EOS rule below, both only
+                # for the chat path.
+            )
+        except Exception as exc:  # noqa: BLE001 — tokenizer errors vary
+            # Pretrain too (#1182 review, round 3): live pretraining stops on a row
+            # the tokenizer rejects -- TRL's map has no per-row skip -- so skipping
+            # it here cached fewer rows than the live run trains on.
+            _refuse_row(idx, row, f"{type(exc).__name__}: {exc}", split=split_label)
+        input_ids = tokens["input_ids"]
+        attention_mask = tokens.get("attention_mask", [1] * len(input_ids))
+        if not is_pretrain:
+            # #785/#788/#876: add_special_tokens=True prepends the post-processor's
+            # BOS, which the live path (add_special_tokens=False) never trains on.
+            # Keep only the BOS the template itself renders: one for a
+            # ``{{ bos_token }}`` template (#785's doubled case), zero for a
+            # ``data.chat_template`` preset (#876). Pretrain feeds raw document
+            # text with no template, so it keeps ``main``'s encoding untouched.
+            from soup_cli.data.loss_mask import (
+                append_training_eos,
+                strip_post_processor_leading_bos,
+            )
+
+            # Decide "was this row truncated" BEFORE removing a BOS. Afterwards a
+            # row cut to the budget reads as one token short of it, and the EOS
+            # check below would hand it a stop token the live path (append, then
+            # truncate) does not have. Only the exact-fit length is ambiguous, so
+            # only that row is re-measured without truncation.
+            truncated = False
+            if len(input_ids) >= max_length:
+                try:
+                    full = tokenizer(text, truncation=False, verbose=False)
+                    truncated = len(full["input_ids"]) > max_length
+                except Exception:  # noqa: BLE001 — tokenizer errors vary
+                    truncated = True
+            input_ids, attention_mask = strip_post_processor_leading_bos(
+                tokenizer, input_ids, attention_mask, bos_added_by_post_processor
+            )
+            # #791: the live training path appends ``eos_token`` (TRL 0.29.1's
+            # ``add_eos``, ``sft_trainer.py:1026-1038``) to every chat row that
+            # does not already end on it, before tokenizing. This cache path
+            # tokenizes directly, so on a template that renders no EOS and a
+            # tokenizer whose post-processor appends none (Qwen-shaped) the cached
+            # row carried zero stop tokens while the live path trained on one —
+            # run-on generation, and silent (the loss curve looks normal and
+            # ``soup data doctor`` renders the live path, not the cache). Reproduce
+            # the rule in token space so the cache trains on the same EOS count.
+            # Only when the row is under the length budget: a row that filled
+            # ``max_length`` was truncated, and the live path (append-then-truncate)
+            # keeps no trailing EOS there either, so matching it means not pushing
+            # the row past the budget.
+            if not truncated and len(input_ids) < max_length:
+                with_eos = append_training_eos(tokenizer, input_ids)
+                if len(with_eos) != len(input_ids):
+                    input_ids = with_eos
+                    attention_mask = attention_mask + [1]
+            # #1054: without a ``labels`` column TRL's collator falls back to
+            # ``labels = input_ids`` and the cached run trains on the prompt
+            # too, silently diverging from the equivalent live chatml run. Build
+            # the mask with the very helpers the live path uses, then align it
+            # onto this path's ids, which are left exactly as the tokenization
+            # above produced them — only ``labels`` is new here.
+            labels = _mask_labels_for_cache_row(
+                messages, tokenizer, mask_mode, max_length, input_ids
+            )
+        else:
+            # Pretrain trains on every token by design — no masking.
+            labels = list(input_ids)
+        yield {
+            "input_ids": input_ids,
+            "labels": labels,
+            "attention_mask": attention_mask,
+        }
+
+
+
 @app.command(name="preprocess")
 def preprocess_dataset(
     config_path: str = typer.Argument(
@@ -3290,7 +3464,7 @@ def preprocess_dataset(
     iterates ``data.train``, renders each row through chat template (or raw
     text for pretrain), tokenizes with ``max_length=data.max_length`` +
     ``truncation=True``, writes Arrow shards under
-    ``<output>/<cache_key>/`` via ``Dataset.save_to_disk``. Writes
+    ``<output>/<cache_key>/`` in the existing saved-dataset format. Writes
     ``metadata.json`` with cache_key + row_count + tokenizer_name + max_length.
 
     Rows capped at 10M to defend against pathological dataset sizes.
@@ -3365,16 +3539,17 @@ def preprocess_dataset(
         )
         raise typer.Exit(1) from None
     try:
-        from datasets import Dataset, DatasetDict
+        import datasets  # noqa: F401 -- actionable dependency error before preprocessing
     except ImportError:
         console.print(
             "[red]datasets not installed.[/] Run: pip install datasets"
         )
         raise typer.Exit(1) from None
-    from soup_cli.data.loader import load_dataset
+    from contextlib import ExitStack
+    from tempfile import TemporaryDirectory
 
-    # DoS cap (10M rows).
-    max_preprocess_rows = 10_000_000
+    from soup_cli.data.preprocess import preprocessing_rows
+    from soup_cli.utils.preprocess_arrow import PreparedDataset, PreparedDatasetDict
 
     tokenizer = AutoTokenizer.from_pretrained(
         cfg.base, trust_remote_code=False
@@ -3382,203 +3557,69 @@ def preprocess_dataset(
     if chat_template is not None:
         tokenizer.chat_template = chat_template
 
-    try:
-        dataset = load_dataset(cfg.data)
-    except (TypeError, ValueError, FileNotFoundError) as exc:
-        console.print(f"[red]Failed to load dataset:[/] {for_terminal(exc)}")
-        raise typer.Exit(1) from exc
-
-    raw_rows = dataset.get("train", []) if isinstance(dataset, dict) else []
-    max_length = int(cfg.data.max_length)
-    is_pretrain = cfg.task == "pretrain"
-
-    # #876: measured once, not per row -- how many leading BOS the tokenizer's
-    # post-processor prepends, so the chat path can keep only the template's own.
-    bos_added_by_post_processor = None
-    if not is_pretrain:
-        from soup_cli.data.loss_mask import (
-            append_training_eos,
-            post_processor_leading_bos_count,
-            strip_post_processor_leading_bos,
+    with TemporaryDirectory(prefix="soup-preprocess-arrow-") as folder, ExitStack() as stack:
+        try:
+            dataset = stack.enter_context(preprocessing_rows(cfg.data, cfg.task))
+        except (TypeError, ValueError, FileNotFoundError) as exc:
+            console.print(f"[red]Failed to load dataset:[/] {for_terminal(exc)}")
+            raise typer.Exit(1) from exc
+        max_length = int(cfg.data.max_length)
+        raw_rows = dataset.get("train", []) if isinstance(dataset, dict) else []
+        val_split_ratio = getattr(cfg.data, "val_split", 0) or 0
+        has_val_split = (
+            isinstance(dataset, dict) and "val" in dataset
+            and isinstance(val_split_ratio, (int, float))
+            and not isinstance(val_split_ratio, bool) and val_split_ratio > 0
         )
-
-        bos_added_by_post_processor = post_processor_leading_bos_count(tokenizer)
-
-    if not is_pretrain and not getattr(tokenizer, "chat_template", None):
-        # #1180 review: a whole-dataset problem, reported once rather than blamed
-        # on the first row -- removing a row cannot fix it.
-        console.print(
-            f"[red]The tokenizer for {for_terminal(cfg.base)} has no chat_template,[/] "
-            "so no chat row can be rendered. Set data.chat_template, or use a base "
-            "whose tokenizer ships one. Nothing was written."
-        )
-        raise typer.Exit(1)
-
-    def _tokenize_split(split_rows: list, *, split_label: str) -> list[dict]:
-        tokenized: list[dict] = []
-        for idx, row in enumerate(split_rows):
-            if idx >= max_preprocess_rows:
-                console.print(
-                    f"[yellow]Reached row cap {max_preprocess_rows}, truncating.[/]"
-                )
-                break
-            if is_pretrain:
-                # Pretrain uses raw text.
-                text = ""
-                if isinstance(row, dict):
-                    text = row.get("text") or row.get("content") or ""
-                if not isinstance(text, str):
-                    continue
-                if not text:
-                    continue
-            else:
-                # #1180: a chat row that cannot be rendered stops the command, as
-                # the live training path stops on it. Skipping it wrote a smaller
-                # dataset than configured, exited 0, and cached runs trained on it.
-                messages = row.get("messages") if isinstance(row, dict) else None
-                if not messages:
-                    _refuse_row(idx, row, "it has no messages", split=split_label)
-                try:
-                    text = tokenizer.apply_chat_template(
-                        messages, tokenize=False, add_generation_prompt=False
-                    )
-                except Exception as exc:  # noqa: BLE001 — tokenizer template errors vary
-                    _refuse_row(
-                        idx, row, f"{type(exc).__name__}: {exc}", split=split_label
-                    )
-                if not isinstance(text, str) or not text:
-                    _refuse_row(
-                        idx,
-                        row,
-                        "the chat template rendered it as empty text",
-                        split=split_label,
-                    )
-            try:
-                tokens = tokenizer(
-                    text,
-                    max_length=max_length,
-                    truncation=True,
-                    padding=False,
-                    return_attention_mask=True,
-                    # Tokenise exactly as ``main`` (add_special_tokens defaults to
-                    # True). This keeps ``main``'s truncation reservation — a
-                    # truncated row still ends on the post-processor's EOS — and the
-                    # post-processor BOS/EOS. #785 removed the one doubled leading BOS
-                    # here; #791 then applies TRL's training EOS rule below, both only
-                    # for the chat path.
-                )
-            except Exception as exc:  # noqa: BLE001 — tokenizer errors vary
-                # Pretrain too (#1182 review, round 3): live pretraining stops on a
-                # row the tokenizer rejects -- TRL's map has no per-row skip -- so
-                # skipping it here cached fewer rows than the live run trains on.
-                _refuse_row(idx, row, f"{type(exc).__name__}: {exc}", split=split_label)
-            input_ids = tokens["input_ids"]
-            attention_mask = tokens.get("attention_mask", [1] * len(input_ids))
-            if not is_pretrain:
-                # #785/#788/#876: add_special_tokens=True prepends the post-processor's
-                # BOS, which the live path (add_special_tokens=False) never trains on.
-                # Keep only the BOS the template itself renders: one for a
-                # ``{{ bos_token }}`` template (#785's doubled case), zero for a
-                # ``data.chat_template`` preset (#876). Pretrain feeds raw document
-                # text with no template, so it keeps ``main``'s encoding untouched.
-                truncated = False
-                if len(input_ids) >= max_length:
-                    try:
-                        full = tokenizer(text, truncation=False, verbose=False)
-                        truncated = len(full["input_ids"]) > max_length
-                    except Exception:  # noqa: BLE001 — tokenizer errors vary
-                        truncated = True
-                input_ids, attention_mask = strip_post_processor_leading_bos(
-                    tokenizer, input_ids, attention_mask, bos_added_by_post_processor
-                )
-                # #791: reproduce TRL's ``add_eos`` rule in token space so the
-                # cached row gets an EOS when under ``max_length``.
-                if not truncated and len(input_ids) < max_length:
-                    with_eos = append_training_eos(tokenizer, input_ids)
-                    if len(with_eos) != len(input_ids):
-                        input_ids = with_eos
-                        attention_mask = attention_mask + [1]
-                # #1054: build the exact loss mask for this row.
-                labels = _mask_labels_for_cache_row(
-                    messages, tokenizer, mask_mode, max_length, input_ids
-                )
-            else:
-                # Pretrain trains on every token by design — no masking.
-                labels = list(input_ids)
-            tokenized.append(
-                {
-                    "input_ids": input_ids,
-                    "labels": labels,
-                    "attention_mask": attention_mask,
-                }
+        train_folder = Path(folder) / "train" if has_val_split else Path(folder)
+        train_folder.mkdir(exist_ok=True)
+        train_ds = PreparedDataset(_tokenize_cache_rows(
+            raw_rows, tokenizer, mask_mode, max_length, cfg.task == "pretrain", cfg.base,
+        ), train_folder)
+        row_count = train_ds.num_rows
+        if not row_count:
+            console.print(
+                "[red]No rows tokenized.[/] Check data.format and tokenizer chat_template."
             )
-        return tokenized
+            raise typer.Exit(1)
+        ds: PreparedDataset | PreparedDatasetDict = train_ds
+        if has_val_split:
+            val_folder = Path(folder) / "val"
+            val_folder.mkdir()
+            val_ds = PreparedDataset(_tokenize_cache_rows(
+                dataset["val"], tokenizer, mask_mode, max_length, cfg.task == "pretrain",
+                cfg.base, split_label="Val",
+            ), val_folder)
+            ds = PreparedDatasetDict({"train": train_ds, "val": val_ds})
+        from soup_cli import __version__ as _soup_version
+        from soup_cli.utils.data_pipeline import _PREPROCESS_TOKENIZE_SCHEMA
 
-    rendered_rows = _tokenize_split(raw_rows, split_label="Train")
-
-    if not rendered_rows:
-        console.print(
-            "[red]No rows tokenized.[/] Check data.format and tokenizer "
-            "chat_template."
-        )
-        raise typer.Exit(1)
-
-    val_split_ratio = getattr(cfg.data, "val_split", 0) or 0
-    has_val_split = (
-        isinstance(dataset, dict)
-        and "val" in dataset
-        and isinstance(val_split_ratio, (int, float))
-        and not isinstance(val_split_ratio, bool)
-        and val_split_ratio > 0
-    )
-    rendered_val_rows: list[dict] = []
-    if has_val_split:
-        raw_val_rows = dataset["val"]
-        if raw_val_rows:
-            rendered_val_rows = _tokenize_split(raw_val_rows, split_label="Val")
-
-    train_ds = Dataset.from_list(rendered_rows)
-    if has_val_split:
-        val_ds = (
-            Dataset.from_list(rendered_val_rows)
-            if rendered_val_rows
-            else Dataset.from_dict(
-                {col: [] for col in train_ds.column_names},
-                features=train_ds.features,
-            )
-        )
-        ds = DatasetDict({"train": train_ds, "val": val_ds})
-    else:
-        ds = train_ds
-    from soup_cli import __version__ as _soup_version
-    from soup_cli.utils.data_pipeline import _PREPROCESS_TOKENIZE_SCHEMA
-
-    metadata = {
-        "cache_key": cache_key,
-        "row_count": len(rendered_rows),
-        "tokenizer_name": cfg.base,
-        "max_length": max_length,
-        "format": cfg.data.format,
-        "chat_template": cfg.data.chat_template,
-        "mask_mode": mask_mode,
-        "task": cfg.task,
-        # #1272: what the gate needs to say why a cache is refused -- the key
-        # generation, and the row-set inputs so it can name the fields that differ.
-        "key_schema": _PREPROCESS_TOKENIZE_SCHEMA,
-        "dataset_key": json.loads(dataset_path),
-        "soup_version": _soup_version,
-    }
-    if not _publish_preprocess_cache(ds, target, metadata, overwrite=yes):
-        raise typer.Exit(0)
+        metadata = {
+            "cache_key": cache_key,
+            "row_count": row_count,
+            "tokenizer_name": cfg.base,
+            "max_length": max_length,
+            "format": cfg.data.format,
+            "chat_template": cfg.data.chat_template,
+            "mask_mode": mask_mode,
+            "task": cfg.task,
+            # #1272: what the gate needs to say why a cache is refused -- the key
+            # generation, and the row-set inputs so it can name the fields that differ.
+            "key_schema": _PREPROCESS_TOKENIZE_SCHEMA,
+            "dataset_key": json.loads(dataset_path),
+            "soup_version": _soup_version,
+        }
+        if not _publish_preprocess_cache(ds, target, metadata, overwrite=yes):
+            raise typer.Exit(0)
 
     if has_val_split:
         console.print(
-            f"[green]Wrote {len(rendered_rows)} train + {len(rendered_val_rows)} val "
+            f"[green]Wrote {row_count} train + {val_ds.num_rows} val "
             f"tokenized rows to[/] {for_terminal(target)}"
         )
     else:
         console.print(
-            f"[green]Wrote {len(rendered_rows)} tokenized rows to[/] {for_terminal(target)}"
+            f"[green]Wrote {row_count} tokenized rows to[/] {for_terminal(target)}"
         )
     console.print(
         f"[dim]Set data.tokenized_path={for_terminal(target)} + data.format=pre_tokenized "

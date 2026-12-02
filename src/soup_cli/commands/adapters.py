@@ -10,8 +10,9 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, terminal_text
 
 console = Console()
 
@@ -75,7 +76,7 @@ def list_adapters(
     """Scan a directory for LoRA adapters and list them."""
     dir_path = Path(directory).resolve()
     if not dir_path.exists():
-        console.print(f"[red]Directory not found: {directory}[/]")
+        console.print(terminal_text(f"Directory not found: {directory}", "red"))
         raise typer.Exit(1)
 
     adapters = _find_adapters(dir_path)
@@ -84,7 +85,7 @@ def list_adapters(
         console.print("[dim]No adapters found in this directory.[/]")
         return
 
-    table = Table(title=f"Adapters in {dir_path}")
+    table = Table(title=terminal_text(f"Adapters in {dir_path}", "table.title"))
     table.add_column("Path", style="bold")
     table.add_column("Base Model")
     table.add_column("LoRA r")
@@ -104,19 +105,15 @@ def list_adapters(
                 rel_path = adapter_path.relative_to(dir_path)
             except ValueError:
                 rel_path = adapter_path
-            # Every value but ``size`` comes from the adapter directory or
-            # its adapter_config.json, so each goes through for_terminal():
-            # Rich markup such as "[link=...]" is shown literally and
-            # control characters (ESC, C1) are dropped.
             table.add_row(
-                for_terminal(rel_path),
-                for_terminal(base),
-                for_terminal(lora_r),
-                for_terminal(peft_type),
+                terminal_text(rel_path),
+                terminal_text(base),
+                terminal_text(lora_r),
+                terminal_text(peft_type),
                 size,
             )
         except (json.JSONDecodeError, OSError):
-            table.add_row(for_terminal(adapter_path), "[red]error[/]", "-", "-", "-")
+            table.add_row(terminal_text(adapter_path), "[red]error[/]", "-", "-", "-")
 
     console.print(table)
     console.print(f"\n[dim]Found {len(adapters)} adapter(s).[/]")
@@ -141,11 +138,11 @@ def info(
     config_file = adapter_path / "adapter_config.json"
 
     if not adapter_path.exists():
-        console.print(f"[red]Adapter not found: {adapter}[/]")
+        console.print(terminal_text(f"Adapter not found: {adapter}", "red"))
         raise typer.Exit(1)
 
     if not config_file.exists():
-        console.print(f"[red]No adapter_config.json in: {adapter}[/]")
+        console.print(terminal_text(f"No adapter_config.json in: {adapter}", "red"))
         raise typer.Exit(1)
 
     config = _read_adapter_config(adapter_path)
@@ -164,22 +161,19 @@ def info(
     else:
         modules_str = str(target_modules)
 
-    # Every value read from adapter_config.json goes through for_terminal()
-    # before it is embedded in Rich markup: a tag such as "[link=...]" is
-    # shown literally and control characters (ESC, C1) are dropped.
-    info_text = (
-        f"Base model: [bold]{for_terminal(base_model)}[/]\n"
-        f"PEFT type:  [bold]{for_terminal(peft_type)}[/]\n"
-        f"Task:       [bold]{for_terminal(task_type)}[/]\n"
-        f"LoRA rank:  [bold]{for_terminal(lora_r)}[/], "
-        f"alpha: [bold]{for_terminal(lora_alpha)}[/], "
-        f"dropout: [bold]{for_terminal(lora_dropout)}[/]\n"
-        f"Targets:    [bold]{for_terminal(modules_str)}[/]\n"
-        f"Size on disk: [bold]{size}[/]"
+    info_text = Text.assemble(
+        "Base model: ", terminal_text(base_model, "bold"),
+        "\nPEFT type:  ", terminal_text(peft_type, "bold"),
+        "\nTask:       ", terminal_text(task_type, "bold"),
+        "\nLoRA rank:  ", terminal_text(lora_r, "bold"),
+        ", alpha: ", terminal_text(lora_alpha, "bold"),
+        ", dropout: ", terminal_text(lora_dropout, "bold"),
+        "\nTargets:    ", terminal_text(modules_str, "bold"),
+        "\nSize on disk: ", (size, "bold"),
     )
 
     console.print(
-        Panel(info_text, title=f"Adapter Info -- {for_terminal(adapter_path.name)}")
+        Panel(info_text, title=terminal_text(f"Adapter Info -- {adapter_path.name}"))
     )
 
 
@@ -506,7 +500,7 @@ def merge(
     try:
         ensure_distinct_paths([("adapter", path) for path in adapters], [("--output", output)])
     except ValueError as exc:
-        console.print(f"[red]Output path refused: {escape(str(exc))}[/]")
+        console.print(terminal_text(f"Output path refused: {exc}", "red"))
         raise typer.Exit(1) from exc
 
     # v0.71.2 #192 — backdoor-scan gate. Refuse to merge any input whose
@@ -879,7 +873,7 @@ def arithmetic(
             [("--output", output)],
         )
     except ValueError as exc:
-        console.print(f"[red]Output path refused: {escape(str(exc))}[/]")
+        console.print(terminal_text(f"Output path refused: {exc}", "red"))
         raise typer.Exit(1) from exc
 
     from soup_cli.utils.adapter_diff import (
