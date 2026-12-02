@@ -27,6 +27,13 @@ class LayerSelectPolicy:
     interval_steps: int = 20
     seed: int = 0
 
+    @property
+    def count(self) -> int:
+        """``k`` for the sampled and scored methods, where ``__post_init__`` requires it."""
+        if self.k is None:
+            raise ValueError(f"training.lora_layers.method={self.method!r} requires k")
+        return self.k
+
     def __post_init__(self) -> None:
         if self.method == "fixed":
             if not self.layers:
@@ -154,7 +161,9 @@ def angular_scores(
     try:
         for idx, params in by_layer.items():
             name = params[0][0]
-            module = model.get_submodule(name[: _LAYER_RE.search(name).end() - 1])
+            match = _LAYER_RE.search(name)
+            assert match is not None  # by_layer holds only names _LAYER_RE matched
+            module = model.get_submodule(name[: match.end() - 1])
             handles.append(module.register_forward_hook(record(idx), with_kwargs=True))
         with torch.no_grad():
             for batch in batches:
@@ -213,7 +222,7 @@ def choose(
     if policy.method == "fixed":
         return Selection(policy.method, sorted(set(policy.layers)))
     if policy.method in ("random", "lisa"):
-        return Selection(policy.method, draw(sorted(by_layer), policy.k, rng))
+        return Selection(policy.method, draw(sorted(by_layer), policy.count, rng))
     if batches is None:
         raise ValueError(f"training.lora_layers.method={policy.method!r} requires probe batches")
 
@@ -239,7 +248,7 @@ def choose(
         random.setstate(python_state)
     if not all(math.isfinite(score) for score in scores.values()):
         raise ValueError("training.lora_layers: the probe produced non-finite scores")
-    return Selection(policy.method, top_k(scores, policy.k), scores)
+    return Selection(policy.method, top_k(scores, policy.count), scores)
 
 
 _INPUT_GRAD_HOOK_NAMES = {"make_inputs_require_grads", "make_inputs_require_grad"}
@@ -299,10 +308,12 @@ class _LayerSelectCallback:
     def _write_record(self, directory: str | Path, step: int) -> None:
         path = Path(directory) / RECORD_NAME
         path.parent.mkdir(parents=True, exist_ok=True)
+        assert self.selection is not None  # written only after a selection exists
         payload = {**self.selection.to_json(), "policy": self._policy_record(), "step": step}
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
     def _read_checkpoint(self, step: int) -> Selection:
+        assert self.resume_checkpoint is not None  # read only when resuming
         path = Path(self.resume_checkpoint) / RECORD_NAME
         try:
             record = json.loads(path.read_text(encoding="utf-8"))
@@ -317,7 +328,7 @@ class _LayerSelectCallback:
             if self.policy.method == "lisa":
                 # Replaying the recorded draws advances the private RNG to the same state.
                 for _, layers in selection.history:
-                    if draw(sorted(self.by_layer), self.policy.k, self.rng) != layers:
+                    if draw(sorted(self.by_layer), self.policy.count, self.rng) != layers:
                         raise ValueError("the saved LISA draws differ from this model or policy")
                 if not selection.history or selection.history[-1][1] != selection.layers:
                     raise ValueError("the saved LISA mask differs from the last draw")
@@ -368,7 +379,7 @@ class _LayerSelectCallback:
             or step % self.policy.interval_steps
         ):
             return control
-        active = draw(sorted(self.by_layer), self.policy.k, self.rng)
+        active = draw(sorted(self.by_layer), self.policy.count, self.rng)
         stale = set(self.selection.layers) - set(active)
         apply_layer_mask(self.by_layer, active)
         optimizer_state = getattr(kwargs.get("optimizer"), "state", None)
