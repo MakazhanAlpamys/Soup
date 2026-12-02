@@ -418,3 +418,33 @@ def test_an_arena_keeps_its_address_slack_free(planner):
     assert len(plan([600, 400], 1024, 8).arena_sizes) == 1
     assert len(plan([600, 400], 1024, 8, 24).arena_sizes) == 1
     assert len(plan([600, 400], 1024, 8, 25).arena_sizes) == 2
+
+
+@pytest.mark.parametrize(("plan", "swept"), [(None, True), (object(), False)])
+def test_train_sweeps_stale_spill_files_only_without_a_shared_host_budget(
+    monkeypatch, tmp_path, plan, swept
+):
+    from soup_cli.trainer.l2l_trainer import make_l2l_trainer_class
+    from soup_cli.utils import l2l_spill
+
+    calls = []
+    monkeypatch.setattr(l2l_spill, "sweep_stale", lambda path: calls.append(path) or 3)
+
+    class Base:
+        def train(self, *args, **kwargs):
+            calls.append("train")
+            return "trained"
+
+    trainer = make_l2l_trainer_class(Base).__new__(make_l2l_trainer_class(Base))
+    state = SimpleNamespace(
+        host_budget_plan=plan,
+        spill_directory=lambda: str(tmp_path),
+        stale_removed=None,
+        close=lambda: calls.append("close"),
+    )
+    trainer._soup_l2l = state
+    assert trainer.train() == "trained"
+    if swept:
+        assert calls == [str(tmp_path), "train", "close"] and state.stale_removed == 3
+    else:
+        assert calls == ["train", "close"] and state.stale_removed is None

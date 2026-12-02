@@ -112,3 +112,37 @@ def test_staging_padding_preserves_large_arena_efficiency_and_boundaries():
             assert offset >= ends.get(arena, 0)
             assert offset + size + 4095 <= plan.arena_sizes[arena]
             ends[arena] = offset + size
+
+
+class _StopAllocationError(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("pin", "budget", "expected"),
+    [(True, 10**6, {"base_slack_bytes": 4095}), (True, None, {}), (False, 10**6, {})],
+)
+def test_only_a_budgeted_pinned_layout_allocates_the_alignment_slack(
+    tmp_path, monkeypatch, pin, budget, expected
+):
+    import torch
+    from safetensors.torch import save_file
+
+    from soup_cli.utils.async_disk_source import SECTOR_BYTES, AsyncDiskSource
+    from soup_cli.utils.layer_shard import layer_shard_path
+
+    assert SECTOR_BYTES - 1 == 4095
+    save_file({"weight": torch.ones(64)}, layer_shard_path(str(tmp_path), 0))
+    seen = []
+
+    def record(self, region_sizes, **kwargs):
+        seen.append(kwargs)
+        raise _StopAllocationError
+
+    monkeypatch.setattr(AsyncDiskSource, "_allocate_staging", record)
+    with pytest.raises(_StopAllocationError):
+        AsyncDiskSource(
+            str(tmp_path), 1, {"weight": ((64,), "float32")}, pin=pin, read_ahead=1,
+            max_host_bytes=budget,
+        )
+    assert seen == [expected]
