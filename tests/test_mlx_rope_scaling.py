@@ -137,13 +137,25 @@ class TestResolveMLXRoPEScaling:
         with pytest.raises(ValueError, match="already carries RoPE scaling"):
             resolve_mlx_rope_scaling(config, 8192, "linear")
 
-    def test_checkpoint_with_nested_per_layer_rope_is_refused(self):
+    @pytest.mark.parametrize(
+        "key,scaling,target_length",
+        [
+            ("rope_scaling", {"rope_type": "llama3", "factor": 8.0}, 1024),
+            ("rope_parameters", {"rope_type": "yarn", "factor": 4.0}, 4096),
+        ],
+    )
+    def test_native_window_preserves_checkpoint_scaling(self, key, scaling, target_length):
+        config = {"max_position_embeddings": 4096, key: scaling}
+        assert resolve_mlx_rope_scaling(config, target_length, "linear") == (None, None)
+
+    @pytest.mark.parametrize("target_length", [2048, 8192])
+    def test_checkpoint_with_nested_per_layer_rope_is_refused(self, target_length):
         config = {
             "max_position_embeddings": 4096,
             "rope_scaling": {"layer_0": {"type": "linear"}},
         }
         with pytest.raises(ValueError, match="has per-layer or nested RoPE configuration"):
-            resolve_mlx_rope_scaling(config, 8192, "linear")
+            resolve_mlx_rope_scaling(config, target_length, "linear")
 
     def test_no_extension_when_target_at_or_below_original_length(self):
         config = {"max_position_embeddings": 2048}
@@ -691,7 +703,7 @@ class TestMLXRoPELifecycleNative:
 
         assert trainer._effective_rope_scaling is None
         printed = [str(call.args[0]) for call in mock_print.call_args_list if call.args]
-        assert any("unscaled native RoPE preserved" in line for line in printed)
+        assert any("checkpoint RoPE preserved" in line for line in printed)
         scales = {
             name: float(m.scale)
             for name, m in trainer.model.named_modules()

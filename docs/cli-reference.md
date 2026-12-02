@@ -3239,7 +3239,7 @@ Usage: `soup quantize [OPTIONS] MODEL_PATH`
 |---|---|---|---|---|
 | `MODEL_PATH` | text |  | yes | Source checkpoint (safetensors directory or single .safetensors). |
 | `--to` | text | `gguf` |  | Target format: gguf \| onnx \| tensorrt. |
-| `--bits` | integer | `4` |  | Quantization bits (1-16; respected by gguf). |
+| `--bits` | integer | `4` |  | Quantization bits (gguf: 4, 5, 8, or 16; 1-16 accepted for onnx/tensorrt). |
 | `--output`, `-o` | text |  |  | Destination directory (default: &lt;model_path>-&lt;to>). |
 
 ## `soup quickstart`

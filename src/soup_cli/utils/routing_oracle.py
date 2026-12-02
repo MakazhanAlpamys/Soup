@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import lru_cache
 from types import MethodType
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple, cast
 
 from soup_cli.utils import l2l_spill
 from soup_cli.utils.host_memory_budget import HostMemoryBudget, MemoryLease
@@ -271,7 +271,7 @@ class DeepseekRoutingOracle:
 
         from soup_cli.utils.expert_stream import _routing_forward
         from soup_cli.utils.l2l_step import model_parts
-        from soup_cli.utils.layer_stream_runtime import StreamedDecoderLayer
+        from soup_cli.utils.layer_stream_runtime import _streamed_layer_class
 
         causal, owner = model_parts(model)
         _require(type(causal) is DeepseekV3ForCausalLM, "expected native DeepseekV3ForCausalLM")
@@ -296,8 +296,9 @@ class DeepseekRoutingOracle:
         _require(0 <= first_k < self._n_layers, "at least one native MoE layer is required")
 
         moe_index = 0
+        streamed_layer = _streamed_layer_class()
         for layer_idx, module in enumerate(owner.layers):
-            wrapper = module if isinstance(module, StreamedDecoderLayer) else None
+            wrapper = module if isinstance(module, streamed_layer) else None
             inner = module.inner if wrapper is not None else module
             _require(type(inner) is DeepseekV3DecoderLayer, "non-native decoder layer")
             if layer_idx < first_k:
@@ -390,6 +391,7 @@ class DeepseekRoutingOracle:
         def wrapped(_gate: Any, *args: Any, **kwargs: Any) -> Any:
             owner = ref()
             _require(owner is not None and not owner._closed, "intercepted gate has no live oracle")
+            assert owner is not None  # narrowed by _require
             if not owner._step_active:
                 return original(*args, **kwargs)
             return owner._dispatch(layer_idx, native, args, kwargs)
@@ -474,7 +476,7 @@ class DeepseekRoutingOracle:
             ),
             "mb_shapes must contain positive [B, L, H] shapes matching hidden_size",
         )
-        self._shapes = shapes
+        self._shapes = cast(Tuple[Tuple[int, int, int], ...], shapes)
         self._tokens = tuple(s[0] * s[1] for s in shapes)
         self._offsets = []
         offset = 0
@@ -575,6 +577,7 @@ class DeepseekRoutingOracle:
 
         record = self._records.get(pair)
         _require(record is not None, f"missing forward record for peek on {pair}")
+        assert record is not None  # narrowed by _require
         _require(
             tuple(int(d) for d in hidden.shape) == record.hidden_shape
             and hidden.dtype == record.hidden_dtype,
@@ -595,6 +598,7 @@ class DeepseekRoutingOracle:
 
         record = self._records.get(pair)
         _require(record is not None, f"missing forward record for recompute on {pair}")
+        assert record is not None  # narrowed by _require
         _require(
             tuple(int(d) for d in hidden.shape) == record.hidden_shape
             and hidden.dtype == record.hidden_dtype,
@@ -638,6 +642,7 @@ class DeepseekRoutingOracle:
 
         _require(not self._closed, "oracle is closed")
         _require(self._visit is not None, "native gate call requires an explicit layer visit")
+        assert self._visit is not None  # narrowed by _require
         expected_layer, mb, phase = self._visit
         _require(layer_idx == expected_layer, "visit layer differs from native gate")
         _require(self._visit_calls == 0, "duplicate native gate call inside visit")
