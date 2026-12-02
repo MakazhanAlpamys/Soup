@@ -643,7 +643,7 @@ def test_the_trainer_hands_the_item_tensor_to_a_grouped_step_only(monkeypatch, g
     pool = SimpleNamespace(group_compute=object() if grouped else None)
     trainer._soup_l2l = SimpleNamespace(
         runtime=SimpleNamespace(device="cpu", expert_pool=pool), window=[{}], position=0,
-        has_dropout=False, loss=SimpleNamespace(
+        has_dropout=False, routing_oracle=False, loss=SimpleNamespace(
             divisor=lambda *_a, **_k: 1, read_window=lambda *_a, **_k: ([], [])
         ),
     )
