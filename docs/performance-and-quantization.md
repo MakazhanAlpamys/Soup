@@ -15,6 +15,7 @@
 - [Kernel Auto-Composition](#kernel-auto-composition)
 - [Cross-Document Attention Masking](#cross-document-attention-masking)
 - [Quant Menu — 9 Quantization Formats](#quant-menu--9-quantization-formats)
+- [When torch holds more memory than the card (Windows, WSL)](#when-torch-holds-more-memory-than-the-card-windows-wsl)
 - [Activation Offloading (Small-VRAM Large-Batch)](#activation-offloading-small-vram-large-batch)
 - [Layer Streaming (BETA, v0.72.0; NF4 v0.72.2; disk + wider archs v0.72.3)](#layer-streaming-beta-v0720-nf4-v0722-disk--wider-archs-v0723-preference-losses-v0724)
 - [Correctness First (v0.36.0)](#correctness-first-v0360)
@@ -456,6 +457,14 @@ batch to the GPU. The output head stays resident. The base model still has to fi
 This option supports single-process resident text SFT with `backend: transformers` and
 `quantization: 4bit` or `8bit`. It requires a single-device model and is incompatible with
 layer streaming, packed LoRA, DeepSpeed, and FSDP.
+
+## When torch holds more memory than the card (Windows, WSL)
+
+On Windows and in WSL the driver does not refuse an allocation above the dedicated memory: it moves part of it to system memory and the run gets slower. Soup prints one `GPU memory:` line per run when torch holds more than the whole card. Nothing changes in the run.
+
+One measurement (RTX 5070 Laptop 8 GB, Windows, a 4B model in NF4, batch 4, 144 rows, six seeds): four runs stayed on the card and took 52 to 56 seconds; two had about 4 GB in shared memory and took 99 seconds. The same two seeds took 49 and 51 seconds when torch was limited to 93% of the card. A longer run of 432 rows with the same setup did not spill. A limit is not a fix for a batch that needs more than the card: it fails with out of memory where the paging still works.
+
+What helps: lower `training.batch_size` or `data.max_length`, or close other programs that use the card.
 
 ## Activation Offloading (Small-VRAM Large-Batch)
 
