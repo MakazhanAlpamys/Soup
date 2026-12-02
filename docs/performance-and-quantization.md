@@ -1410,6 +1410,7 @@ training:
 |-----|---------|---------|
 | `l2l` | `false` | Layer-major step. Needs `stream_layers: true` and `task: sft` or `task: dpo` on the transformers text path. A bool only (`1` and `yes` are refused). |
 | `l2l_spill_dir` | `null` | Where activations that do not fit the host-RAM budget are spilled. Default: `_l2l_spill` in the run's output directory. |
+| `l2l_split_gpus` | `1` | Number of visible CUDA devices sharing one dense SFT window in one process (1–8). |
 | `l2l_activation_codec` | `none` | How activations are stored between layers. Only `none` launches. |
 | `l2l_auto_k` | `false` | Let a memory planner choose k. Refused for now: it plans the window of a MoE model. |
 | `l2l_two_read_experts` | `false` | Experimental. Replay routing during recompute. |
@@ -1460,7 +1461,19 @@ The mode requires the native pooled expert path and refuses batch-invariant GEMM
 grouped expert compute, fused expert nodes, split or ordered backward, and deferred decoder
 forward hooks. This experimental mode is exposed through the step API pending GPU review.
 
-- **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
+- **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU (a dense SFT window can be split, see below). Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
+- **Split a window.** Set `l2l_split_gpus: 2` and make two CUDA devices visible to
+  `soup train`. Leave out `--gpus` and start one process. Each layer is read into the
+  primary GPU's pool and copied to the other GPU, and the GPUs run alternating
+  micro-batches. The primary runs the embedding and loss and receives the adapter
+  gradients for one optimizer update. Each GPU takes whole micro-batches, so
+  `l2l_split_gpus` may not exceed `gradient_accumulation_steps` (refused at config load),
+  and a short last window uses fewer GPUs. Each participating GPU needs room for a decoder
+  layer and its share of the compute. The VRAM pre-flight and its measured probe run on
+  the primary GPU only: a secondary GPU's capacity is not checked before the first
+  window, so check it yourself. Split windows require `lora.dropout: 0`, zero model
+  dropout and a frozen embedding. Routed experts, reference passes,
+  `stream_loss_chunk` and frozen-prefix caching are refused.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
 - **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
 - **`fp8_e4m3` is closed.** The activation store has an FP8 codec, but it is lossy and its gradients are not yet checked against the accumulation baseline, so `soup train` refuses it before the model loads: `training.l2l_activation_codec='fp8_e4m3' is not available yet: the launch supports 'none'. Set it to 'none'.`

@@ -4318,8 +4318,9 @@ class TrainingConfig(BaseModel):
             "k micro-batches, then the optimizer takes one step on the adapters. k is "
             "gradient_accumulation_steps. Needs stream_layers=true and a Llama, "
             "Mistral, Qwen3.5 or (with stream_expert_layout='per_expert') "
-            "DeepSeek-V3-family model on a single GPU. Dense models take bf16, fp16 or "
-            "fp32. A MoE model is refused with the fused expert layout, fp16, "
+            "DeepSeek-V3-family model. Set l2l_split_gpus to split a dense SFT window "
+            "across CUDA devices. Dense models take bf16, fp16 or fp32. A MoE model is "
+            "refused with the fused expert layout, fp16, "
             "stream_loss_chunk or any task but sft. k=1 behaves like plain streaming. "
             "A bool only: 1 or 'yes' is refused."
         ),
@@ -4333,6 +4334,18 @@ class TrainingConfig(BaseModel):
             "(realpath, so symlinks and Windows short names cannot step outside), and "
             "is refused at launch on RAM-backed, overlay and network filesystems and on "
             "a drive without room. Only valid with training.l2l=true."
+        ),
+    )
+    l2l_split_gpus: int = Field(
+        default=1,
+        ge=1,
+        le=8,
+        description=(
+            "BETA. Split a dense SFT L2L window across this many visible CUDA devices in "
+            "one process. Values above 1 require training.l2l=true and zero dropout, and "
+            "at most gradient_accumulation_steps (one device per micro-batch; a short last "
+            "window uses fewer). Launch without --gpus. The VRAM pre-flight measures the "
+            "primary GPU only."
         ),
     )
     l2l_activation_codec: Literal["none", "fp8_e4m3"] = Field(
@@ -9095,6 +9108,7 @@ class SoupConfig(BaseModel):
             "l2l_spill_dir": tcfg.l2l_spill_dir is not None,
             "l2l_activation_codec": tcfg.l2l_activation_codec != "none",
             "l2l_auto_k": tcfg.l2l_auto_k,
+            "l2l_split_gpus": tcfg.l2l_split_gpus != 1,
             "l2l_two_read_experts": tcfg.l2l_two_read_experts,
             "l2l_grouped_expert_routes": tcfg.l2l_grouped_expert_routes,
             **mbr_options,
@@ -9111,6 +9125,10 @@ class SoupConfig(BaseModel):
             raise ValueError(
                 "training.l2l requires training.stream_layers=true: L2L reuses the "
                 "streamed layer loads, and a resident model has none to reuse."
+            )
+        if tcfg.l2l_split_gpus > 1 and self.task != "sft":
+            raise ValueError(
+                f"training.l2l_split_gpus requires task='sft'; got task={self.task!r}."
             )
         for name in (*mbr_options, "l2l_two_read_experts", "l2l_grouped_expert_routes"):
             if options[name] and tcfg.stream_expert_layout != "per_expert":
@@ -9154,6 +9172,22 @@ class SoupConfig(BaseModel):
             raise ValueError(
                 "training.l2l requires backend='transformers' and modality='text'; "
                 f"got backend={self.backend!r}, modality={self.modality!r}."
+            )
+        if tcfg.l2l_split_gpus > 1 and tcfg.lora.dropout:
+            raise ValueError("training.l2l_split_gpus requires training.lora.dropout=0 for SFT.")
+        if tcfg.l2l_split_gpus > 1 and tcfg.stream_loss_chunk is not None:
+            raise ValueError(
+                "training.l2l_split_gpus cannot be combined with training.stream_loss_chunk: "
+                "the chunked loss has not been checked across devices. Remove one of the two."
+            )
+        if tcfg.l2l_split_gpus > tcfg.gradient_accumulation_steps:
+            # Devices take whole micro-batches, so a window of k uses at most k of them.
+            raise ValueError(
+                f"training.l2l_split_gpus={tcfg.l2l_split_gpus} needs at least that many "
+                "micro-batches per window: an L2L window runs "
+                f"training.gradient_accumulation_steps={tcfg.gradient_accumulation_steps}, "
+                "one device per micro-batch. Raise gradient_accumulation_steps or lower "
+                "l2l_split_gpus."
             )
         own_trainer = [
             name

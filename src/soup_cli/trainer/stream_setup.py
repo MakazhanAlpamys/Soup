@@ -896,7 +896,7 @@ def _distributed_launch() -> bool:
     return _world_size() > 1
 
 
-def refuse_if_distributed_launch() -> None:
+def refuse_if_distributed_launch(split_gpus: int = 1, *, gpus: Optional[str] = None) -> None:
     """Refuse layer streaming in a process that is one rank of a multi-process launch (#2585).
 
     ``refuse_if_data_parallel`` steps aside under torchrun / accelerate / deepspeed,
@@ -914,6 +914,9 @@ def refuse_if_distributed_launch() -> None:
     are not refused.
     """
     world_size = _world_size()
+    if split_gpus > 1 and (world_size > 1 or gpus is not None):
+        launch = f"WORLD_SIZE={world_size}" if world_size > 1 else "--gpus"
+        raise ValueError(f"training.l2l_split_gpus requires one process for SFT; remove {launch}.")
     if world_size <= 1:
         return
     raise ValueError(
@@ -1092,7 +1095,15 @@ class StreamingSetupMixin:
         # FIRST, ahead of every import and every other check: this configuration is not
         # supported across processes (#2585), and a refusal must not cost a tokenizer
         # load, a weight resolve or a shard write.
-        refuse_if_distributed_launch()
+        split_gpus = getattr(tcfg, "l2l_split_gpus", 1)
+        refuse_if_distributed_launch(split_gpus)
+
+        if split_gpus > 1:
+            from soup_cli.utils.l2l_split import split_devices
+
+            split_devices(self.device, split_gpus)
+        else:
+            refuse_if_data_parallel(self.device)
 
         expert_gemm = getattr(tcfg, "stream_expert_gemm", "native")
         expert_gemm_dtype = None
@@ -1124,10 +1135,6 @@ class StreamingSetupMixin:
             load_stream_model_config,
         )
 
-        # BEFORE the tokenizer load, the weight resolve and the shard write:
-        # this configuration cannot work, and finding out minutes into disk I/O
-        # is worse than finding out now.
-        refuse_if_data_parallel(self.device)
         if getattr(tcfg, "use_cut_ce", False):
             # Also before the sharding: the kernel is first imported at the first labelled
             # forward, and a missing package must not cost a shard write.
@@ -1218,6 +1225,13 @@ class StreamingSetupMixin:
             cfg.base, trust_remote_code=self._STREAM_NATIVE_MODEL_CODE,
             **base_revision_kwargs(cfg.base),
         )
+        if split_gpus > 1:
+            # A split window refuses routed experts before the tokenizer or any weight loads.
+            from soup_cli.utils.l2l_split import ROUTED_EXPERTS_REFUSAL
+
+            moe = stream_arch_of(model_config) in PER_EXPERT_LAYOUT_ARCHS
+            if moe or self._stream_total_experts(model_config):
+                raise ValueError(ROUTED_EXPERTS_REFUSAL)
 
         if getattr(tcfg, "use_liger", False):
             # Before the tokenizer, the weight resolve and the shard write: a
@@ -2365,13 +2379,18 @@ class StreamingSetupMixin:
             unready_task_warning,
         )
         from soup_cli.utils.l2l_recipe import AVAILABLE_CODECS, refuse_distributed_l2l
+        from soup_cli.utils.l2l_split import refuse_unsupported_split_model, split_devices
+        from soup_cli.utils.l2l_step import model_parts
         from soup_cli.utils.layer_stream import resolve_stream_dtype
 
         # `_distributed_stream` is set by the data-parallel layer stream (#3267); absent
         # until that lands, so this is a no-op here.
-        refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
         cfg = self.config
         tcfg = cfg.training
+        split_gpus = getattr(tcfg, "l2l_split_gpus", 1)
+        if split_gpus > 1:
+            refuse_if_distributed_launch(split_gpus)
+        refuse_distributed_l2l(bool(getattr(self, "_distributed_stream", False)))
         codec = str(tcfg.l2l_activation_codec)
         if codec not in AVAILABLE_CODECS:
             raise ValueError(
@@ -2379,9 +2398,13 @@ class StreamingSetupMixin:
                 f"supports {', '.join(repr(c) for c in AVAILABLE_CODECS)}. Set it to 'none'."
             )
         base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        devices = split_devices(self.device, split_gpus)
+        # Reading n_gpu resolves HF's device before the override. Its batch size and model
+        # wrapping must both see one GPU even though the window step uses additional cards.
+        n_gpu = int(training_args.n_gpu)
         refuse_unsupported_l2l(
             base.config,
-            n_gpu=int(training_args.n_gpu),
+            n_gpu=1 if devices else n_gpu,
             fp16=bool(training_args.fp16),
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
             task=getattr(cfg, "task", None),
@@ -2389,6 +2412,10 @@ class StreamingSetupMixin:
             **({"stream_experts": tcfg.stream_experts}
                if getattr(tcfg, "stream_experts", None) is not None else {}),
         )
+        if devices:
+            causal, owner = model_parts(self.model)
+            refuse_unsupported_split_model(causal, owner, self._stream_runtime)
+            training_args._n_gpu = 1
         warning = unready_task_warning(getattr(cfg, "task", None))
         if warning is not None:
             console.print(f"[yellow]Warning:[/] {warning}")
@@ -2414,6 +2441,7 @@ class StreamingSetupMixin:
             spill_dir=tcfg.l2l_spill_dir,
             weight_dirs=self._stream_weight_dirs,
             effective_k=effective_k,
+            split_devices=devices,
             two_read_experts=bool(getattr(tcfg, "l2l_two_read_experts", False)),
             grouped_expert_routes=bool(getattr(tcfg, "l2l_grouped_expert_routes", False)),
             route_preserving_mbr=getattr(tcfg, "l2l_route_preserving_mbr", False),
@@ -2425,6 +2453,12 @@ class StreamingSetupMixin:
         console.print(
             "[green]L2L:[/] each streamed layer loads once per optimizer step and runs "
             f"{effective_k} micro-batch(es)"
+            + (
+                f", split over {min(split_gpus, effective_k)} GPUs (one per micro-batch; "
+                "the VRAM pre-flight measured the primary GPU only)"
+                if devices
+                else ""
+            )
         )
         return trainer
 

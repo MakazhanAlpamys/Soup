@@ -153,6 +153,7 @@
     "training.l2l_mbr_split_backward": false,
     "training.l2l_route_preserving_mbr": false,
     "training.l2l_spill_dir": null,
+    "training.l2l_split_gpus": 1,
     "training.l2l_two_read_experts": false,
     "training.label_names": null,
     "training.liger_components": null,
