@@ -269,6 +269,29 @@ class TestAdditiveParameterSlices:
         assert mx.array_equal(ext1.new_weights, ext2.new_weights).item()
         assert not mx.array_equal(ext1.new_weights, ext3.new_weights).item()
 
+    @pytest.mark.parametrize("tied", [True, False])
+    def test_seeded_vocab_extension_preserves_global_rng(self, tied):
+        embed = nn.Embedding(8, 4)
+        model = SimpleNamespace(
+            embed_tokens=embed,
+            lm_head=None if tied else nn.Linear(4, 8, bias=False),
+        )
+        scale = float(mx.std(embed.weight).item())
+        shape = (2, 4)
+        mx.random.seed(123)
+        expected_embed = mx.random.normal(shape) * scale
+        expected_head = mx.random.normal(shape) * scale
+        mx.random.seed(99)
+        expected_next_draw = mx.random.normal(shape)
+
+        mx.random.seed(99)
+        _, extended_embed, extended_head = attach_mlx_vocab_extension(model, 2, seed=123)
+
+        assert mx.array_equal(mx.random.normal(shape), expected_next_draw).item()
+        assert mx.array_equal(extended_embed.new_weights, expected_embed).item()
+        if not tied:
+            assert mx.array_equal(extended_head.new_weights, expected_head).item()
+
     def test_1step_gradient_on_new_tokens(self, tmp_path):
         _make_tiny_llama(tmp_path, tied=False, vocab_size=16)
         from soup_cli.utils.mlx import load_mlx_model

@@ -241,8 +241,10 @@ def attach_mlx_vocab_extension(
     elif getattr(model.lm_head, "weight", None) is getattr(base_embed, "weight", None):
         is_tied = True
 
+    key = embed_key = None
     if seed is not None:
-        mx.random.seed(int(seed))
+        # Keep the seeded draw order without advancing the training RNG.
+        key, embed_key = mx.random.split(mx.random.key(int(seed)))
 
     # Compute reasonable initialization scale
     try:
@@ -253,7 +255,9 @@ def attach_mlx_vocab_extension(
         pass
 
     embed_dtype = base_embed.weight.dtype
-    new_embed_w = (mx.random.normal((delta_v, hidden_dim)) * init_std).astype(embed_dtype)
+    new_embed_w = (mx.random.normal((delta_v, hidden_dim), key=embed_key) * init_std).astype(
+        embed_dtype
+    )
 
     if is_tied:
         extended_embed = embed_cls(base_embed, new_embed_w)
@@ -261,7 +265,10 @@ def attach_mlx_vocab_extension(
         extended_head = None
     else:
         head_dtype = model.lm_head.weight.dtype
-        new_head_w = (mx.random.normal((delta_v, hidden_dim)) * init_std).astype(head_dtype)
+        head_key = mx.random.split(key)[1] if key is not None else None
+        new_head_w = (mx.random.normal((delta_v, hidden_dim), key=head_key) * init_std).astype(
+            head_dtype
+        )
         extended_embed = embed_cls(base_embed, new_embed_w)
         inner.embed_tokens = extended_embed
         extended_head = linear_cls(model.lm_head, new_head_w)
