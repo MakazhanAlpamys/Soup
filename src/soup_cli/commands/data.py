@@ -1446,6 +1446,31 @@ def split_data(
         console.print("[red]Dataset is empty.[/]")
         raise typer.Exit(1)
 
+    if stratify and not any(isinstance(row, dict) and stratify in row for row in data):
+        available_keys: list[str] = []
+        seen_keys: set[str] = set()
+        for row in data:
+            if isinstance(row, dict):
+                for key in row:
+                    key_str = str(key)
+                    if key_str not in seen_keys:
+                        seen_keys.add(key_str)
+                        available_keys.append(key_str)
+                        if len(available_keys) >= 8:
+                            break
+            if len(available_keys) >= 8:
+                break
+        keys_hint = (
+            f" Available fields: {', '.join(available_keys)}." if available_keys else ""
+        )
+        console.print(
+            terminal_text(
+                f"Stratify field '{stratify}' was not found in any row.{keys_hint}",
+                "red",
+            )
+        )
+        raise typer.Exit(EXIT_USAGE_ERROR)
+
     total = len(data)
 
     # Calculate split sizes
