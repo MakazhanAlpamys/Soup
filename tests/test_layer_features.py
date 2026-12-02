@@ -307,3 +307,178 @@ def test_failed_probe_restores_modes_rng_and_hooks(tmp_path, caplog):
     assert "training.lora_layers: the feature probe failed: probe failed on purpose" in caplog.text
     callback.on_step_end(args, SimpleNamespace(global_step=1), model=model)
     assert _record(tmp_path)["features"] == {"step": 1, "n_layers": 1, "layers": {}, "loss": None}
+
+
+def _lora_modules(layer):
+    return [module for module in layer.modules() if hasattr(module, "lora_A")]
+
+
+def test_fresh_adapters_have_no_update_and_no_rank():
+    pytest.importorskip("torch")
+
+    from soup_cli.utils.layer_features import adapter_update_features
+
+    layers = _model().get_base_model().model.layers
+    actual = adapter_update_features(dict(enumerate(layers)))
+    assert actual == {idx: {"update": 0.0, "update_rank": 0.0} for idx in range(len(layers))}
+
+
+@pytest.mark.parametrize("damage", ["inactive", "flat", "nonfinite"])
+def test_an_adapter_that_cannot_be_measured_is_left_out(damage):
+    torch = pytest.importorskip("torch")
+
+    from soup_cli.utils.layer_features import adapter_update_features
+
+    layers = _model().get_base_model().model.layers
+    for module in _lora_modules(layers[0]):
+        if damage == "inactive":
+            module._active_adapter = ["missing"]
+        elif damage == "flat":
+            module.lora_A["default"].weight = torch.nn.Parameter(torch.ones(4))
+        else:
+            with torch.no_grad():
+                module.lora_B["default"].weight.fill_(float("nan"))
+    actual = adapter_update_features(dict(enumerate(layers)))
+    assert 0 not in actual
+    assert set(actual) == set(range(1, len(layers)))
+
+
+def _probe_model():
+    torch = pytest.importorskip("torch")
+
+    class Block(torch.nn.Module):
+        def forward(self, hidden_states):
+            return (hidden_states * 2.0,)
+
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = torch.nn.ModuleList([Block()])
+            self.draws = []
+
+        def forward(self, input_ids, attention_mask, use_cache):
+            import numpy
+
+            self.draws.append(float(numpy.random.rand()))
+            hidden = torch.stack((input_ids.float(), attention_mask.float()), dim=-1)
+            return self.layers[0](hidden)
+
+    return torch, Model()
+
+
+def test_a_probe_that_saw_no_row_is_refused():
+    torch, model = _probe_model()
+
+    from soup_cli.utils.layer_features import LayerProbe
+
+    probe = LayerProbe(dict(enumerate(model.layers)))
+    empty = {"input_ids": torch.tensor([[3, 4]]), "attention_mask": torch.tensor([[0, 0]])}
+    with pytest.raises(ValueError) as caught:
+        probe.start(model, [empty], "cpu", capture_baseline=True)
+    assert str(caught.value) == (
+        "the activation probe did not see every decoder layer on every row"
+    )
+
+
+def test_a_fully_masked_row_is_skipped_and_the_rest_are_probed():
+    torch, model = _probe_model()
+
+    from soup_cli.utils.layer_features import LayerProbe
+
+    probe = LayerProbe(dict(enumerate(model.layers)))
+    empty = {"input_ids": torch.tensor([[3, 4]]), "attention_mask": torch.tensor([[0, 0]])}
+    real = {"input_ids": torch.tensor([[5, 6]]), "attention_mask": torch.tensor([[1, 1]])}
+    probe.start(model, [empty, real], "cpu", capture_baseline=True)
+    assert probe.before[0].tolist() == [[10.0, 2.0], [12.0, 2.0]]
+
+
+def test_the_probe_restores_the_numpy_generator():
+    numpy = pytest.importorskip("numpy")
+    torch, model = _probe_model()
+
+    from soup_cli.utils.layer_features import LayerProbe
+
+    numpy.random.seed(11)
+    expected = float(numpy.random.rand())
+    numpy.random.seed(11)
+    probe = LayerProbe(dict(enumerate(model.layers)))
+    real = {"input_ids": torch.tensor([[5, 6]]), "attention_mask": torch.tensor([[1, 1]])}
+    probe.start(model, [real], "cpu", capture_baseline=True)
+    assert model.draws == [expected]
+    assert float(numpy.random.rand()) == expected
+
+
+def test_a_non_finite_representation_change_is_not_recorded(monkeypatch):
+    torch, model = _probe_model()
+
+    from soup_cli.utils import layer_features
+
+    probe = layer_features.LayerProbe(dict(enumerate(model.layers)))
+    real = {"input_ids": torch.tensor([[5, 6]]), "attention_mask": torch.tensor([[1, 1]])}
+    probe.start(model, [real], "cpu", capture_baseline=True)
+    monkeypatch.setattr(layer_features, "linear_cka", lambda *_args: float("nan"))
+    features = probe.finish(model, "cpu")
+    assert set(features[0]) == {"turn"}
+
+
+def test_a_layer_with_no_measurement_is_left_out(monkeypatch):
+    torch, model = _probe_model()
+
+    from soup_cli.utils.layer_features import LayerProbe
+
+    probe = LayerProbe(dict(enumerate(model.layers)))
+    probe.before = {}
+    monkeypatch.setattr(
+        probe, "_capture", lambda *_args, **_kwargs: ({0: torch.ones(2, 2)}, {0: []})
+    )
+    assert probe.finish(model, "cpu") == {}
+
+
+def _feature_callback(tmp_path, *, data=True, **policy):
+    from tests.test_layer_select import _callback
+
+    callback = _callback("progressive", tmp_path, **policy)
+    if not data:
+        callback.dataset = None
+        callback.collator = None
+    return callback
+
+
+def _begin(callback, tmp_path, model, step=0):
+    args = SimpleNamespace(device="cpu", output_dir=str(tmp_path))
+    state = SimpleNamespace(global_step=step, log_history=[])
+    callback.on_train_begin(args, state, model=model)
+    return args, state
+
+
+def _layer_select_warnings(caplog):
+    return [
+        record.getMessage() for record in caplog.records
+        if record.name == "soup_cli.utils.layer_select" and record.levelname == "WARNING"
+    ]
+
+
+def test_without_a_feature_step_no_probe_starts(tmp_path, caplog):
+    callback = _feature_callback(tmp_path)
+    _begin(callback, tmp_path, _model())
+    assert callback._feature_probe is None
+    assert _layer_select_warnings(caplog) == []
+
+
+def test_a_probe_from_the_start_starts_quietly(tmp_path, caplog):
+    callback = _feature_callback(tmp_path, feature_step=2)
+    _begin(callback, tmp_path, _model())
+    assert callback._feature_probe is not None
+    assert _layer_select_warnings(caplog) == []
+
+
+def test_without_training_data_the_probe_is_skipped_quietly(tmp_path, caplog):
+    model = _model()
+    callback = _feature_callback(tmp_path, data=False, feature_step=2)
+    args, state = _begin(callback, tmp_path, model)
+    assert callback._feature_probe is None
+    state.global_step = 2
+    callback.on_step_end(args, state, model=model)
+    assert _layer_select_warnings(caplog) == []
+    features = callback.selection.features
+    assert features["step"] == 2 and features["layers"]
