@@ -653,6 +653,15 @@ Limits and refusals:
 - **Adapters on routed experts.** `moe_lora` is refused with this layout, because a streamed expert has nowhere to keep an adapter between its visits. Adapt attention or the shared expert instead.
 - **Older Soup versions.** A Soup from before this layout accepts a per-expert cache as reusable and then fails at install ("shard is missing decoder weights"). Delete the cache directory, or re-shard with `fused`, before going back to an older version.
 
+**Python expert prefetch.** In `build_streamed_model()` or `install_streaming()`, set
+`expert_pool=True`, `expert_prefetch=True` and `expert_prefetch_staging=2` on a
+`per_expert` cache to stage up to two upcoming experts from the same layer. One worker handles
+hints in forward visit order and in reverse visit order during backward. Prefetch defaults to
+off and uses one slot when enabled without a depth. Two slots use one additional aligned
+expert read buffer in pageable host memory. The pool's plan includes both the direct-read
+buffer and the prefetch buffers in `host_staging_bytes`. Grouped compute through
+`training.stream_experts` is incompatible with this option.
+
 **FP8 block-quantised bases (DeepSeek-V3 family).** Layer streaming keeps a frozen base off the card and streams it in layer by layer (layer-to-layer streaming, L2L: Pudipeddi et al. 2020). DeepSeek-V3 is published as an FP8 block-quantised checkpoint, and Kimi K2 uses the same format. Soup now shards such a checkpoint by dequantising it as it writes the layer cache, instead of refusing it. There is no config key for this: the format is detected from the checkpoint.
 
 What the format is:
@@ -1418,6 +1427,7 @@ training:
 | `l2l_mbr_group_size` | `null` | Micro-batches per expert group. `null` uses the full accumulation window. An explicit size must be between 1 and `gradient_accumulation_steps`. |
 | `l2l_mbr_split_backward` | `false` | Backpropagate through the grouped experts, then through each micro-batch's attention, router and shared experts in L2L order. Refuses deferred decoder forward hooks. |
 | `l2l_mbr_ordered_backward` | `false` | Recompute in reverse micro-batch order so one backward per MoE layer accumulates adapter gradients in L2L order. Excludes split backward. |
+| `l2l_routing_oracle` | `false` | Replay the forward's expert IDs and scores during MBR backward. Requires a frozen native DeepSeek-V3 router and `l2l_activation_codec: none`. |
 | `stream_expert_gemm` | `native` | Set to `segmented` for native per-micro-batch matmuls and a direct expert backward, or `batch_invariant` for fixed-order Triton matmuls. Both require L2L, per-expert streaming and MBR. |
 
 Both settings require `stream_expert_layout: per_expert` with L2L. Routing replay reads a routed
@@ -1459,6 +1469,12 @@ inputs, route IDs and gate weights match those used to compute the expert gradie
 The mode requires the native pooled expert path and refuses batch-invariant GEMM,
 grouped expert compute, fused expert nodes, split or ordered backward, and deferred decoder
 forward hooks. This experimental mode is exposed through the step API pending GPU review.
+
+The routing oracle stores the selected expert IDs, sigmoid scores and normalization denominators
+in host RAM. MBR recompute uses the saved scores to differentiate the original routing weights.
+The trainer uses the streamed model's native BF16 or FP32 precision with autocast disabled for
+oracle windows. The step API also supports replay in decoupled backward. The checkpoint recipe
+records the setting and refuses resume when it changes.
 
 - **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
 - **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.

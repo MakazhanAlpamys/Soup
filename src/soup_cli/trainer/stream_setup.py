@@ -1299,6 +1299,7 @@ class StreamingSetupMixin:
                 n_gpu=0,
                 expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
                 task=cfg.task,
+                routing_oracle=getattr(tcfg, "l2l_routing_oracle", False),
                 stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
                 **({"stream_experts": stream_experts} if stream_experts is not None else {}),
             )
@@ -2379,11 +2380,16 @@ class StreamingSetupMixin:
                 f"supports {', '.join(repr(c) for c in AVAILABLE_CODECS)}. Set it to 'none'."
             )
         base = self.model.get_base_model() if hasattr(self.model, "get_base_model") else self.model
+        recipe = getattr(self, "_l2l_recipe", None)
+        routing_oracle = getattr(
+            recipe, "routing_oracle", getattr(tcfg, "l2l_routing_oracle", False)
+        )
         refuse_unsupported_l2l(
             base.config,
             n_gpu=int(training_args.n_gpu),
             fp16=bool(training_args.fp16),
             expert_layout=getattr(tcfg, "stream_expert_layout", "fused"),
+            routing_oracle=routing_oracle,
             task=getattr(cfg, "task", None),
             stream_loss_chunk=getattr(tcfg, "stream_loss_chunk", None),
             **({"stream_experts": tcfg.stream_experts}
@@ -2392,7 +2398,6 @@ class StreamingSetupMixin:
         warning = unready_task_warning(getattr(cfg, "task", None))
         if warning is not None:
             console.print(f"[yellow]Warning:[/] {warning}")
-        recipe = getattr(self, "_l2l_recipe", None)
         effective_k = (
             recipe.effective_k if recipe is not None
             else int(training_args.gradient_accumulation_steps)
@@ -2420,6 +2425,7 @@ class StreamingSetupMixin:
             mbr_group_size=getattr(tcfg, "l2l_mbr_group_size", None),
             mbr_split_backward=getattr(tcfg, "l2l_mbr_split_backward", False),
             mbr_ordered_backward=getattr(tcfg, "l2l_mbr_ordered_backward", False),
+            routing_oracle=routing_oracle,
             expert_gemm=getattr(tcfg, "stream_expert_gemm", "native"),
         )
         console.print(
