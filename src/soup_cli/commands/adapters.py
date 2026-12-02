@@ -500,7 +500,7 @@ def merge(
     try:
         ensure_distinct_paths([("adapter", path) for path in adapters], [("--output", output)])
     except ValueError as exc:
-        console.print(f"[red]Output path refused: {escape(str(exc))}[/]")
+        console.print(terminal_text(f"Output path refused: {exc}", "red"))
         raise typer.Exit(1) from exc
 
     # v0.71.2 #192 — backdoor-scan gate. Refuse to merge any input whose
@@ -873,7 +873,7 @@ def arithmetic(
             [("--output", output)],
         )
     except ValueError as exc:
-        console.print(f"[red]Output path refused: {escape(str(exc))}[/]")
+        console.print(terminal_text(f"Output path refused: {exc}", "red"))
         raise typer.Exit(1) from exc
 
     from soup_cli.utils.adapter_diff import (

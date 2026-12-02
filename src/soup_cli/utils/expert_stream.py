@@ -1277,6 +1277,17 @@ def _build_streamed_experts_class():
             "cache_enabled": torch.is_autocast_cache_enabled(),
         }
 
+    def weighted_expert_vjp(
+        hidden: Any, weights: Any, grad_out: Any, gate_up: Any, down: Any, owner: Any,
+        act_fn: Any, autocast_kwargs: Dict[str, Any], *, need_hidden: bool, need_weights: bool,
+    ) -> Tuple[Any, ...]:
+        local_hidden = hidden.detach().requires_grad_(need_hidden)
+        local_weights = weights.detach().requires_grad_(need_weights)
+        with torch.enable_grad(), torch.autocast(hidden.device.type, **autocast_kwargs):
+            result = weighted_mlp(local_hidden, local_weights, gate_up, down, owner, act_fn)
+        wanted = [tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad]
+        return torch.autograd.grad(result, wanted, grad_out.to(result.dtype))
+
     class _ExpertMLP(torch.autograd.Function):
         @staticmethod
         def forward(ctx, hidden, owner, expert):  # noqa: D401 - autograd API
@@ -1406,7 +1417,8 @@ def _build_streamed_experts_class():
         ``PooledExpert``. The forward's routing decisions reach a recompute through the router
         replay of ``_routing_forward``; a recompute that routed elsewhere would be a bug there.
         A group can keep its micro-batch GEMM and routing-weight multiply shapes while sharing
-        each expert lease. The segment sizes are saved here for the corresponding backward.
+        each expert lease. This node saves its own segment sizes for backward, including when
+        the replay skips computation. Segmented mode uses the direct VJP for those segments.
         """
 
         @staticmethod
@@ -1418,6 +1430,7 @@ def _build_streamed_experts_class():
             ctx.device_type = hidden.device.type
             ctx.autocast_kwargs = _autocast_state(ctx.device_type)
             ctx.segments = segments
+            ctx.direct_vjp = segments is not None and owner.expert_gemm == "segmented"
             ctx.save_for_backward(hidden, weights)
             if replay:
                 # The consumers of this product (the cast and index_add_) keep it for its
@@ -1431,7 +1444,7 @@ def _build_streamed_experts_class():
                 owner.reader, expert, phase=phase, layer_idx=owner.layer_idx
             ) as (gate_up, down):
                 owner.pool.prefetch(owner.reader, nxt)
-                if segments is not None:
+                if segments is not None and len(segments) > 1:
                     return torch.cat([
                         weighted_mlp(rows, routing, gate_up, down, owner, ctx.act_fn)
                         for rows, routing in zip(hidden.split(segments), weights.split(segments))
@@ -1449,6 +1462,17 @@ def _build_streamed_experts_class():
             hidden, weights = ctx.saved_tensors
 
             def vjp(rows: Any, routing: Any, grad: Any) -> Tuple[Any, ...]:
+                if ctx.direct_vjp:
+                    from soup_cli.utils.direct_expert_backward import expert_vjp
+
+                    autocast = ctx.autocast_kwargs
+                    with torch.autocast(ctx.device_type, enabled=False):
+                        pair = expert_vjp(
+                            rows, routing, gate_up, down, grad,
+                            need_hidden=need_hidden, need_weights=need_weights,
+                            autocast_dtype=autocast["dtype"] if autocast["enabled"] else None,
+                        )
+                    return tuple(value for value in pair if value is not None)
                 if ctx.owner.pool.packed_only:
                     packed = ctx.owner.pool.group_compute.gemm
                     pair = packed.vjp(
@@ -1456,22 +1480,17 @@ def _build_streamed_experts_class():
                         need_hidden=need_hidden, need_routing=need_weights,
                     )
                     return tuple(value for value in pair if value is not None)
-                local_hidden = rows.detach().requires_grad_(need_hidden)
-                local_weights = routing.detach().requires_grad_(need_weights)
-                with torch.enable_grad(), torch.autocast(ctx.device_type, **ctx.autocast_kwargs):
-                    result = weighted_mlp(
-                        local_hidden, local_weights, gate_up, down, ctx.owner, ctx.act_fn
-                    )
-                wanted = [
-                    tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad
-                ]
-                return torch.autograd.grad(result, wanted, grad)
+                return weighted_expert_vjp(
+                    rows, routing, grad, gate_up, down, ctx.owner, ctx.act_fn,
+                    ctx.autocast_kwargs,
+                    need_hidden=need_hidden, need_weights=need_weights,
+                )
 
             with ctx.owner.pool.lease(
                 ctx.owner.reader, ctx.expert, phase="backward_dX", layer_idx=ctx.owner.layer_idx
             ) as (gate_up, down):
                 ctx.owner.pool.prefetch(ctx.owner.reader, ctx.hint_prev)
-                if ctx.segments is None:
+                if ctx.segments is None or len(ctx.segments) == 1:
                     grads = vjp(hidden, weights, grad_out)
                 else:
                     segment_grads = [
@@ -1486,6 +1505,9 @@ def _build_streamed_experts_class():
             grad_hidden = grads[0] if need_hidden else None
             grad_weights = grads[-1] if need_weights else None
             return grad_hidden, grad_weights, None, None, None, None, None, None, None
+
+    native_weighted_forward = PooledWeightedExpert.forward
+    native_weighted_backward = PooledWeightedExpert.backward
 
     class StreamedExperts(nn.Module):
         """Drop-in for a transformers experts module; reads each expert on use.
@@ -1529,6 +1551,18 @@ def _build_streamed_experts_class():
             self.num_experts = reader.count
             self.two_reads = bool(two_reads)
             self.grouped_expert_routes = grouped_expert_routes
+            if expert_gemm == "segmented":
+                if not (self.pool is not None and self.two_reads and grouped_expert_routes):
+                    raise ValueError(
+                        "training.stream_expert_gemm='segmented' requires pooled experts, "
+                        "two_reads=True and grouped_expert_routes=True"
+                    )
+                if self.pool.group_compute is not None:
+                    from soup_cli.utils.expert_training import validate_segmented_group_backend
+
+                    validate_segmented_group_backend(
+                        self.pool.group_compute.options.backend, device=self.pool.device,
+                    )
             self.expert_gemm = expert_gemm
             self.linear, self.scale = functional.linear, torch.mul
             if expert_gemm == "batch_invariant":
@@ -1566,15 +1600,83 @@ def _build_streamed_experts_class():
             scope = _active_scope() if self.two_reads else None
             return scope is not None and scope.replay and not self.materialize_recompute
 
+        def validate_decoupled_backward(self) -> None:
+            if getattr(self, "expert_gemm", "native") != "native":
+                raise ValueError("mbr_decoupled_subwindow requires native expert GEMM")
+            if getattr(self.pool, "group_compute", None) is not None:
+                raise ValueError("mbr_decoupled_subwindow does not support grouped expert compute")
+            if PooledWeightedExpert.forward is not native_weighted_forward:
+                raise ValueError(
+                    "mbr_decoupled_subwindow requires the native pooled expert forward"
+                )
+            if PooledWeightedExpert.backward is not native_weighted_backward:
+                raise ValueError(
+                    "mbr_decoupled_subwindow requires the native pooled expert backward"
+                )
+
+        def backward_from_inputs(
+            self, hidden: Any, ids: Any, weights: Any, grad_output: Any, *,
+            group_sizes: Sequence[int], autocast_kwargs: Dict[str, Any],
+        ) -> Tuple[Any, Any, int]:
+            """Differentiate detached routed inputs with one lease per hit expert.
+
+            Reuse the pooled expert node's VJP on one micro-batch segment at a time.
+            Reverse expert order matches the normal autograd accumulation order.
+            """
+            self.validate_decoupled_backward()
+            if self.pool is None or not self.two_reads:
+                raise ValueError("decoupled expert backward requires a two-read expert buffer pool")
+            if any(tensor.requires_grad for tensor in (hidden, weights, grad_output)):
+                raise ValueError("decoupled expert backward requires detached inputs")
+            if grad_output.shape != hidden.shape:
+                raise ValueError("expert backward grad_output shape must match hidden states")
+            if not group_sizes or sum(group_sizes) != len(hidden) or min(group_sizes) < 0:
+                raise ValueError("expert backward group sizes must cover the hidden states")
+            if not self._forward_lock.acquire(blocking=False):
+                raise RuntimeError("expert forward is already active")
+            try:
+                self._validate_pooled_routing(hidden, ids, weights, differentiable=True)
+                expert_mask = functional.one_hot(ids, num_classes=self.num_experts).permute(2, 1, 0)
+                routes = list(self._routes(expert_mask))
+                del expert_mask
+                boundaries = (
+                    ids.new_tensor(group_sizes).cumsum(0)[:-1] if len(group_sizes) > 1 else None
+                )
+                grad_hidden = torch.zeros_like(hidden)
+                grad_weights = torch.zeros_like(weights)
+                with torch.no_grad(), torch.autocast(hidden.device.type, enabled=False):
+                    for expert, slots, tokens in reversed(routes):
+                        tokens, slots, segments = self._segment_route(
+                            tokens, slots, boundaries, group_sizes
+                        )
+                        sizes = segments if segments is not None else [tokens.numel()]
+                        with self.pool.lease(
+                            self.reader, expert, phase="backward_dX", layer_idx=self.layer_idx
+                        ) as (gate_up, down):
+                            for rows, positions in zip(tokens.split(sizes), slots.split(sizes)):
+                                d_hidden, d_weights = weighted_expert_vjp(
+                                    hidden[rows], weights[rows, positions, None], grad_output[rows],
+                                    gate_up, down, self, self.act_fn, autocast_kwargs,
+                                    need_hidden=True, need_weights=True,
+                                )
+                                grad_hidden.index_add_(0, rows, d_hidden)
+                                grad_weights[rows, positions] = d_weights.squeeze(-1)
+                return grad_hidden, grad_weights, len(routes)
+            finally:
+                self._forward_lock.release()
+
         def _segment_route(self, token_idx, top_k_pos, boundaries, group_sizes):
             if boundaries is not None:
                 # Preserve top-k/row order inside each micro-batch segment.
                 batch = torch.bucketize(token_idx.contiguous(), boundaries, right=True)
                 counts = torch.bincount(batch, minlength=len(group_sizes)).tolist()
-                segments = [count for count in counts if count]
+                segments = tuple(count for count in counts if count)
                 if len(segments) > 1:
                     order = batch.argsort(stable=True)
                     return token_idx[order], top_k_pos[order], segments
+            if group_sizes is not None and self.expert_gemm == "segmented":
+                # An expert reached by only one micro-batch still uses the direct VJP.
+                return token_idx, top_k_pos, (token_idx.numel(),)
             return token_idx, top_k_pos, None
 
         def _forward_grouped(self, hidden, route_weights, output, routes, boundaries, sizes):
@@ -1676,24 +1778,40 @@ def _build_streamed_experts_class():
                 final_hidden_states.index_add_(0, token_idx, current.to(final_hidden_states.dtype))
             return final_hidden_states
 
+        def _validate_pooled_routing(
+            self, hidden_states: Any, top_k_index: Any, top_k_weights: Any, *,
+            differentiable: bool,
+        ) -> None:
+            self.pool.validate_reader(self.reader)
+            _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
+            if differentiable:
+                _validate_training_activation(self.act_fn)
+            if top_k_index.shape[1] > self.num_experts:
+                raise ValueError("routing top-k exceeds the expert count")
+            if top_k_index.numel() and (
+                top_k_index.min().item() < 0 or top_k_index.max().item() >= self.num_experts
+            ):
+                raise ValueError("routing contains an expert outside the reader")
+
         def _forward_pooled(self, hidden_states, top_k_index, top_k_weights, group_sizes):
             if not self._forward_lock.acquire(blocking=False):
                 raise RuntimeError("expert forward is already active")
             try:
                 self.last_trace = []
-                self.pool.validate_reader(self.reader)
-                _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
                 differentiable = torch.is_grad_enabled() and (
                     hidden_states.requires_grad or top_k_weights.requires_grad
                 )
-                if differentiable:
-                    _validate_training_activation(self.act_fn)
-                if top_k_index.shape[1] > self.num_experts:
-                    raise ValueError("routing top-k exceeds the expert count")
-                if top_k_index.numel() and (
-                    top_k_index.min().item() < 0 or top_k_index.max().item() >= self.num_experts
-                ):
-                    raise ValueError("routing contains an expert outside the reader")
+                self._validate_pooled_routing(
+                    hidden_states, top_k_index, top_k_weights, differentiable=differentiable
+                )
+                if group_sizes is not None:
+                    rows = hidden_states.shape[0]
+                    if not isinstance(group_sizes, Sequence) or not group_sizes or any(
+                        type(size) is not int or size <= 0 for size in group_sizes
+                    ) or sum(group_sizes) != rows:
+                        raise ValueError(
+                            f"group_sizes must be positive integers covering all {rows} rows"
+                        )
                 compute = self.pool.group_compute
                 replay = self._replaying()
                 if compute is not None and not replay:
@@ -1833,6 +1951,8 @@ def install_expert_streaming(
     :func:`_routing_forward`, whose decisions a two-read recompute replays.
     ``expert_gemm="batch_invariant"`` selects the fixed-order CUDA matmul and
     routing-weight reduction for pooled, two-read experts with grouped routes.
+    ``expert_gemm="segmented"`` uses native per-micro-batch projections and a direct VJP
+    for those experts when called with group sizes.
 
     Two-read contract. Each checkpointed layer call keeps its own record, so gradient
     accumulation, several forwards before one backward, ``retain_graph`` backwards, no-grad
