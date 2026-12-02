@@ -1001,6 +1001,18 @@ class L2LStep:
         #: Optional expert read counters split by layer and step phase.
         self.expert_phase_stats: Optional[Dict[str, Any]] = None
 
+    def _backward_floor(self) -> int:
+        """Keep the full reverse walk when the embedding has a trainable parameter."""
+        if any(param.requires_grad for param in self.owner.embed_tokens.parameters()):
+            return 0
+        return next(
+            (
+                idx for idx, layer in enumerate(self.layers)
+                if any(param.requires_grad for param in layer.parameters())
+            ),
+            len(self.layers),
+        )
+
     def _layer(self, module: Any, hidden: Any, state: Any, call: LayerCall, idx: int = 0) -> Any:
         # ``state`` is where accumulation's stream stands before this (micro-batch, layer)
         # pair, so the forward and the recompute in the backward draw the same mask in any
@@ -1124,7 +1136,10 @@ class L2LStep:
                 try:
                     joined_output = experts(
                         joined_hidden, joined_ids, joined_weights,
-                        group_sizes=sizes if preserve_expert_shapes else None,
+                        group_sizes=(
+                            sizes if preserve_expert_shapes or experts.expert_gemm == "segmented"
+                            else None
+                        ),
                     )
                 finally:
                     experts.materialize_recompute = previous_materialize
@@ -1569,6 +1584,11 @@ class L2LStep:
         self.route_preserving_mbr_stats = None
         expert_pool = getattr(self.runtime, "expert_pool", None)
         previous_phase_tracking = getattr(expert_pool, "phase_read_tracking", None)
+        prefetcher = self.runtime.prefetcher
+        previous_floor = prefetcher.backward_floor
+        # MBR accounts for every layer's routing trace, including frozen layers.
+        floor = 0 if route_preserving_mbr else self._backward_floor()
+        prefetcher.backward_floor = floor
         if collect_phase_stats and previous_phase_tracking is not None:
             expert_pool.phase_read_tracking = True
         try:
@@ -1583,6 +1603,7 @@ class L2LStep:
                         None,
                         head,
                         reference,
+                        backward_floor=floor,
                         scaler=scaler,
                         route_preserving_mbr=True,
                         mbr_group_size=mbr_group_size,
@@ -1610,6 +1631,7 @@ class L2LStep:
                             guard,
                             head,
                             reference,
+                            backward_floor=floor,
                             scaler=scaler,
                             collect_phase_stats=collect_phase_stats,
                         )
@@ -1618,6 +1640,7 @@ class L2LStep:
                 if routing_oracle is not None:
                     routing_oracle.abort_step()
             finally:
+                prefetcher.backward_floor = previous_floor
                 if previous_phase_tracking is not None:
                     expert_pool.phase_read_tracking = previous_phase_tracking
         if routing_oracle is not None:
@@ -1636,6 +1659,7 @@ class L2LStep:
         head: Optional[LossHead],
         reference: Union[ReferencePass, Sequence[ReferencePass], None] = None,
         *,
+        backward_floor: int,
         scaler: Any = None,
         route_preserving_mbr: bool = False,
         mbr_group_size: Optional[int] = None,
@@ -1740,18 +1764,20 @@ class L2LStep:
             if routing_oracle is not None:
                 routing_oracle.begin_step([value.shape for value in hidden])
             for idx, layer in enumerate(self.layers):
-                for mb in range(k):
-                    store.put(idx, mb, hidden[mb])
+                if idx >= backward_floor:
+                    for mb in range(k):
+                        store.put(idx, mb, hidden[mb])
                 experts = _streamed_moe_experts(layer) if route_preserving_mbr else None
                 if experts is not None:
-                    invariant_gemm = experts.expert_gemm == "batch_invariant"
+                    expert_gemm = experts.expert_gemm
                     pair = contexts.get(idx)
                     before = self._expert_read_snapshot() if phase_stats is not None else None
                     with (
                         _defer_decoder_forward_hooks(
                             layer,
                             split_backward=mbr_split_backward or (
-                                invariant_gemm and not mbr_ordered_backward
+                                expert_gemm in ("batch_invariant", "segmented")
+                                and not mbr_ordered_backward
                             ),
                         ) as deferred_hooks,
                         pair[0] if pair else nullcontext(),
@@ -1766,7 +1792,7 @@ class L2LStep:
                                 deferred_hooks,
                                 reverse_graph_order=mbr_ordered_backward,
                                 preserve_expert_shapes=(
-                                    preserve_expert_shapes and not invariant_gemm
+                                    preserve_expert_shapes and expert_gemm != "batch_invariant"
                                 ),
                                 routing_oracle=routing_oracle,
                             )
@@ -1810,7 +1836,8 @@ class L2LStep:
                     for mb in range(k):
                         pair = contexts.get((idx, mb))
                         route_context = (
-                            guard.record(idx, mb) if guard is not None else nullcontext()
+                            guard.record(idx, mb)
+                            if guard is not None and idx >= backward_floor else nullcontext()
                         )
                         with route_context, pair[0] if pair else nullcontext():
                             hidden[mb] = self._layer(
@@ -1866,16 +1893,16 @@ class L2LStep:
 
         if not block64:
             store.begin_backward()
-        for idx in range(len(self.layers) - 1, -1, -1):
+        for idx in range(len(self.layers) - 1, backward_floor - 1, -1):
             layer = self.layers[idx]
             saved = layer.use_checkpoint
             layer.use_checkpoint = False
             try:
                 experts = _streamed_moe_experts(layer) if route_preserving_mbr else None
                 if experts is not None:
-                    invariant_gemm = experts.expert_gemm == "batch_invariant"
+                    expert_gemm = experts.expert_gemm
                     split_backward = mbr_split_backward or (
-                        invariant_gemm and not mbr_ordered_backward
+                        expert_gemm in ("batch_invariant", "segmented") and not mbr_ordered_backward
                     )
                     pair = contexts.pop(idx, None)
                     expected_routes = mbr_routes.pop(idx, None)
@@ -1931,7 +1958,7 @@ class L2LStep:
                                 split_records=split_records,
                                 reverse_graph_order=mbr_ordered_backward,
                                 preserve_expert_shapes=(
-                                    preserve_expert_shapes and not invariant_gemm
+                                    preserve_expert_shapes and expert_gemm != "batch_invariant"
                                 ),
                                 routing_oracle=routing_oracle,
                                 oracle_phase="recompute",
