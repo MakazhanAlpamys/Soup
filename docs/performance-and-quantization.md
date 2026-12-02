@@ -15,6 +15,7 @@
 - [Kernel Auto-Composition](#kernel-auto-composition)
 - [Cross-Document Attention Masking](#cross-document-attention-masking)
 - [Quant Menu — 9 Quantization Formats](#quant-menu--9-quantization-formats)
+- [When torch holds more memory than the card (Windows, WSL)](#when-torch-holds-more-memory-than-the-card-windows-wsl)
 - [Activation Offloading (Small-VRAM Large-Batch)](#activation-offloading-small-vram-large-batch)
 - [Layer Streaming (BETA, v0.72.0; NF4 v0.72.2; disk + wider archs v0.72.3)](#layer-streaming-beta-v0720-nf4-v0722-disk--wider-archs-v0723-preference-losses-v0724)
 - [Correctness First (v0.36.0)](#correctness-first-v0360)
@@ -443,6 +444,14 @@ resolves the same card-aware `get_compute_dtype()`, rather than leaving those mo
 whatever `from_pretrained`'s bare default happened to pick.
 
 
+## When torch holds more memory than the card (Windows, WSL)
+
+On Windows and in WSL the driver does not refuse an allocation above the dedicated memory: it moves part of it to system memory and the run gets slower. Soup prints one `GPU memory:` line per run when torch holds more than the whole card. Nothing changes in the run.
+
+One measurement (RTX 5070 Laptop 8 GB, Windows, a 4B model in NF4, batch 4, 144 rows, six seeds): four runs stayed on the card and took 52 to 56 seconds; two had about 4 GB in shared memory and took 99 seconds. The same two seeds took 49 and 51 seconds when torch was limited to 93% of the card. A longer run of 432 rows with the same setup did not spill. A limit is not a fix for a batch that needs more than the card: it fails with out of memory where the paging still works.
+
+What helps: lower `training.batch_size` or `data.max_length`, or close other programs that use the card.
+
 ## Activation Offloading (Small-VRAM Large-Batch)
 
 Offload saved activations to RAM or disk during the backward pass to fit bigger effective batch sizes on smaller GPUs:
@@ -647,6 +656,15 @@ Limits and refusals:
 - **Architecture.** Only `model_type: deepseek_v3` is admitted, which includes a Kimi K2 base that passes the guard in "Kimi K2" below (it streams as `deepseek_v3`). Any other base is refused before weights are resolved.
 - **Adapters on routed experts.** `moe_lora` is refused with this layout, because a streamed expert has nowhere to keep an adapter between its visits. Adapt attention or the shared expert instead.
 - **Older Soup versions.** A Soup from before this layout accepts a per-expert cache as reusable and then fails at install ("shard is missing decoder weights"). Delete the cache directory, or re-shard with `fused`, before going back to an older version.
+
+**Python expert prefetch.** In `build_streamed_model()` or `install_streaming()`, set
+`expert_pool=True`, `expert_prefetch=True` and `expert_prefetch_staging=2` on a
+`per_expert` cache to stage up to two upcoming experts from the same layer. One worker handles
+hints in forward visit order and in reverse visit order during backward. Prefetch defaults to
+off and uses one slot when enabled without a depth. Two slots use one additional aligned
+expert read buffer in pageable host memory. The pool's plan includes both the direct-read
+buffer and the prefetch buffers in `host_staging_bytes`. Grouped compute through
+`training.stream_experts` is incompatible with this option.
 
 **FP8 block-quantised bases (DeepSeek-V3 family).** Layer streaming keeps a frozen base off the card and streams it in layer by layer (layer-to-layer streaming, L2L: Pudipeddi et al. 2020). DeepSeek-V3 is published as an FP8 block-quantised checkpoint, and Kimi K2 uses the same format. Soup now shards such a checkpoint by dequantising it as it writes the layer cache, instead of refusing it. There is no config key for this: the format is detected from the checkpoint.
 

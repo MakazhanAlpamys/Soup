@@ -227,6 +227,7 @@ class _SoupTrainerCallback_body:  # noqa: N801
         self._grad_accum_current = max(1, int(grad_accum_current_steps))
         self._grad_accum_batch = max(1, int(grad_accum_current_batch))
         self._grad_accum_advised = False
+        self._spill_reported = False
         self._grad_accum_threshold = grad_accum_pressure_threshold
         #: None = measure the total memory of the CUDA device the run uses on
         #: the first advisory call (#1620); an explicit value overrides that.
@@ -248,6 +249,7 @@ class _SoupTrainerCallback_body:  # noqa: N801
         control: TrainerControl, **kwargs,
     ):
         self._reward_group_monitor = RewardCollapseMonitor()
+        self._spill_reported = False
         self.display.start(total_steps=state.max_steps)
         self._step_rate.reset()
         # Prod wiring for the eval gate: load the suite + baseline and build a
@@ -325,8 +327,15 @@ class _SoupTrainerCallback_body:  # noqa: N801
             if torch.cuda.is_available():
                 device = torch.cuda.current_device()
                 used = torch.cuda.max_memory_allocated(device) / (1024**3)
-                total = torch.cuda.get_device_properties(device).total_memory / (1024**3)
-                gpu_mem = f"{used:.1f}/{total:.1f} GB"
+                total_bytes = torch.cuda.get_device_properties(device).total_memory
+                gpu_mem = f"{used:.1f}/{total_bytes / 1024**3:.1f} GB"
+                if not self._spill_reported:
+                    from soup_cli.utils.gpu_spill import spill_notice
+
+                    notice = spill_notice(torch.cuda.memory_reserved(device), total_bytes)
+                    if notice is not None:
+                        self._spill_reported = True
+                        console.print(notice)
         except Exception:
             pass
 
