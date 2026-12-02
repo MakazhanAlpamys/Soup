@@ -1308,7 +1308,9 @@ class StreamingSetupMixin:
         if stream_experts is not None:
             from soup_cli.utils.expert_training import validate_expert_training
 
-            validate_expert_training(stream_experts, device=str(self.device), dtype=dtype)
+            validate_expert_training(
+                stream_experts, device=str(self.device), dtype=dtype, expert_gemm=expert_gemm,
+            )
         if fp8_block is not None:
             console.print(
                 f"[dim]FP8 block-quantised base ({fp8_block[0]}x{fp8_block[1]} blocks): "
