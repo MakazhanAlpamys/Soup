@@ -139,7 +139,10 @@ def get_ollama_url() -> str:
         host = "127.0.0.1"
     elif ":" in host:
         host = f"[{host}]"
-    port = parsed.port if parsed.port is not None else 11434
+    try:
+        port = parsed.port if parsed.port is not None else 11434
+    except ValueError:
+        port = 11434
     return urlunparse((scheme, f"{host}:{port}", parsed.path.rstrip("/"), "", "", ""))
 
 

@@ -511,6 +511,8 @@ class TestUIExportOllamaDeploy:
             ("[::]", "http://127.0.0.1:11434"),
             ("::", "http://127.0.0.1:11434"),
             ("custom-ollama", "http://custom-ollama:11434"),
+            ("host:abc", "http://host:11434"),
+            ("host:99999", "http://host:11434"),
         ],
     )
     def test_get_ollama_url_defaults_port_and_wildcard_host(
