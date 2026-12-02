@@ -294,3 +294,72 @@ def test_real_nf4_disk_ram_cache_and_retention_match_all_gradients(
             _assert_same(expected, _step(model, _ids()))
     finally:
         runtime.close()
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        ({"reserve_bytes": -1}, "setup and optimizer reserves must be non-negative integer bytes"),
+        (
+            {"reserve_bytes": True},
+            "setup and optimizer reserves must be non-negative integer bytes",
+        ),
+        (
+            {"optimizer_reserve_bytes": 1.5},
+            "setup and optimizer reserves must be non-negative integer bytes",
+        ),
+        ({"retain": 0}, "recorded activation retention must be a positive layer count"),
+        ({"retain": True}, "recorded activation retention must be a positive layer count"),
+    ],
+)
+def test_a_bad_reserve_or_retention_is_refused_before_the_probe(options, message):
+    model, runtime, seen, planner, measure = instruments()
+    settings = {
+        "rows": 2, "seq_len": 128, "vocab_size": 64, "memory": Memory(),
+        "planner": planner, "measure": measure, "reserve_bytes": 100,
+        "optimizer_reserve_bytes": 300, **options,
+    }
+    with pytest.raises(ValueError) as caught:
+        configure_cached_stream_recompute(model, runtime, **settings)
+    assert str(caught.value) == message
+    assert seen == []
+
+
+def test_the_default_optimizer_reserve_counts_only_trainable_parameters():
+    model, runtime, _seen, planner, measure = instruments()
+    trainable = sum(param.numel() for param in model.parameters() if param.requires_grad)
+    plan = configure_cached_stream_recompute(
+        model, runtime, rows=2, seq_len=128, vocab_size=64, memory=Memory(),
+        planner=planner, measure=measure, reserve_bytes=100,
+    )
+    from soup_cli.utils.stream_residency import OPTIMIZER_RESERVE_BYTES_PER_PARAM
+
+    assert OPTIMIZER_RESERVE_BYTES_PER_PARAM == 12
+    assert plan.optimizer_reserve_bytes == 12 * trainable
+
+
+def test_a_budget_spent_by_the_reserves_keeps_ordinary_streaming():
+    model, runtime, seen, planner, measure = instruments()
+    plan = configure(model, runtime, planner, measure, override_bytes=400)
+    assert plan.retained_layers == 0
+    assert plan.reason == "setup/optimizer reserves leave no activation budget"
+    assert seen == []
+
+
+def test_without_a_reader_only_a_cuda_pool_is_measured():
+    model, runtime, seen, planner, measure = instruments()
+    plan = configure_cached_stream_recompute(
+        model, runtime, rows=2, seq_len=128, vocab_size=64, planner=planner,
+        measure=measure, reserve_bytes=100, optimizer_reserve_bytes=300,
+    )
+    assert plan.reason == "no CUDA pool to measure" and seen == []
+
+
+def test_a_failed_probe_is_raised_and_an_unmeasured_one_falls_back():
+    model, runtime, _seen, planner, _measure = instruments()
+    failed = SimpleNamespace(failed=True, error="kernel sentinel", oom=False)
+    with pytest.raises(RuntimeError, match="cached activation probe failed: kernel sentinel"):
+        configure(model, runtime, planner, lambda *_a, **_k: failed)
+    assert kept(model) == set()
+    plan = configure(model, runtime, planner, lambda *_a, **_k: None)
+    assert plan.reason == "complete retained suffix could not fit or be measured"
