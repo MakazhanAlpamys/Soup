@@ -8,6 +8,24 @@ import re
 from typing import Any
 
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_MISSING = object()
+
+# Order is part of the diagnostic. These labels are the only binding details we print.
+_DRIFT_FIELDS: tuple[tuple[str | None, str, str], ...] = (
+    (None, "adapter_merkle_root", "adapter files"),
+    (None, "task_eval_sha256", "task-eval file"),
+    (None, "source_data_at_verdict_sha256", "training source"),
+    (None, "training_data", "--data-sha256 value"),
+    ("suites", "names", "general suites"),
+    ("suites", "soup_version", "Soup version"),
+    ("suites", "scorer_revision", "scorer revision"),
+    ("policy", "task_mode", "task mode"),
+    ("policy", "forgetting_threshold", "forgetting threshold"),
+    ("policy", "general_suite", "general suites"),
+    ("policy", "judge_model_sha256", "judge model"),
+    ("policy", "noise_floor_runs", "noise-floor runs"),
+)
+_GENERIC_STALE = "stale provenance: artifact, task, training source, suites or policy differs"
 
 
 def validate_data_identity(value: str | None) -> None:
@@ -73,6 +91,42 @@ def make_binding(
     return binding
 
 
+def _split_drift_fields(binding: dict[str, Any]) -> tuple[list[Any], dict[str, Any]]:
+    """Collect the labelled values and leave a copy of the unlabelled fields."""
+    remainder = binding.copy()
+    for section in ("suites", "policy"):
+        if isinstance(values := remainder.get(section), dict):
+            remainder[section] = values.copy()
+    values_by_label = []
+    for section, key, _ in _DRIFT_FIELDS:
+        mapping = remainder if section is None else remainder.get(section)
+        value = mapping.pop(key, _MISSING) if isinstance(mapping, dict) else _MISSING
+        values_by_label.append(value)
+    # Policy integrity is checked before comparison. The table names individual policy changes.
+    remainder.pop("policy_sha256", None)
+    return values_by_label, remainder
+
+
+def _stale_provenance_message(got: dict[str, Any], expected: dict[str, Any]) -> str:
+    recorded, recorded_remainder = _split_drift_fields(got)
+    current, current_remainder = _split_drift_fields(expected)
+    if recorded_remainder != current_remainder:
+        return _GENERIC_STALE
+
+    labels = dict.fromkeys(
+        label
+        for (_, _, label), before, after in zip(_DRIFT_FIELDS, recorded, current, strict=True)
+        if before != after
+    )
+    if not labels:
+        return _GENERIC_STALE
+    return (
+        f"stale provenance: changed since the evidence was emitted: {', '.join(labels)}. "
+        "Restore what you did not mean to change, or run the evaluation again "
+        "and emit new evidence with --emit-evidence."
+    )
+
+
 def check_binding(payload: dict[str, Any], expected: dict[str, Any]) -> None:
     """Refuse unknown/drifted identities without echoing untrusted field values."""
     provenance = payload.get("provenance")
@@ -108,9 +162,7 @@ def check_binding(payload: dict[str, Any], expected: dict[str, Any]) -> None:
                 "provenance.binding.loop_gate_sha256"
             )
     if got != expected:
-        raise ValueError(
-            "stale provenance: artifact, task, training source, suites or policy differs"
-        )
+        raise ValueError(_stale_provenance_message(got, expected))
     # The stored descriptor must describe the scores being replayed, not merely
     # compare equal to an independent block the caller attached to other scores.
     task = payload.get("task")

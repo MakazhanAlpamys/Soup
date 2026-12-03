@@ -990,6 +990,9 @@ the binding's policy, so a hand-edited `task.reward.fn` or `task.reward.sha256` 
 Unknown adapter/task identities are refused. Store emitted evidence outside the adapter
 directory: the manifest covers its files. A changed input during a live emitted
 run is refused on the before/after comparison; this is not a filesystem snapshot.
+When the strict comparison can identify the changed inputs, its refusal names
+them using fixed labels and suggests restoring them or emitting evidence from a
+new evaluation. Other differences use the generic stale-provenance message.
 
 The optional `--data-sha256 <64-lowercase-hex>` records an explicitly
 **caller-asserted training-data identity**, never proof of transformed examples
