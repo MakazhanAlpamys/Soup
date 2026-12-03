@@ -184,7 +184,7 @@ src/soup_cli/
   eval/               - Eval platform (custom tasks, LLM judge, human eval, leaderboard)
   bench/              - Benchmark instruments behind `soup bench train` (collector, train_report, train_run) (#836)
   migrate/            - Config migration (LLaMA-Factory, Axolotl, Unsloth)
-  recipes/            - Ready-made configs for popular models (187 recipes)
+  recipes/            - Ready-made configs for popular models (188 recipes)
   autopilot/          - Zero-config decision engine (v0.25.0)
   registry/           - Model Registry (hashing, store, diff, attach) (v0.26.0 + v0.33.0)
   cans/               - Shareable .can artifact format + run/publish orchestrator (v0.26.0 + v0.33.0)
@@ -767,9 +767,12 @@ install the plugin (`pip install "pytest-xdist[psutil]"`) and run
 `pytest tests/ -n logical --dist loadfile`.
 
 **A docs-only pull request runs the suite once.** When every file a pull request
-changes is under `docs/` or `changelog.d/`, or is `CONTRIBUTORS.md` or
-`CONTRIBUTING.md` (a renamed file counts under both names; `README*.md`,
-`benchmarks/` and everything else do not count), the `plan` job marks the run
+changes is under `docs/` or `changelog.d/`, or is `CONTRIBUTORS.md`,
+`CONTRIBUTING.md` or `.pre-commit-config.yaml`, or is a benchmark record file
+(under `benchmarks/`, ending in `.md`, `.json`, `.jsonl`, `.csv`, `.txt`, `.log`,
+`.out` or `.xml`, or a `.gitattributes` or `SHA256SUMS` in a subdirectory), the
+`plan` job marks the run (a renamed file counts under both names; `README*.md`,
+the code under `benchmarks/` and everything else do not count)
 docs-only: `test (ubuntu-latest, 3.12)` runs the whole suite as always, and the
 other test cells and the three smoke jobs report success without running a step
 when a maintainer requests the full matrix. If GitHub returns an incomplete

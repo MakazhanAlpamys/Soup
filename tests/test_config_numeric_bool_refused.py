@@ -14,6 +14,7 @@ from soup_cli.config.schema import (
     DataConfig,
     EvalGateConfig,
     LoraConfig,
+    LoraLayersConfig,
     ShipConfig,
     TrainingConfig,
 )
@@ -36,6 +37,11 @@ _EXISTING_BOOL_REFUSAL_REASONS.update(
         for name in _TRAINING_NUMERIC_BOOL_VALIDATOR_EXEMPTIONS
     }
 )
+
+# Legacy numeric-typed fields that refuse every non-null value before bool checks run.
+_REFUSED_NUMERIC_FIELD_MESSAGES = {
+    (DataConfig, "shards"): "data.shards is refused.",
+}
 
 
 def _union_members(annotation):
@@ -68,6 +74,7 @@ def _numeric_field_cases():
     cases = []
     discovered_union_exemptions = set()
     discovered_existing_refusals = set()
+    discovered_refused_fields = set()
 
     for model in _schema_models():
         for name, field in model.model_fields.items():
@@ -88,6 +95,8 @@ def _numeric_field_cases():
 
             if key in _EXISTING_BOOL_REFUSAL_REASONS:
                 discovered_existing_refusals.add(key)
+            if key in _REFUSED_NUMERIC_FIELD_MESSAGES:
+                discovered_refused_fields.add(key)
 
             cases.append(pytest.param(model, name, id=f"{model.__name__}.{name}"))
 
@@ -96,6 +105,9 @@ def _numeric_field_cases():
     )
     assert discovered_existing_refusals == set(_EXISTING_BOOL_REFUSAL_REASONS), (
         "The existing field-validator exemptions do not match the schema."
+    )
+    assert discovered_refused_fields == set(_REFUSED_NUMERIC_FIELD_MESSAGES), (
+        "The refused numeric field list does not match the schema."
     )
     return cases
 
@@ -126,6 +138,9 @@ def test_numeric_fields_reject_booleans_by_field(model, field_name, value):
     assert error is not None, exc_info.value.errors()
 
     key = (model, field_name)
+    if key in _REFUSED_NUMERIC_FIELD_MESSAGES:
+        assert _REFUSED_NUMERIC_FIELD_MESSAGES[key] in error["msg"], (key, error)
+        return
     if key in _EXISTING_BOOL_REFUSAL_REASONS:
         assert "bool" in error["msg"].lower(), (key, error)
         return
@@ -148,19 +163,56 @@ def test_valid_numeric_controls_remain_valid():
     assert training.batch_size == 4
     assert TrainingConfig(batch_size="auto").batch_size == "auto"
 
-    data = DataConfig(train="unused.jsonl", streaming=True, buffer_size=128, shards=4)
+    data = DataConfig(train="org/dataset", streaming=True, buffer_size=128)
     assert data.buffer_size == 128
-    assert data.shards == 4
     assert EvalGateConfig(every_n_epochs=2, regression_threshold=0.05).every_n_epochs == 2
     assert ShipConfig(forgetting_threshold=0.1).forgetting_threshold == 0.1
 
 
+@pytest.mark.parametrize(
+    "location",
+    [
+        ("training", "stream_resident_layers"),
+        ("training", "stream_ram_cache_mb"),
+        ("training", "stream_partial_ram", "limit_bytes"),
+        ("training", "stream_partial_ram", "reserved_bytes"),
+        ("training", "stream_partial_ram", "cache_bytes"),
+    ],
+)
+@pytest.mark.parametrize("value", [True, False], ids=["true", "false"])
+def test_stream_placement_numeric_bool_messages(location, value):
+    from soup_cli.config.schema import SoupConfig
+
+    field_name = location[-1]
+    if len(location) == 3:
+        budget = {"limit_bytes": 1024, "reserved_bytes": 0, "cache_bytes": 0}
+        budget[field_name] = value
+        fields = {"stream_partial_ram": budget}
+    else:
+        fields = {field_name: value}
+
+    with pytest.raises(ValidationError) as exc_info:
+        SoupConfig.model_validate(
+            {"base": "local-model", "data": {"train": "unused.jsonl"}, "training": fields}
+        )
+
+    assert [(error["loc"], error["msg"]) for error in exc_info.value.errors()] == [
+        (location, f"Value error, {field_name} must be an int, not a bool")
+    ]
+
+
 def test_actual_boolean_fields_still_accept_booleans():
     assert LoraConfig(use_dora=True).use_dora is True
-    assert DataConfig(train="unused.jsonl", streaming=True).streaming is True
+    assert DataConfig(train="org/dataset", streaming=True).streaming is True
 
     training = TrainingConfig(mask_truncated_completions=True, tis_threshold=2.0)
     assert training.mask_truncated_completions is True
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_lora_layer_indices_reject_booleans(value):
+    with pytest.raises(ValidationError, match="layers entries must be ints, not bools"):
+        LoraLayersConfig(method="fixed", layers=[0, value])
 
 
 @pytest.mark.parametrize("yaml_value", ["true", "yes"], ids=["true", "yaml-yes"])

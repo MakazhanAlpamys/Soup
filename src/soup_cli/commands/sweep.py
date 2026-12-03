@@ -198,6 +198,19 @@ def sweep(
         console.print("[red]No valid sweep parameters provided.[/]")
         raise typer.Exit(1)
 
+    spellings: dict[str, str] = {}
+    for key in sweep_params:
+        field = _PARAM_SHORTCUTS.get(key, key)
+        if field in spellings:
+            console.print(
+                f"[red]Sweep parameters '{for_terminal(spellings[field])}' and "
+                f"'{for_terminal(key)}' target the same config field '{for_terminal(field)}'. "
+                "Use one spelling.[/]",
+                emoji=False,
+            )
+            raise typer.Exit(1)
+        spellings[field] = key
+
     # Generate parameter combinations
     combinations = _generate_combinations(sweep_params, strategy, max_runs)
 
@@ -641,8 +654,10 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
     from soup_cli.config.schema import SoupConfig
     from soup_cli.data.loader import (
         data_config_for_task,
+        last_load_outcome,
         load_dataset,
         task_preserves_source_columns,
+        validate_mlx_reward_load,
     )
     from soup_cli.experiment.tracker import ExperimentTracker
     from soup_cli.monitoring.display import TrainingDisplay
@@ -682,6 +697,7 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
         data_config_for_task(loader_data_config(cfg), cfg.task),
         preserve_source_columns=task_preserves_source_columns(cfg.task),
     )
+    validate_mlx_reward_load(cfg, last_load_outcome())
     console.print(f"[dim]Loaded {len(dataset['train'])} train samples[/]")
     # #2047 -- the judge_rank cost guard, between the data load and the model load.
     from soup_cli.trainer.grpo_judge import check_judge_rank_budget

@@ -11,7 +11,7 @@ following the v0.55.0 / v0.61.0 / v0.65.0 / v0.71.10 pattern so
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Union
 
 import typer
 from rich.console import Console
@@ -47,8 +47,9 @@ def register(app: typer.Typer, console: Console) -> None:
             "--exported",
             help=(
                 "Path to the exported artifact to test — a merged safetensors "
-                "directory (from 'soup merge'). Standalone GGUF, ONNX, and MLX "
-                "fused directories are refused with a diagnostic."
+                "directory (from 'soup merge') or a standalone .gguf file "
+                "(run through llama-cli). Standalone ONNX and MLX fused "
+                "directories are refused with a diagnostic."
             ),
         ),
         base: Optional[str] = typer.Option(
@@ -160,7 +161,7 @@ def register(app: typer.Typer, console: Console) -> None:
 
         # --- Validate exported artifact format ---
         try:
-            classify_artifact(exported_path)
+            exported_format = classify_artifact(exported_path)
         except ValueError as exc:
             console.print(f"[red]{for_terminal(str(exc))}[/]")
             raise typer.Exit(EXIT_USAGE_ERROR) from exc
@@ -233,6 +234,8 @@ def register(app: typer.Typer, console: Console) -> None:
         from soup_cli.eval.export_check import (
             FunctionModelEvaluator,
             HFCausalLMEvaluator,
+            LlamaCppGGUFBackendEvaluator,
+            make_gguf_evaluator,
             make_hf_adapter_evaluator,
             make_hf_evaluator,
             run_export_check_from_factories,
@@ -280,9 +283,14 @@ def register(app: typer.Typer, console: Console) -> None:
                     lambda: make_hf_adapter_evaluator(_adapter_path_str, _resolved_base_cap)
                 )
 
-            def _exp_factory() -> HFCausalLMEvaluator:
+            def _exp_factory() -> Union[HFCausalLMEvaluator, LlamaCppGGUFBackendEvaluator]:
                 if _fmt_cap == "table":
                     _console_cap.print("[dim]Loading exported model...[/]")
+                if exported_format == "gguf":
+                    # A missing llama-cli raises FileNotFoundError (an OSError),
+                    # which _load_stage turns into _ModelLoadError: exit 1, or
+                    # the stub fallback with --allow-stub.
+                    return _load_stage(lambda: make_gguf_evaluator(_exported_path_str))
                 return _load_stage(lambda: make_hf_evaluator(_exported_path_str))
 
             base_factory = _base_factory
@@ -350,7 +358,23 @@ def register(app: typer.Typer, console: Console) -> None:
 
         # --- Summary panel (table format only) ---
         if fmt == "table":
-            if result.passed:
+            if exported_format == "gguf" and not result.stub:
+                # The verdict for a GGUF export rests on greedy-output
+                # agreement only: llama-cli has no prompt-text NLL path, so
+                # the exported NLL is absent while base/reference NLLs are
+                # shown. The note also names the binary that ran.
+                note = (
+                    "[dim]GGUF export: no NLL (llama-cli has no prompt-text "
+                    "NLL path); the verdict rests on greedy agreement only."
+                )
+                if result.llama_cli:
+                    note += f" llama-cli: {for_terminal(result.llama_cli)}"
+                console.print(note + "[/]")
+            if result.stub:
+                summary = (
+                    "[red]EXPORT CHECK FAILED[/] — Stub generators cannot verify export fidelity."
+                )
+            elif result.passed:
                 summary = "[green]EXPORT CHECK PASSED[/] — adapter delta preserved."
             elif result.active_prompt_count == 0:
                 summary = (

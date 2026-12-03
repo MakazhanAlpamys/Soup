@@ -85,11 +85,10 @@ class TestClassifyArtifact:
         (hf_dir / "model.safetensors").write_bytes(b"dummy")
         assert classify_artifact(hf_dir) == "hf"
 
-    def test_classify_refuses_gguf_file(self, tmp_path):
+    def test_classify_accepts_gguf_file(self, tmp_path):
         gguf_file = tmp_path / "model.gguf"
         gguf_file.write_bytes(b"dummy")
-        with pytest.raises(ValueError, match="standalone GGUF file"):
-            classify_artifact(gguf_file)
+        assert classify_artifact(gguf_file) == "gguf"
 
     def test_classify_refuses_onnx_file(self, tmp_path):
         onnx_file = tmp_path / "model.onnx"
@@ -138,6 +137,16 @@ class TestLoadPromptsFile:
         )
         assert load_prompts_file(str(p_file)) == ["Prompt 1", "Prompt 2"]
 
+    @pytest.mark.parametrize(
+        "name,rows",
+        [("prompts.txt", "First\nSecond\n"),
+         ("prompts.jsonl", '{"prompt":"First"}\n{"prompt":"Second"}\n')],
+    )
+    def test_load_utf8_bom_without_altering_the_first_prompt(self, tmp_path, name, rows):
+        p_file = tmp_path / name
+        p_file.write_text(rows, encoding="utf-8-sig")
+        assert load_prompts_file(str(p_file)) == ["First", "Second"]
+
     def test_load_alpaca_format(self, tmp_path):
         p_file = tmp_path / "alpaca.jsonl"
         p_file.write_text(
@@ -163,15 +172,31 @@ class TestLoadPromptsFile:
         p_file.write_text('"Hello world"\n"Second prompt"\n', encoding="utf-8")
         assert load_prompts_file(str(p_file)) == ["Hello world", "Second prompt"]
 
+    def test_chatml_reference_answer_is_not_part_of_the_prompt(self, tmp_path):
+        path = tmp_path / "prompts.jsonl"
+        messages = [
+            {"role": "system", "content": "Answer briefly."},
+            {"role": "user", "content": "What is two plus two?"},
+            {"role": "assistant", "content": "Four."},
+        ]
+        path.write_text(json.dumps({"messages": messages}) + "\n", encoding="utf-8")
+        assert load_prompts_file(str(path)) == ["Answer briefly.\n\nWhat is two plus two?"]
+
+    def test_load_preserves_nonblank_jsonl_prompt_whitespace(self, tmp_path):
+        p_file = tmp_path / "prompts.jsonl"
+        p_file.write_text('{"prompt":"  padded  "}\n', encoding="utf-8")
+        assert load_prompts_file(str(p_file)) == ["  padded  "]
+
     def test_load_empty_raises(self, tmp_path):
         p_file = tmp_path / "empty.txt"
         p_file.write_text("\n\n", encoding="utf-8")
         with pytest.raises(ValueError, match="contains no prompts"):
             load_prompts_file(str(p_file))
 
-    def test_load_malformed_json_raises(self, tmp_path):
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-8-sig"])
+    def test_load_malformed_json_raises(self, tmp_path, encoding):
         p_file = tmp_path / "bad.jsonl"
-        p_file.write_text("{bad json\n", encoding="utf-8")
+        p_file.write_text("{bad json\n", encoding=encoding)
         with pytest.raises(ValueError, match=r"bad\.jsonl:1:.*invalid JSON"):
             load_prompts_file(str(p_file))
 
@@ -179,6 +204,51 @@ class TestLoadPromptsFile:
 # ---------------------------------------------------------------------------
 # Unit tests: run_export_check core logic
 # ---------------------------------------------------------------------------
+
+def _check_agreement_threshold(use_factories, threshold, calls):
+    def generator(text):
+        def generate(_prompt):
+            calls.append("generate")
+            return text
+
+        return generate
+
+    def factory(text):
+        def make_evaluator():
+            calls.append("load")
+            return FunctionModelEvaluator(generator(text))
+
+        return make_evaluator
+
+    texts = ("zzzz", "abcd", "abqq")
+    options = {"prompts": ["question"], "min_agreement": threshold, "compute_nll": False}
+    if use_factories:
+        return run_export_check_from_factories(
+            base_factory=factory(texts[0]), ref_factory=factory(texts[1]),
+            exported_factory=factory(texts[2]), **options,
+        )
+    return run_export_check(
+        base_gen=generator(texts[0]), ref_gen=generator(texts[1]),
+        exported_gen=generator(texts[2]), **options,
+    )
+
+
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+@pytest.mark.parametrize("threshold", [float("nan"), float("-inf"), float("inf"), -0.1, 1.1])
+def test_export_check_refuses_invalid_agreement_threshold(use_factories, threshold):
+    calls = []
+    with pytest.raises(ValueError, match=r"min_agreement must be between 0 and 1"):
+        _check_agreement_threshold(use_factories, threshold, calls)
+    assert calls == []
+
+
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+@pytest.mark.parametrize("threshold,verdict", [(0.0, "PASS"), (0.8, "LOW_AGREEMENT"),
+                                               (1.0, "LOW_AGREEMENT")])
+def test_export_check_agreement_threshold_accepts_valid_range(use_factories, threshold, verdict):
+    result = _check_agreement_threshold(use_factories, threshold, [])
+    assert result.verdict == verdict
+
 
 class TestRunExportCheck:
     def test_intact_adapter_passes(self):
@@ -203,6 +273,20 @@ class TestRunExportCheck:
         assert result.overall_agreement == 1.0
         assert result.exact_match_rate == 1.0
         assert all(r.verdict == "PASS" for r in result.rows)
+
+    @pytest.mark.parametrize("exported,agreement", [("adapted", 1.0), ("base", 0.0)])
+    def test_stub_results_never_claim_fidelity(self, exported, agreement):
+        result = run_export_check(
+            base_gen=lambda _: "base",
+            ref_gen=lambda _: "adapted",
+            exported_gen=lambda _: exported,
+            prompts=["question"], stub=True,
+        )
+        assert result.overall_agreement == agreement
+        assert result.active_prompt_count == 1
+        assert not result.delta_lost
+        assert not result.passed
+        assert result.verdict == "NO_EVIDENCE"
 
     def test_destroyed_delta_fails(self):
         def base_gen(_prompt: str) -> str:
@@ -269,6 +353,28 @@ class TestRunExportCheck:
         assert result.overall_agreement == 1.0
         assert result.exact_match_rate == 1.0
         assert result.active_prompt_count == 1
+
+    def test_token_only_delta_from_callable_counts_as_evidence(self):
+        result = run_export_check(
+            base_gen=lambda _: GenerationOutput("same text", [101, 102]),
+            ref_gen=lambda _: GenerationOutput("same text", [101, 103]),
+            exported_gen=lambda _: GenerationOutput("same text", [101, 103]),
+            prompts=["question"],
+        )
+        assert result.active_prompt_count == 1
+        assert result.rows[0].adapter_active
+        assert result.passed
+        assert result.verdict == "PASS"
+
+    def test_callable_token_divergence_uses_token_ids_instead_of_text_bytes(self):
+        result = run_export_check(
+            base_gen=lambda _: GenerationOutput("hello", [5, 6]),
+            ref_gen=lambda _: GenerationOutput("Tokyo", [7, 123, 9]),
+            exported_gen=lambda _: GenerationOutput("Tokio", [7, 456, 9]),
+            prompts=["question"],
+        )
+        assert result.rows[0].first_divergent_token == 1
+        assert result.rows[0].first_divergent_char == 3
 
     def test_divergent_token_index(self):
         assert _first_divergent_token([1, 2, 3], [1, 2, 3]) is None
@@ -356,6 +462,31 @@ class TestRunExportCheck:
                 min_agreement=0.80,
                 stub=False,
             )
+
+
+class TestMarkdownRendering:
+    def test_multiline_prompts_keep_one_physical_row_each(self, tmp_path):
+        p_file = tmp_path / "prompts.jsonl"
+        p_file.write_text(
+            json.dumps({"messages": [
+                {"role": "system", "content": "Setup"},
+                {"role": "user", "content": "Question | example"},
+            ]}) + "\n" + json.dumps({"prompt": "Next\r\nrow"}) + "\n",
+            encoding="utf-8",
+        )
+        prompts = load_prompts_file(str(p_file))
+        result = run_export_check(
+            base_gen=lambda _: "before",
+            ref_gen=lambda _: "reference",
+            exported_gen=lambda _: "reference",
+            prompts=prompts,
+        )
+
+        rows = render(result, fmt="markdown").splitlines()[2:4]
+        assert len(rows) == 2 and all(row.startswith("| ") and row.endswith(" |") for row in rows)
+        assert rows[0].startswith(r"| Setup\n\nQuestion \| example | ")
+        assert rows[1].startswith(r"| Next\r\nrow | ")
+        assert [row.prompt for row in result.rows] == prompts
 
 
 class TestJSONTerminalSafety:
@@ -486,32 +617,32 @@ class TestExportCheckCLI:
             json.dumps({"base_model_name_or_path": "mock-base"}),
             encoding="utf-8",
         )
-        gguf_file = tmp_path / "model.gguf"
-        gguf_file.write_bytes(b"dummy")
+        onnx_file = tmp_path / "model.onnx"
+        onnx_file.write_bytes(b"dummy")
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
         result = runner.invoke(app, [
             "eval", "export-check",
             "--adapter", str(adapter_dir),
-            "--exported", str(gguf_file),
+            "--exported", str(onnx_file),
             "--prompts", str(prompts),
         ])
         assert result.exit_code == EXIT_USAGE_ERROR
-        assert "standalone GGUF" in _clean_output(result.output)
+        assert "Unsupported format" in _clean_output(result.output)
 
     def test_cli_unsupported_format_path_with_markup_is_safe(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         adapter_dir, _ = self._setup_dirs(tmp_path)
-        gguf_file = tmp_path / "model[bold].gguf"
-        gguf_file.write_bytes(b"dummy")
+        onnx_file = tmp_path / "model[bold].onnx"
+        onnx_file.write_bytes(b"dummy")
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
         result = runner.invoke(app, [
             "eval", "export-check",
             "--adapter", str(adapter_dir),
-            "--exported", str(gguf_file),
+            "--exported", str(onnx_file),
             "--prompts", str(prompts),
         ])
         assert result.exit_code == EXIT_USAGE_ERROR
@@ -541,6 +672,51 @@ class TestExportCheckCLI:
 
         assert result.exit_code == EXIT_USAGE_ERROR, result.output
         assert "Cannot detect base model. Supply --base" in _clean_output(result.output)
+        loader.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "row",
+        [
+            '""',
+            '{"prompt":"  "}',
+            '{"instruction":" ", "input":" "}',
+            '{"messages":[{"role":"user","content":"  "},{"role":"system","content":""}]}',
+        ],
+        ids=["json-string", "prompt-object", "alpaca", "chatml"],
+    )
+    def test_cli_refuses_blank_jsonl_prompt_before_loading(self, tmp_path, monkeypatch, row):
+        monkeypatch.chdir(tmp_path)
+        adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text('{"prompt":"valid"}\n' + row + "\n", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", adapter_dir.name,
+                "--exported", exported_dir.name, "--prompts", prompts.name, "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "prompts.jsonl:2: prompt must not be blank" in _clean_output(result.output)
+        loader.assert_not_called()
+
+    def test_cli_refuses_chatml_with_only_an_answer_before_loading(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        adapter, exported = self._setup_dirs(tmp_path)
+        prompts = tmp_path / "prompts.jsonl"
+        prompts.write_text(
+            '{"prompt":"valid"}\n{"messages":[{"role":"assistant","content":"Four."}]}\n',
+            encoding="utf-8",
+        )
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", adapter.name, "--exported", exported.name,
+                "--prompts", prompts.name, "--allow-stub",
+            ])
+        assert result.exit_code == EXIT_USAGE_ERROR, result.output
+        assert "prompts.jsonl:2:" in _clean_output(result.output)
         loader.assert_not_called()
 
     def test_cli_load_error_exits_runtime_error_without_stub(self, tmp_path, monkeypatch):
@@ -580,6 +756,32 @@ class TestExportCheckCLI:
             "--allow-stub",
         ])
         assert result.exit_code == EXIT_GATE_FAILED
+
+    @pytest.mark.parametrize("fmt", ["json", "markdown", "table"])
+    def test_cli_stub_never_reports_a_fidelity_pass(self, tmp_path, monkeypatch, fmt):
+        monkeypatch.chdir(tmp_path)
+        self._setup_dirs(tmp_path)
+        (tmp_path / "prompts.txt").write_text("synthetic", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator", side_effect=OSError("missing")):
+            result = runner.invoke(app, [
+                "eval", "export-check", "--adapter", "adapter", "--exported", "exported",
+                "--prompts", "prompts.txt", "--min-agreement", "0", "--format", fmt,
+                "--allow-stub",
+            ])
+
+        assert result.exit_code == EXIT_GATE_FAILED, result.output
+        if fmt == "json":
+            data = json.loads(result.stdout)
+            assert data["stub"] is True
+            assert data["passed"] is False
+            assert data["verdict"] == "NO_EVIDENCE"
+            assert len(data["rows"]) == 1
+        elif fmt == "markdown":
+            assert "**Result:** FAIL (NO_EVIDENCE)" in result.stdout
+        else:
+            assert "EXPORT CHECK FAILED" in _clean_output(result.stdout)
+            assert "Stub generators cannot verify export fidelity." in _clean_output(result.stdout)
 
     @pytest.mark.parametrize("use_override", [False, True], ids=["inferred", "explicit"])
     def test_cli_with_mocked_intact_generators_passes(self, tmp_path, monkeypatch, use_override):

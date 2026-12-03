@@ -302,6 +302,18 @@ DOCS_FILES = [
     "changelog.d/0.76.1/2040.fixed.md",
     "CONTRIBUTORS.md",
     "CONTRIBUTING.md",
+    ".pre-commit-config.yaml",
+    "benchmarks/README.md",
+    "benchmarks/record.md",
+    "benchmarks/results/run/cell.json",
+    "benchmarks/results/run/steps.jsonl",
+    "benchmarks/results/run/table.csv",
+    "benchmarks/results/run/SHA256SUMS.txt",
+    "benchmarks/results/run/console.log",
+    "benchmarks/results/run/console.out",
+    "benchmarks/results/run/junit.xml",
+    "benchmarks/results/run/.gitattributes",
+    "benchmarks/evidence/run/SHA256SUMS",
 ]
 
 
@@ -329,11 +341,25 @@ class TestDocsOnlyIsTrueOnlyForADocsOnlyPullRequest:
             "tests/test_cli.py",
             ".github/workflows/ci.yml",
             "pyproject.toml",
-            # README and benchmarks are tests' input: not docs for this purpose.
+            # README is tests' input: not docs for this purpose.
             "README.md",
             "README.tr.md",
+            # Code and settings under benchmarks/ are not record files.
             "benchmarks/harness/mlx_sft_smoke.py",
-            "benchmarks/README.md",
+            "benchmarks/harness/run.sh",
+            "benchmarks/harness/requirements.in",
+            "benchmarks/harness/config.yaml",
+            "benchmarks/harness/pyproject.toml",
+            "benchmarks/results/run/cell.json.py",
+            "benchmarks/.gitattributes",
+            "benchmarks/json",
+            # Lookalikes of the record paths.
+            "benchmarksx/record.md",
+            "src/benchmarks/record.md",
+            "tests/data/cell.json",
+            ".gitattributes",
+            "x.pre-commit-config.yaml",
+            ".pre-commit-config.yaml.bak",
             # Lookalikes of the four docs paths.
             "docsx/a.md",
             "mydocs/a.md",

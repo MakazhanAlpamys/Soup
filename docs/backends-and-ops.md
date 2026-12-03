@@ -96,6 +96,13 @@ environment also needs the PyTorch/TRL Transformers backend: both extras now sha
 dataset still needs `datasets` because that data source owns the dependency; the
 local file path below does not.
 
+The optional `[mlx-vision]` extra pins `mlx-vlm==0.7.12` with `mlx>=0.32.4` and carries
+MLX-VLM's full declared dependency set (`datasets`, `opencv-python`, `fastapi`, `uvicorn`,
+`mlx-audio`, `cryptography`, and its remaining runtime peers) separately from `[mlx]` so
+text-only installs keep their existing floors and footprint. Native MLX vision training has
+not landed yet: `backend: mlx` with `task: sft` and `modality: vision` is refused at config
+load and in trainer routing. Use `backend: transformers` for image training today.
+
 `detect_device()` and `get_gpu_info()` recognise Apple Silicon when
 `backend: mlx` is set, preserving `training.quantization: 4bit` for
 `mlx-community` pre-quantized checkpoints instead of silently downgrading to
@@ -161,7 +168,11 @@ training:
     alpha: 32
 ```
 
-MLX backend supports SFT, DPO, ORPO, SimPO, KTO and GRPO. `task: preference`
+MLX backend supports SFT, DPO, ORPO, SimPO, KTO, GRPO,
+[dense BERT embedding fine-tuning](training.md#native-mlx-embedding-fine-tuning) and
+[scalar reward-model training](training.md#native-mlx-reward-model-training).
+The embedding path needs `quantization: none` and `rewind_log: false`. Its
+batching, evaluation and artifact contract are documented separately. `task: preference`
 with `training.preference_loss: dpo`, `orpo` or `simpo` selects the corresponding
 native MLX trainer, with the same load-time restrictions and doctor support
 report as the explicit native task. The configured task remains `preference`;
@@ -213,7 +224,7 @@ dense text models plus optional ordinary native LoRA; native batch inference's
 [native MLX HTTP serving](serving-and-export.md#native-mlx-http-serving) for the
 three routes, streaming, admission limits and supported request controls.
 
-`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO and GRPO ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
+`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
 
 #### Vocabulary Expansion on MLX
 
@@ -694,6 +705,23 @@ The loader does not auto-detect bare `{"prompt", "answer"}` rows; use `messages`
   trainable once the adapter is attached is refused before the first update.
   `quantization: 4bit` is Soup's default and, on MLX, only names a pre-quantized
   base, so a dense base trains with it too.
+
+#### Embedding on MLX
+
+The [native embedding trainer](training.md#native-mlx-embedding-fine-tuning) uses
+ordinary Q/V LoRA on a dense BERT-compatible text encoder and saves a native
+embedding adapter. It supports `training.eval_steps` for row-weighted validation.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
+
+#### reward_model on MLX
+
+`task: reward_model` trains ordinary LoRA and a scalar reward head on a dense
+Llama-compatible text base. See [MLX reward models](training.md#native-mlx-reward-model-training) for
+raw preference pairs, validation, the scoring bundle and the Python scoring API.
+MLX reward_model refuses `training.eval_steps` because it validates per epoch.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
 
 #### DoRA on MLX
 
@@ -1381,6 +1409,10 @@ soup sweep --config soup.yaml --param lr=1e-5,2e-5,5e-5 --early-stop 1.5
 Every arm builds the trainer `soup train` builds for the config's `task` and
 `backend`, so an arm on a `task: distill` config distills, and an arm on
 `backend: mlx` uses the MLX wrapper.
+
+Use only one spelling per parameter in `--param` or a standalone sweep file.
+For example, supplying both `lr` and `training.lr` is refused before the grid
+is shown or training starts. Use either spelling on its own.
 
 The summary ranks the arms by their last validation loss when every ranked arm
 recorded one (`data.val_split` above 0, the default 0.1). It ranks by final training

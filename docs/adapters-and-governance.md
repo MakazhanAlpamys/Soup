@@ -1341,10 +1341,11 @@ Outputs human diagnostics ending in a single verdict line: `alive` (exit code 0)
 Trust-on-first-use SQLite cache: records `(repo_id, author, created_at)`
 the first time Soup sees a HuggingFace repo. Subsequent loads compare
 the current Hub fingerprint to the recorded pin — refuses author change
-or backward `created_at` jump unless the caller of `utils.namespace_pin.verify_namespace`
-passes `allow_namespace_shift=<new-author>` (case-insensitive author match;
-bool rejected so callers can't smuggle a free-for-all bypass). This is a Python
-argument, not a CLI option. Threat
+or backward `created_at` jump unless the caller passes the
+`allow_namespace_shift` argument, the `<new-author>` string, to the download path
+(`utils/namespace_pin.py` validates it; it is a Python keyword argument, not a CLI
+option) (case-insensitive author match;
+bool rejected so callers can't smuggle a free-for-all bypass). Threat
 model: an attacker watches a popular repo, waits for the original owner
 to delete or expire it, then re-creates the same `owner/name` with
 malicious weights. Without this control, anyone with Soup pinned to that

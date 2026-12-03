@@ -8,6 +8,8 @@ serialization/loading helpers that preserve frozen base weights under MLX autogr
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -297,8 +299,7 @@ def save_expanded_vocab_artifact(
     2. Writes ``added_tokens_info.json`` with vocabulary metadata (separating
        special and regular tokens for faithful reload).
     3. Saves tokenizer assets via ``save_pretrained``.
-    4. Strips extension weights from ``adapters.safetensors`` so it contains only
-       ordinary LoRA parameters.
+    4. Atomically replaces ``adapters.safetensors`` with ordinary LoRA parameters.
     5. Injects expansion metadata into ``adapter_config.json``.
     """
     import mlx.core as mx
@@ -369,7 +370,17 @@ def save_expanded_vocab_artifact(
                 )
             }
             if len(cleaned) < len(weights):
-                mx.save_safetensors(str(adapter_file), cleaned)
+                # MLX may defer reading the retained tensors until serialization.
+                # Keep the source intact until the filtered file is complete.
+                fd, temporary = tempfile.mkstemp(
+                    dir=adapter_file.parent, prefix=".adapters-", suffix=".safetensors",
+                )
+                try:
+                    os.close(fd)
+                    mx.save_safetensors(temporary, cleaned)
+                    os.replace(temporary, adapter_file)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to strip vocabulary extension weights from {adapter_file}: {exc}"

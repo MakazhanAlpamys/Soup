@@ -466,6 +466,7 @@ def test_download_conversion_lines_keep_their_wording(workdir, monkeypatch):
 
 @pytest.mark.parametrize("value", ALL_VALUES)
 def test_register_names_a_refused_name_as_typed(workdir, value):
+    (workdir / "data.jsonl").write_text('{"instruction": "a", "output": "b"}\n', encoding="utf-8")
     name = f"{value}/"
 
     result = _data("register", name, "data.jsonl")
@@ -480,6 +481,7 @@ def test_register_names_a_refused_name_as_typed(workdir, value):
 
 @pytest.mark.parametrize("value", REGISTER_NAMES)
 def test_register_names_the_dataset_as_typed(workdir, value):
+    (workdir / "data.jsonl").write_text('{"instruction": "a", "output": "b"}\n', encoding="utf-8")
     result = _data("register", value, "data.jsonl")
 
     _assert_lines(
@@ -490,22 +492,33 @@ def test_register_names_the_dataset_as_typed(workdir, value):
 
 @pytest.mark.parametrize("value", ALL_VALUES)
 def test_register_names_the_format_as_typed(workdir, value):
+    (workdir / "data.jsonl").write_text('{"instruction": "a", "output": "b"}\n', encoding="utf-8")
     result = _data("register", "plain", "data.jsonl", "--format", value)
 
-    _assert_lines(result, 0, "Registered dataset 'plain'", f"Format: {_shown(value)}")
-    assert _read_registry() == {
-        "plain": {"path": str(Path("data.jsonl").resolve()), "format": value}
-    }
+    assert result.exit_code == 1, (result.output, repr(result.exception))
+    assert f"Unknown format '{_shown(value)}'." in _flat(_plain(result))
+    assert not _registry().exists()
+
+
+@pytest.mark.parametrize("value", FILE_VALUES)
+def test_register_names_the_path_as_typed(workdir, value):
+    target = workdir / "data" / f"{value}.jsonl"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text('{"instruction": "a", "output": "b"}\n', encoding="utf-8")
+    result = _data("register", "plain", f"data/{value}.jsonl")
+
+    _assert_lines(result, 0, "Registered dataset 'plain'", f"Path: data/{_shown(value)}.jsonl")
 
 
 @pytest.mark.parametrize(
     "value",
     [pytest.param(v, marks=skip_colon_on_windows) if ":" in v else v for v in ALL_VALUES],
 )
-def test_register_names_the_path_as_typed(workdir, value):
+def test_register_names_a_missing_path_as_typed(workdir, value):
     result = _data("register", "plain", f"data/{value}.jsonl")
 
-    _assert_lines(result, 0, "Registered dataset 'plain'", f"Path: data/{_shown(value)}.jsonl")
+    _assert_lines(result, 1, f"Dataset file not found: data/{_shown(value)}.jsonl")
+    assert not _registry().exists()
 
 
 @pytest.mark.parametrize("value", ALL_VALUES)
@@ -726,6 +739,7 @@ def test_the_search_title_stays_italic(coloured, monkeypatch):
 
 
 def test_the_register_receipt_stays_green_with_a_bold_name(coloured):
+    (coloured / "data.jsonl").write_text('{"instruction": "a", "output": "b"}\n', encoding="utf-8")
     result = _data("register", "mine", "data.jsonl")
 
     assert result.exit_code == 0, (result.output, repr(result.exception))

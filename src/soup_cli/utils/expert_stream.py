@@ -45,7 +45,8 @@ import sys
 import threading
 import types
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import zip_longest
 from typing import Any, Dict, Iterator, Mapping, Optional, Sequence, Tuple
 
 from soup_cli.utils import expert_shard as _expert_shard
@@ -279,6 +280,43 @@ def plan_expert_buffer(
     return _buffer_layout(reader, dtype, transfer)[0]
 
 
+def _group_buffer_layout(reader, dtype, transfer, group_width, packed_only):
+    """Use the regular slot format for a bounded number of experts."""
+    if type(group_width) is not int or not 1 <= group_width <= 4:
+        raise ValueError("training.stream_experts.group_width must be an integer from 1 to 4")
+    plan, entries = _buffer_layout(reader, dtype, transfer)
+    if packed_only:
+        if dtype != "bfloat16" or set(reader.quant_specs) != set(EXPERT_PARTS):
+            raise ValueError(
+                "training.stream_experts.backend='fused_nf4' requires BF16 NF4 weights"
+            )
+        offset, packed = 0, []
+        for name, shape, kind, _, size in entries:
+            if name in EXPERT_PARTS or name == "scratch":
+                continue
+            offset = (offset + 255) // 256 * 256
+            packed.append((name, shape, kind, offset, size))
+            offset += size
+        total = (offset + 511) // 512 * 512
+        entries = packed
+        plan = ExpertBufferPlan(
+            0, plan.packed_and_stats_bytes, plan.code_bytes, 0,
+            total - plan.packed_and_stats_bytes - plan.code_bytes, total,
+            plan.host_staging_bytes,
+        )
+    return plan, entries
+
+
+def plan_grouped_expert_buffer(reader, *, dtype, group_width, packed_only=False):
+    """Plan the one arena and its reusable host staging before reading expert data."""
+    plan, _ = _group_buffer_layout(reader, dtype, "sync", group_width, packed_only)
+    return ExpertBufferPlan(
+        plan.dense_bytes * group_width, plan.packed_and_stats_bytes * group_width,
+        plan.code_bytes * group_width, plan.scratch_bytes * group_width,
+        plan.padding_bytes * group_width, plan.weight_bytes * group_width, plan.host_staging_bytes,
+    )
+
+
 def expert_allocation_budget(plan: ExpertBufferPlan, *, device: str) -> int:
     """Include an explicit CUDA allocator allowance above logical tensor storage.
 
@@ -287,6 +325,13 @@ def expert_allocation_budget(plan: ExpertBufferPlan, *, device: str) -> int:
     reserve, not an assumption that every allocator configuration fits it.
     """
     return plan.weight_bytes + (32 * 2**20 if str(device).startswith("cuda") else 0)
+
+
+def _check_prefetch_staging(staging: int, prefetch: bool, *, field: str = "prefetch") -> None:
+    if type(staging) is not int or staging not in (1, 2):
+        raise ValueError(f"{field}_staging must be 1 or 2")
+    if staging == 2 and not prefetch:
+        raise ValueError(f"{field}_staging=2 needs {field}=True")
 
 
 class ExpertBufferPool:
@@ -323,11 +368,15 @@ class ExpertBufferPool:
         transfer: str = "sync",
         host_cache_bytes: int = 0,
         prefetch: bool = False,
+        prefetch_staging: int = 1,
+        group_width: int = 1,
+        packed_only: bool = False,
     ) -> None:
-        """``prefetch`` (off by default) adds a second host staging buffer and one worker
-        thread. ``prefetch(reader, expert)`` then reads the named expert in the background
-        while the current one computes; a ``lease`` for that expert uses the bytes, any other
-        lease discards them and reads synchronously. One read is in flight at a time.
+        """``prefetch`` (off by default) reads hinted experts on one worker thread.
+        ``prefetch_staging`` sets the number of aligned host slots to 1 (default) or 2.
+        With one slot, a lease miss discards the pending read. With two, a miss waits
+        for the pending reads and keeps them for later leases. Each slot is reused
+        after its bytes have been copied out or its completed read has been discarded.
 
         ``transfer="packed"`` (CUDA, NF4 in both matrices) stages each expert's stored
         components in one pinned block and copies it to the arena once instead of once per
@@ -357,7 +406,28 @@ class ExpertBufferPool:
             raise ValueError("host_cache_bytes needs transfer='packed'")
         if type(prefetch) is not bool:
             raise ValueError("prefetch must be a bool")
-        self.plan, layout = _buffer_layout(reader, dtype, transfer)
+        _check_prefetch_staging(prefetch_staging, prefetch)
+        if prefetch_staging == 2:
+            if group_width != 1:
+                raise ValueError(
+                    "prefetch_staging=2 cannot be combined with group_width other than 1"
+                )
+            if packed_only:
+                raise ValueError("prefetch_staging=2 cannot be combined with packed_only=True")
+        if (group_width != 1 or packed_only) and (
+            transfer != "sync" or host_cache_bytes or prefetch
+        ):
+            raise ValueError("training.stream_experts needs synchronous expert transfer")
+        slot, layout = _group_buffer_layout(reader, dtype, transfer, group_width, packed_only)
+        self.plan = (
+            slot if group_width == 1 else plan_grouped_expert_buffer(
+                reader, dtype=dtype, group_width=group_width, packed_only=packed_only,
+            )
+        )
+        if prefetch:
+            self.plan = replace(
+                self.plan, host_staging_bytes=self.plan.host_staging_bytes * (1 + prefetch_staging),
+            )
         if self.plan.weight_bytes > weight_budget_bytes:
             raise ValueError(
                 f"expert slot needs {self.plan.weight_bytes} bytes; budget is {weight_budget_bytes}"
@@ -370,6 +440,12 @@ class ExpertBufferPool:
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
         self.dtype = dtype
+        self.group_width = group_width
+        self.groups_loaded = 0
+        self.group_compute: Any = None
+        self.packed_only = packed_only
+        self._lease_token = None
+        self._slots: list[dict] = []
         self.transfer = transfer
         self.weight_budget_bytes = weight_budget_bytes
         self._shapes = dict(reader.shapes)
@@ -406,10 +482,12 @@ class ExpertBufferPool:
         #: Prefetch state. ``prefetch_enabled`` may be switched at run time; it has an effect
         #: only on a pool built with ``prefetch=True`` (the staging and the worker exist).
         self.prefetch_enabled = prefetch
-        self._prefetch_staging_owner = self._prefetch_staging = None
+        self.prefetch_staging = prefetch_staging
+        self._prefetch_buffers: list[tuple[Any, Any]] = []
         self._prefetch_executor: Any = None
         self._prefetch_lock = threading.Lock()
-        self._pending: Optional[Tuple[Any, int, Any]] = None
+        # In insertion order, keyed by the staging slot occupied by the read.
+        self._pending: dict[int, tuple[ExpertShardReader, int, Any]] = {}
         self.prefetch_hits = 0
         self.prefetch_discards = 0
         #: Stored bytes the latest lease took from its reader (0 for a host-cache hit).
@@ -429,15 +507,20 @@ class ExpertBufferPool:
         before = torch.cuda.memory_allocated(self.device) if self.device.type == "cuda" else 0
         try:
             self._arena = torch.empty(self.plan.weight_bytes, dtype=torch.uint8, device=self.device)
-            for name, shape, kind, offset, size in layout:
-                self._buffers[name] = self._arena[offset : offset + size].view(kind).view(shape)
-            for name, value in tables.items():
-                self._buffers[name].copy_(value, non_blocking=False)
+            for index in range(group_width):
+                start = index * slot.weight_bytes
+                buffers = {}
+                for name, shape, kind, offset, size in layout:
+                    buffers[name] = self._arena[start + offset:start + offset + size].view(
+                        kind
+                    ).view(shape)
+                for name, value in tables.items():
+                    buffers[name].copy_(value, non_blocking=False)
+                self._slots.append(buffers)
+            self._buffers = self._slots[0]
             self._staging_owner, self._staging = aligned_staging(reader.max_span)
-            if prefetch:
-                self._prefetch_staging_owner, self._prefetch_staging = aligned_staging(
-                    reader.max_span
-                )
+            for _ in range(prefetch_staging if prefetch else 0):
+                self._prefetch_buffers.append(aligned_staging(reader.max_span))
             if transfer == "packed":
                 self._pinned = torch.empty(self._packed_bytes, dtype=torch.uint8, pin_memory=True)
             self._synchronize()
@@ -453,8 +536,9 @@ class ExpertBufferPool:
                 )
         except BaseException:
             self._buffers.clear()
+            self._slots.clear()
             self._arena = self._staging_owner = self._staging = self._pinned = None
-            self._prefetch_staging_owner = self._prefetch_staging = None
+            self._prefetch_buffers.clear()
             self._closed = True
             raise
 
@@ -520,6 +604,7 @@ class ExpertBufferPool:
         *,
         phase: Optional[str] = None,
         layer_idx: Optional[int] = None,
+        restore: bool = True,
     ) -> None:
         from soup_cli.utils.expert_shard import expert_key
         from soup_cli.utils.layer_stream_runtime import quant_sidecar_keys
@@ -530,16 +615,17 @@ class ExpertBufferPool:
             if self.transfer == "packed":
                 self._load_packed(reader, expert)
             else:
-                host = self._read_host(reader, expert)
-                for part in EXPERT_PARTS:
-                    key = expert_key(expert, part)
-                    spec = self._specs.get(part)
-                    if spec is None:
-                        self._buffers[part].copy_(host[key], non_blocking=False)
-                        continue
-                    for idx, name in enumerate(quant_sidecar_keys(key, spec)):
-                        self._buffers[f"{part}:{idx}"].copy_(host[name], non_blocking=False)
-                    self._dequantize(part, spec)
+                with self._read_host(reader, expert) as host:
+                    for part in EXPERT_PARTS:
+                        key = expert_key(expert, part)
+                        spec = self._specs.get(part)
+                        if spec is None:
+                            self._buffers[part].copy_(host[key], non_blocking=False)
+                            continue
+                        for idx, name in enumerate(quant_sidecar_keys(key, spec)):
+                            self._buffers[f"{part}:{idx}"].copy_(host[name], non_blocking=False)
+                        if restore and not self.packed_only:
+                            self._dequantize(part, spec)
             self.fetches += 1
             fetch_succeeded = True
         finally:
@@ -567,15 +653,15 @@ class ExpertBufferPool:
         if block is not None:
             region.copy_(block)
         else:
-            host = self._read_host(reader, expert)
-            stored = {}
-            for part in EXPERT_PARTS:
-                names = quant_sidecar_keys(expert_key(expert, part), self._specs[part])
-                for idx, name in enumerate(names):
-                    stored[f"{part}:{idx}"] = host[name]
-            pack_into(region, self._packed_rows, stored)
-            if self._host_cache is not None:
-                self._host_cache.put(key, region)
+            with self._read_host(reader, expert) as host:
+                stored = {}
+                for part in EXPERT_PARTS:
+                    names = quant_sidecar_keys(expert_key(expert, part), self._specs[part])
+                    for idx, name in enumerate(names):
+                        stored[f"{part}:{idx}"] = host[name]
+                pack_into(region, self._packed_rows, stored)
+                if self._host_cache is not None:
+                    self._host_cache.put(key, region)
         # One copy for every stored component; the arena's dequantised part is rebuilt below.
         self._arena[: self._packed_bytes].copy_(region, non_blocking=True)
         self._mark_staging_busy()
@@ -589,73 +675,85 @@ class ExpertBufferPool:
             self._host_key(reader, expert)
         )
 
-    def _read_background(self, reader: ExpertShardReader, expert: int) -> Tuple[Any, int]:
+    def _read_background(
+        self, reader: ExpertShardReader, expert: int, staging: Any,
+    ) -> Tuple[Any, int]:
         before = reader.bytes_read
-        host = reader.read_host(expert, self._prefetch_staging)
+        host = reader.read_host(expert, staging)
         return host, reader.bytes_read - before
 
+    @staticmethod
+    def _wait_prefetch(future: Any) -> None:
+        from concurrent.futures import wait
+
+        # Observe completion without surfacing a read error for an unrelated expert.
+        wait((future,))
+
     def _discard_pending(self) -> None:
-        """Wait for the read in flight (it owns the reader and the staging) and drop it."""
-        with self._prefetch_lock:
-            pending, self._pending = self._pending, None
-        if pending is not None:
-            self.prefetch_discards += 1
-            try:
-                pending[2].result()
-            except BaseException:  # noqa: BLE001 - nobody asked for these bytes
-                pass
+        """Drain every read and release its slot with the prefetch lock held."""
+        for _, _, future in self._pending.values():
+            self._wait_prefetch(future)
+        self.prefetch_discards += len(self._pending)
+        self._pending.clear()
 
     def prefetch(self, reader: ExpertShardReader, expert: int) -> None:
         """Start reading ``expert`` in the background; a hint, never required.
 
-        Does nothing when prefetch is off, the pool is closed, the expert is already in the
-        host cache, or the same read is already pending. A pending read of another expert is
-        waited for and dropped first, so at most one read is ever in flight.
+        Skip duplicates and cached experts. If all staging slots are occupied, wait
+        for the oldest read and discard it to make room. One worker serializes reads.
         """
-        if (
-            not self.prefetch_enabled
-            or self._prefetch_staging is None
-            or self._closed
-            or expert is None
-            or self._cached(reader, expert)
-        ):
+        if not self.prefetch_enabled or expert is None:
             return
         with self._prefetch_lock:
-            pending = self._pending
-            if pending is not None and pending[0] is reader and pending[1] == expert:
+            if self._closed or not self._prefetch_buffers or self._cached(reader, expert):
                 return
-        self._discard_pending()
-        if self._prefetch_executor is None:
-            from concurrent.futures import ThreadPoolExecutor
-
-            self._prefetch_executor = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="expert-prefetch"
+            if any(r is reader and e == expert for r, e, _ in self._pending.values()):
+                return
+            slot = next(
+                (i for i in range(len(self._prefetch_buffers)) if i not in self._pending), None,
             )
-        future = self._prefetch_executor.submit(self._read_background, reader, expert)
-        with self._prefetch_lock:
-            self._pending = (reader, expert, future)
+            if slot is None:
+                slot = next(iter(self._pending))
+                self._wait_prefetch(self._pending[slot][2])
+                del self._pending[slot]
+                self.prefetch_discards += 1
+            if self._prefetch_executor is None:
+                from concurrent.futures import ThreadPoolExecutor
 
-    def _read_host(self, reader: ExpertShardReader, expert: int) -> Dict[str, Any]:
-        """The expert's stored tensors on the host: the prefetched bytes, or a direct read.
+                self._prefetch_executor = ThreadPoolExecutor(
+                    max_workers=1, thread_name_prefix="expert-prefetch"
+                )
+            future = self._prefetch_executor.submit(
+                self._read_background, reader, expert, self._prefetch_buffers[slot][1],
+            )
+            self._pending[slot] = reader, expert, future
 
-        The views stay valid until the next read into the same staging. Both callers copy
-        them out before the lease yields, which is also before the next hint can be given.
-        ``last_lease_bytes`` is set to what the reader read for this lease.
-        """
+    @contextmanager
+    def _read_host(self, reader: ExpertShardReader, expert: int) -> Iterator[Dict[str, Any]]:
+        """Keep the host views valid until the caller has copied out their bytes."""
         with self._prefetch_lock:
-            pending, self._pending = self._pending, None
-        if pending is not None:
-            if pending[0] is reader and pending[1] == expert:
-                host, nbytes = pending[2].result()  # raises the background read's error here
+            slot = next(
+                (i for i, (r, e, _) in self._pending.items() if r is reader and e == expert), None,
+            )
+            if slot is not None:
+                _, _, future = self._pending[slot]
+                try:
+                    host, self.last_lease_bytes = future.result()
+                finally:
+                    if future.done():
+                        del self._pending[slot]
                 self.prefetch_hits += 1
-                self.last_lease_bytes = nbytes
-                return host
-            self._pending = pending
-            self._discard_pending()
-        before = reader.bytes_read
-        host = reader.read_host(expert, self._staging)
-        self.last_lease_bytes = reader.bytes_read - before
-        return host
+            else:
+                if self.prefetch_staging == 1:
+                    self._discard_pending()
+                else:
+                    # Wait before using the reader on the caller, preserving both hints.
+                    for _, _, future in self._pending.values():
+                        self._wait_prefetch(future)
+                before = reader.bytes_read
+                host = reader.read_host(expert, self._staging)
+                self.last_lease_bytes = reader.bytes_read - before
+            yield host
 
     def _dequantize(self, part: str, spec: Any) -> None:
         from bitsandbytes.functional import QuantState, dequantize_4bit, dequantize_blockwise
@@ -704,6 +802,48 @@ class ExpertBufferPool:
         layer_idx: Optional[int] = None,
     ) -> Iterator[Tuple[Any, Any]]:
         """Hold one expert until all its computation has finished."""
+        with self._lease_many(reader, (expert,), phase=phase, layer_idx=layer_idx) as pairs:
+            yield pairs[0]
+
+    @contextmanager
+    def lease_group(self, reader, experts, *, phase, layer_idx, read_bytes):
+        """Lease one group in ascending expert order through both projections."""
+        if (
+            not 1 <= len(experts) <= self.group_width
+            or any(type(expert) is not int or not 0 <= expert < reader.count for expert in experts)
+            or list(experts) != sorted(set(experts))
+        ):
+            raise ValueError("group IDs must be unique, ascending and within width/reader")
+        with self._lease_many(
+            reader, experts, phase=phase, layer_idx=layer_idx, read_bytes=read_bytes,
+        ) as pairs:
+            self.groups_loaded += 1
+            yield pairs
+
+    def _packed_pair(self, buffers, lease_token):
+        from soup_cli.utils.expert_group_fused import PackedNF4
+
+        def check_owner():
+            if self._closed or self._lease_token is not lease_token:
+                raise RuntimeError("packed expert lease expired or pool was recycled")
+
+        pairs = []
+        for part in EXPERT_PARTS:
+            spec = self._specs[part]
+            packed = buffers[f"{part}:0"].reshape(-1)
+            packed._soup_stream_owner_check = check_owner
+            pairs.append(PackedNF4(
+                packed, buffers[f"{part}:1"].reshape(-1), buffers["code"], self._shapes[part],
+                blocksize=spec.blocksize,
+                nested_scales=buffers[f"{part}:2"].reshape(-1) if spec.nested else None,
+                nested_code=buffers["nested_code"] if spec.nested else None,
+                offset=buffers[f"{part}:3"].reshape(1) if spec.nested else None,
+                nested_blocksize=spec.nested_blocksize if spec.nested else 256,
+            ))
+        return tuple(pairs)
+
+    @contextmanager
+    def _lease_many(self, reader, experts, *, phase, layer_idx, read_bytes=None):
         if phase is not None and phase not in (
             "init_forward",
             "recompute_forward",
@@ -716,20 +856,55 @@ class ExpertBufferPool:
             raise RuntimeError("expert buffer pool already has an active lease")
         try:
             self.validate_reader(reader)
+            if self.group_compute is not None:
+                self.group_compute.check_reference_policy()
+                reader.validate_identity()
             failed = False
             try:
-                self._load(reader, expert, phase=phase, layer_idx=layer_idx)
-                yield self._buffers[GATE_UP], self._buffers[DOWN]
+                grouped_decode = (
+                    read_bytes is not None and self.device.type == "cuda" and self._specs
+                    and getattr(self.group_compute, "gemm", None) is not None
+                    and not self.packed_only
+                )
+                self._lease_token = object() if self.packed_only else None
+                pairs = []
+                for expert, buffers in zip(experts, self._slots):
+                    self._buffers = buffers
+                    try:
+                        self._load(
+                            reader, expert, phase=phase, layer_idx=layer_idx,
+                            **({"restore": False} if grouped_decode else {}),
+                        )
+                    finally:
+                        if read_bytes is not None:
+                            read_bytes.append(self.last_lease_bytes)
+                    pairs.append(
+                        self._packed_pair(buffers, self._lease_token) if self.packed_only
+                        else (buffers[GATE_UP], buffers[DOWN])
+                    )
+                if grouped_decode:
+                    from soup_cli.utils.expert_group_decode import restore_group
+
+                    restore_group(self._slots[:len(pairs)], self._shapes, self._specs, self.device)
+                yield pairs
             except BaseException:
                 failed = True
-                self._discard_pending()  # the worker may be reading through this handle
-                reader.close()
+                with self._prefetch_lock:
+                    self._discard_pending()  # the worker may be reading through this handle
+                    reader.close()
                 raise
             finally:
-                if failed:
-                    self._synchronize()      # an error keeps the full wait
-                else:
-                    self._lease_end()
+                self._buffers = self._slots[0]
+                self._lease_token = None
+                try:
+                    if failed:
+                        self._synchronize()  # an error keeps the full wait
+                    else:
+                        self._lease_end()
+                except BaseException:
+                    if self.group_compute is not None:
+                        self._closed = True  # completion is unknown, so the arena cannot be reused
+                    raise
         finally:
             self._lock.release()
 
@@ -743,7 +918,7 @@ class ExpertBufferPool:
 
     def stats(self) -> dict:
         return {
-            "slot_count": 1,
+            "slot_count": self.group_width,
             "weight_budget_bytes": self.weight_budget_bytes,
             "plan": asdict(self.plan),
             "cuda_allocation_delta": self.cuda_allocation_delta,
@@ -752,7 +927,9 @@ class ExpertBufferPool:
             "transfer": self.transfer,
             "h2d_copies": self.h2d_copies,
             "prefetch": {
-                "enabled": bool(self.prefetch_enabled and self._prefetch_staging is not None),
+                "enabled": bool(self.prefetch_enabled and self._prefetch_buffers),
+                "staging": self.prefetch_staging,
+                "host_staging_bytes": sum(owner.numel() for owner, _ in self._prefetch_buffers),
                 "hits": self.prefetch_hits,
                 "discards": self.prefetch_discards,
             },
@@ -767,17 +944,23 @@ class ExpertBufferPool:
             raise RuntimeError("cannot close an expert pool with an active lease")
         try:
             try:
-                self._synchronize()
+                try:
+                    self._synchronize()
+                finally:
+                    if self.group_compute is not None:
+                        self.group_compute.close()
             finally:
-                self._discard_pending()
-                if self._prefetch_executor is not None:
-                    self._prefetch_executor.shutdown(wait=True)
-                    self._prefetch_executor = None
-                self._prefetch_staging_owner = self._prefetch_staging = None
+                with self._prefetch_lock:
+                    self._closed = True
+                    self._discard_pending()
+                    if self._prefetch_executor is not None:
+                        self._prefetch_executor.shutdown(wait=True)
+                        self._prefetch_executor = None
+                    self._prefetch_buffers.clear()
                 self._buffers.clear()
+                self._slots.clear()
                 self._arena = self._staging_owner = self._staging = self._pinned = None
                 self._host_cache = None
-                self._closed = True
         finally:
             self._lock.release()
 
@@ -1111,11 +1294,18 @@ def _build_streamed_experts_class():
     import torch.nn as nn
     import torch.nn.functional as functional
 
-    def expert_mlp(hidden: Any, gate_up: Any, down: Any, act_fn: Any) -> Any:
+    def expert_mlp(
+        hidden: Any, gate_up: Any, down: Any, act_fn: Any, linear: Any = functional.linear,
+    ) -> Any:
         # transformers' eager experts body, line for line.
-        gate, up = functional.linear(hidden, gate_up).chunk(2, dim=-1)
+        gate, up = linear(hidden, gate_up).chunk(2, dim=-1)
         current = act_fn(gate) * up
-        return functional.linear(current, down)
+        return linear(current, down)
+
+    def weighted_mlp(
+        hidden: Any, weights: Any, gate_up: Any, down: Any, owner: Any, act_fn: Any,
+    ) -> Any:
+        return owner.scale(expert_mlp(hidden, gate_up, down, act_fn, owner.linear), weights)
 
     def _autocast_state(device_type: str) -> Dict[str, Any]:
         return {
@@ -1123,6 +1313,17 @@ def _build_streamed_experts_class():
             "dtype": torch.get_autocast_dtype(device_type),
             "cache_enabled": torch.is_autocast_cache_enabled(),
         }
+
+    def weighted_expert_vjp(
+        hidden: Any, weights: Any, grad_out: Any, gate_up: Any, down: Any, owner: Any,
+        act_fn: Any, autocast_kwargs: Dict[str, Any], *, need_hidden: bool, need_weights: bool,
+    ) -> Tuple[Any, ...]:
+        local_hidden = hidden.detach().requires_grad_(need_hidden)
+        local_weights = weights.detach().requires_grad_(need_weights)
+        with torch.enable_grad(), torch.autocast(hidden.device.type, **autocast_kwargs):
+            result = weighted_mlp(local_hidden, local_weights, gate_up, down, owner, act_fn)
+        wanted = [tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad]
+        return torch.autograd.grad(result, wanted, grad_out.to(result.dtype))
 
     class _ExpertMLP(torch.autograd.Function):
         @staticmethod
@@ -1203,7 +1404,7 @@ def _build_streamed_experts_class():
 
         @staticmethod
         def forward(
-            ctx: Any, hidden: Any, owner: Any, expert: int, nxt: Any = None, prv: Any = None
+            ctx: Any, hidden: Any, owner: Any, expert: int, nxt: Any, prv: Any, computed: Any,
         ) -> Any:
             ctx.owner = owner
             ctx.act_fn = owner.act_fn
@@ -1212,8 +1413,11 @@ def _build_streamed_experts_class():
             ctx.device_type = hidden.device.type
             ctx.autocast_kwargs = _autocast_state(ctx.device_type)
             ctx.save_for_backward(hidden)
+            if computed is not None:
+                return computed
             with owner.pool.lease(owner.reader, expert) as (gate_up, down):
-                owner.pool.prefetch(owner.reader, nxt)
+                for hint in nxt:
+                    owner.pool.prefetch(owner.reader, hint)
                 return expert_mlp(hidden, gate_up, down, owner.act_fn)
 
         @staticmethod
@@ -1221,11 +1425,17 @@ def _build_streamed_experts_class():
             if torch.is_grad_enabled():
                 raise RuntimeError("expert streaming does not support higher-order gradients")
             if not ctx.needs_input_grad[0]:
-                return None, None, None, None, None
+                return None, None, None, None, None, None
             _validate_training_activation(ctx.act_fn)
             (hidden,) = ctx.saved_tensors
             with ctx.owner.pool.lease(ctx.owner.reader, ctx.expert) as (gate_up, down):
-                ctx.owner.pool.prefetch(ctx.owner.reader, ctx.hint_prev)
+                for hint in ctx.hint_prev:
+                    ctx.owner.pool.prefetch(ctx.owner.reader, hint)
+                if ctx.owner.pool.packed_only:
+                    (grad_hidden, _) = ctx.owner.pool.group_compute.gemm.vjp(
+                        ctx.act_fn, hidden, (gate_up, down), grad_out,
+                    )
+                    return grad_hidden, None, None, None, None, None
                 local = hidden.detach().requires_grad_(True)
                 # Only the recompute replays the forward's autocast state. The VJP itself runs
                 # in the caller's backward state, as eager autograd does, so a backward inside
@@ -1233,7 +1443,7 @@ def _build_streamed_experts_class():
                 with torch.enable_grad(), torch.autocast(ctx.device_type, **ctx.autocast_kwargs):
                     result = expert_mlp(local, gate_up, down, ctx.act_fn)
                 (grad_hidden,) = torch.autograd.grad(result, local, grad_out)
-            return grad_hidden, None, None, None, None
+            return grad_hidden, None, None, None, None, None
 
     class PooledWeightedExpert(torch.autograd.Function):
         """``expert_mlp(hidden) * weights`` as one node over a pool, for two reads.
@@ -1245,28 +1455,41 @@ def _build_streamed_experts_class():
         respect to the hidden slice and the routing weights. First-order only, like
         ``PooledExpert``. The forward's routing decisions reach a recompute through the router
         replay of ``_routing_forward``; a recompute that routed elsewhere would be a bug there.
+        A group can keep its micro-batch GEMM and routing-weight multiply shapes while sharing
+        each expert lease. This node saves its own segment sizes for backward, including when
+        the replay skips computation. Segmented mode uses the direct VJP for those segments.
         """
 
         @staticmethod
-        def forward(ctx, hidden, weights, owner, expert, replay, nxt=None, prv=None):
+        def forward(ctx, hidden, weights, owner, expert, replay, nxt, prv, segments, computed):
             ctx.owner = owner
             ctx.act_fn = owner.act_fn
             ctx.expert = expert
             ctx.hint_prev = prv  # the backward visits experts in the reverse order
             ctx.device_type = hidden.device.type
             ctx.autocast_kwargs = _autocast_state(ctx.device_type)
+            ctx.segments = segments
+            ctx.direct_vjp = segments is not None and owner.expert_gemm == "segmented"
             ctx.save_for_backward(hidden, weights)
             if replay:
                 # The consumers of this product (the cast and index_add_) keep it for its
                 # shape alone, so the backward never reads this zero.
                 return hidden.new_zeros(()).expand_as(hidden)
+            if computed is not None:
+                return owner.scale(computed, weights)
             scope = _active_scope()
             phase = "recompute_forward" if scope is not None and scope.replay else "init_forward"
             with owner.pool.lease(
                 owner.reader, expert, phase=phase, layer_idx=owner.layer_idx
             ) as (gate_up, down):
-                owner.pool.prefetch(owner.reader, nxt)
-                return expert_mlp(hidden, gate_up, down, owner.act_fn) * weights
+                for hint in nxt:
+                    owner.pool.prefetch(owner.reader, hint)
+                if segments is not None and len(segments) > 1:
+                    return torch.cat([
+                        weighted_mlp(rows, routing, gate_up, down, owner, ctx.act_fn)
+                        for rows, routing in zip(hidden.split(segments), weights.split(segments))
+                    ])
+                return weighted_mlp(hidden, weights, gate_up, down, owner, ctx.act_fn)
 
         @staticmethod
         def backward(ctx, grad_out):
@@ -1274,24 +1497,58 @@ def _build_streamed_experts_class():
                 raise RuntimeError("expert streaming does not support higher-order gradients")
             need_hidden, need_weights = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
             if not (need_hidden or need_weights):
-                return None, None, None, None, None, None, None
+                return None, None, None, None, None, None, None, None, None
             _validate_training_activation(ctx.act_fn)
             hidden, weights = ctx.saved_tensors
+
+            def vjp(rows: Any, routing: Any, grad: Any) -> Tuple[Any, ...]:
+                if ctx.direct_vjp:
+                    from soup_cli.utils.direct_expert_backward import expert_vjp
+
+                    autocast = ctx.autocast_kwargs
+                    with torch.autocast(ctx.device_type, enabled=False):
+                        pair = expert_vjp(
+                            rows, routing, gate_up, down, grad,
+                            need_hidden=need_hidden, need_weights=need_weights,
+                            autocast_dtype=autocast["dtype"] if autocast["enabled"] else None,
+                        )
+                    return tuple(value for value in pair if value is not None)
+                if ctx.owner.pool.packed_only:
+                    packed = ctx.owner.pool.group_compute.gemm
+                    pair = packed.vjp(
+                        ctx.act_fn, rows, (gate_up, down), grad, routing,
+                        need_hidden=need_hidden, need_routing=need_weights,
+                    )
+                    return tuple(value for value in pair if value is not None)
+                return weighted_expert_vjp(
+                    rows, routing, grad, gate_up, down, ctx.owner, ctx.act_fn,
+                    ctx.autocast_kwargs,
+                    need_hidden=need_hidden, need_weights=need_weights,
+                )
+
             with ctx.owner.pool.lease(
                 ctx.owner.reader, ctx.expert, phase="backward_dX", layer_idx=ctx.owner.layer_idx
             ) as (gate_up, down):
-                ctx.owner.pool.prefetch(ctx.owner.reader, ctx.hint_prev)
-                local_hidden = hidden.detach().requires_grad_(need_hidden)
-                local_weights = weights.detach().requires_grad_(need_weights)
-                with torch.enable_grad(), torch.autocast(ctx.device_type, **ctx.autocast_kwargs):
-                    result = expert_mlp(local_hidden, gate_up, down, ctx.act_fn) * local_weights
-                wanted = [
-                    tensor for tensor in (local_hidden, local_weights) if tensor.requires_grad
-                ]
-                grads = list(torch.autograd.grad(result, wanted, grad_out))
-            grad_hidden = grads.pop(0) if need_hidden else None
-            grad_weights = grads.pop(0) if need_weights else None
-            return grad_hidden, grad_weights, None, None, None, None, None
+                for hint in ctx.hint_prev:
+                    ctx.owner.pool.prefetch(ctx.owner.reader, hint)
+                if ctx.segments is None or len(ctx.segments) == 1:
+                    grads = vjp(hidden, weights, grad_out)
+                else:
+                    segment_grads = [
+                        vjp(rows, routing, grad)
+                        for rows, routing, grad in zip(
+                            hidden.split(ctx.segments),
+                            weights.split(ctx.segments),
+                            grad_out.split(ctx.segments),
+                        )
+                    ]
+                    grads = tuple(torch.cat(parts) for parts in zip(*segment_grads))
+            grad_hidden = grads[0] if need_hidden else None
+            grad_weights = grads[-1] if need_weights else None
+            return grad_hidden, grad_weights, None, None, None, None, None, None, None
+
+    native_weighted_forward = PooledWeightedExpert.forward
+    native_weighted_backward = PooledWeightedExpert.backward
 
     class StreamedExperts(nn.Module):
         """Drop-in for a transformers experts module; reads each expert on use.
@@ -1315,7 +1572,8 @@ def _build_streamed_experts_class():
         materialize_recompute = False
 
         def __init__(
-            self, reader, source, act_fn, layer_idx, two_reads=False, grouped_expert_routes=False
+            self, reader, source, act_fn, layer_idx, two_reads=False, grouped_expert_routes=False,
+            expert_gemm="native",
         ):
             super().__init__()
             if type(grouped_expert_routes) is not bool:
@@ -1334,6 +1592,24 @@ def _build_streamed_experts_class():
             self.num_experts = reader.count
             self.two_reads = bool(two_reads)
             self.grouped_expert_routes = grouped_expert_routes
+            if expert_gemm == "segmented":
+                if not (self.pool is not None and self.two_reads and grouped_expert_routes):
+                    raise ValueError(
+                        "training.stream_expert_gemm='segmented' requires pooled experts, "
+                        "two_reads=True and grouped_expert_routes=True"
+                    )
+                if self.pool.group_compute is not None:
+                    from soup_cli.utils.expert_training import validate_segmented_group_backend
+
+                    validate_segmented_group_backend(
+                        self.pool.group_compute.options.backend, device=self.pool.device,
+                    )
+            self.expert_gemm = expert_gemm
+            self.linear, self.scale = functional.linear, torch.mul
+            if expert_gemm == "batch_invariant":
+                from soup_cli.utils import invariant_gemm
+
+                self.linear, self.scale = invariant_gemm.linear, invariant_gemm.scale_rows
             #: One row per expert visited by the latest pooled ``forward`` call, bounded by the
             #: expert count; a checkpoint recompute is a forward call and replaces it. Backward
             #: leases add no rows (``pool.fetches`` counts them).
@@ -1365,9 +1641,167 @@ def _build_streamed_experts_class():
             scope = _active_scope() if self.two_reads else None
             return scope is not None and scope.replay and not self.materialize_recompute
 
-        def forward(self, hidden_states, top_k_index, top_k_weights):
+        def validate_decoupled_backward(self) -> None:
+            if getattr(self, "expert_gemm", "native") != "native":
+                raise ValueError("mbr_decoupled_subwindow requires native expert GEMM")
+            if getattr(self.pool, "group_compute", None) is not None:
+                raise ValueError("mbr_decoupled_subwindow does not support grouped expert compute")
+            if PooledWeightedExpert.forward is not native_weighted_forward:
+                raise ValueError(
+                    "mbr_decoupled_subwindow requires the native pooled expert forward"
+                )
+            if PooledWeightedExpert.backward is not native_weighted_backward:
+                raise ValueError(
+                    "mbr_decoupled_subwindow requires the native pooled expert backward"
+                )
+
+        def backward_from_inputs(
+            self, hidden: Any, ids: Any, weights: Any, grad_output: Any, *,
+            group_sizes: Sequence[int], autocast_kwargs: Dict[str, Any],
+        ) -> Tuple[Any, Any, int]:
+            """Differentiate detached routed inputs with one lease per hit expert.
+
+            Reuse the pooled expert node's VJP on one micro-batch segment at a time.
+            Reverse expert order matches the normal autograd accumulation order.
+            """
+            self.validate_decoupled_backward()
+            if self.pool is None or not self.two_reads:
+                raise ValueError("decoupled expert backward requires a two-read expert buffer pool")
+            if any(tensor.requires_grad for tensor in (hidden, weights, grad_output)):
+                raise ValueError("decoupled expert backward requires detached inputs")
+            if grad_output.shape != hidden.shape:
+                raise ValueError("expert backward grad_output shape must match hidden states")
+            if not group_sizes or sum(group_sizes) != len(hidden) or min(group_sizes) < 0:
+                raise ValueError("expert backward group sizes must cover the hidden states")
+            if not self._forward_lock.acquire(blocking=False):
+                raise RuntimeError("expert forward is already active")
+            try:
+                self._validate_pooled_routing(hidden, ids, weights, differentiable=True)
+                expert_mask = functional.one_hot(ids, num_classes=self.num_experts).permute(2, 1, 0)
+                routes = list(self._routes(expert_mask))
+                del expert_mask
+                boundaries = (
+                    ids.new_tensor(group_sizes).cumsum(0)[:-1] if len(group_sizes) > 1 else None
+                )
+                grad_hidden = torch.zeros_like(hidden)
+                grad_weights = torch.zeros_like(weights)
+                with torch.no_grad(), torch.autocast(hidden.device.type, enabled=False):
+                    for expert, slots, tokens in reversed(routes):
+                        tokens, slots, segments = self._segment_route(
+                            tokens, slots, boundaries, group_sizes
+                        )
+                        sizes = segments if segments is not None else [tokens.numel()]
+                        with self.pool.lease(
+                            self.reader, expert, phase="backward_dX", layer_idx=self.layer_idx
+                        ) as (gate_up, down):
+                            for rows, positions in zip(tokens.split(sizes), slots.split(sizes)):
+                                d_hidden, d_weights = weighted_expert_vjp(
+                                    hidden[rows], weights[rows, positions, None], grad_output[rows],
+                                    gate_up, down, self, self.act_fn, autocast_kwargs,
+                                    need_hidden=True, need_weights=True,
+                                )
+                                grad_hidden.index_add_(0, rows, d_hidden)
+                                grad_weights[rows, positions] = d_weights.squeeze(-1)
+                return grad_hidden, grad_weights, len(routes)
+            finally:
+                self._forward_lock.release()
+
+        def _segment_route(self, token_idx, top_k_pos, boundaries, group_sizes):
+            if boundaries is not None:
+                # Preserve top-k/row order inside each micro-batch segment.
+                batch = torch.bucketize(token_idx.contiguous(), boundaries, right=True)
+                counts = torch.bincount(batch, minlength=len(group_sizes)).tolist()
+                segments = tuple(count for count in counts if count)
+                if len(segments) > 1:
+                    order = batch.argsort(stable=True)
+                    return token_idx[order], top_k_pos[order], segments
+            if group_sizes is not None and self.expert_gemm == "segmented":
+                # An expert reached by only one micro-batch still uses the direct VJP.
+                return token_idx, top_k_pos, (token_idx.numel(),)
+            return token_idx, top_k_pos, None
+
+        def _forward_grouped(self, hidden, route_weights, output, routes, boundaries, sizes):
+            compute = self.pool.group_compute
+            if compute.gemm is not None:
+                if hidden.dtype != torch.bfloat16 or (
+                    torch.is_autocast_enabled("cuda")
+                    and torch.get_autocast_dtype("cuda") != torch.bfloat16
+                ):
+                    raise ValueError("training.stream_experts requires CUDA BF16 activations")
+            visit = []
+            for expert, position, tokens in routes:
+                tokens, position, segments = self._segment_route(
+                    tokens, position, boundaries, sizes,
+                )
+                visit.append((expert, position, tokens, segments))
+
+            # Check the actual largest bucket across the entire layer before leasing any weights.
+            buckets = []
+            for start in range(0, len(visit), compute.width):
+                group = visit[start:start + compute.width]
+                counts = [segments or [tokens.numel()] for _, _, tokens, segments in group]
+                calls = list(zip_longest(*counts, fillvalue=0))
+                for rows in calls:
+                    compute.check_call(rows)
+                buckets.append((group, calls))
+
+            scope = _active_scope()
+            phase = "recompute_forward" if scope is not None and scope.replay else "init_forward"
+            for group, calls in buckets:
+                rows = [
+                    {
+                        "layer": self.layer_idx, "expert": expert, "token_routes": tokens.numel(),
+                        "logical_bytes_read": 0, "status": "loading",
+                    }
+                    for expert, _, tokens, _ in group
+                ]
+                self.last_trace.extend(rows)
+                experts = [expert for expert, _, _, _ in group]
+                read_bytes = []
+                try:
+                    with self.pool.lease_group(
+                        self.reader, experts, phase=phase, layer_idx=self.layer_idx,
+                        read_bytes=read_bytes,
+                    ) as pairs, torch.no_grad():
+                        indices = [tokens.split(segments or [tokens.numel()])
+                                   for _, _, tokens, segments in group]
+                        results = [[] for _ in group]
+                        for call, counts in enumerate(calls):
+                            active = [index for index, count in enumerate(counts) if count]
+                            computed = compute.forward(
+                                [hidden[indices[index][call]] for index in active],
+                                [pairs[index] for index in active], self.act_fn,
+                            )
+                            for index, value in zip(active, computed):
+                                results[index].append(value)
+                except BaseException:
+                    for row in rows:
+                        row["status"] = "error"
+                    raise
+                finally:
+                    for row, count in zip(rows, read_bytes):
+                        row["logical_bytes_read"] = count
+                # Build the same autograd nodes in the same expert order as the single-slot path.
+                # Only the gathered inputs are saved by these nodes, never an arena view.
+                for (expert, position, tokens, segments), parts, row in zip(group, results, rows):
+                    state, weights = self._gather(hidden, route_weights, tokens, position)
+                    computed = parts[0] if len(parts) == 1 else torch.cat(parts)
+                    if self.two_reads:
+                        current = PooledWeightedExpert.apply(
+                            state, weights, self, expert, False, (), (), segments, computed,
+                        )
+                    else:
+                        current = PooledExpert.apply(state, self, expert, (), (), computed)
+                        current = current * weights
+                    row["status"] = "ok"
+                    output.index_add_(0, tokens, current.to(output.dtype))
+            return output
+
+        def forward(self, hidden_states, top_k_index, top_k_weights, *, group_sizes=None):
             if self.pool is not None:
-                return self._forward_pooled(hidden_states, top_k_index, top_k_weights)
+                return self._forward_pooled(
+                    hidden_states, top_k_index, top_k_weights, group_sizes
+                )
             final_hidden_states = torch.zeros_like(hidden_states)
             with torch.no_grad():
                 expert_mask = functional.one_hot(top_k_index, num_classes=self.num_experts)
@@ -1385,38 +1819,71 @@ def _build_streamed_experts_class():
                 final_hidden_states.index_add_(0, token_idx, current.to(final_hidden_states.dtype))
             return final_hidden_states
 
-        def _forward_pooled(self, hidden_states, top_k_index, top_k_weights):
+        def _validate_pooled_routing(
+            self, hidden_states: Any, top_k_index: Any, top_k_weights: Any, *,
+            differentiable: bool,
+        ) -> None:
+            self.pool.validate_reader(self.reader)
+            _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
+            if differentiable:
+                _validate_training_activation(self.act_fn)
+            if top_k_index.shape[1] > self.num_experts:
+                raise ValueError("routing top-k exceeds the expert count")
+            if top_k_index.numel() and (
+                top_k_index.min().item() < 0 or top_k_index.max().item() >= self.num_experts
+            ):
+                raise ValueError("routing contains an expert outside the reader")
+
+        def _forward_pooled(self, hidden_states, top_k_index, top_k_weights, group_sizes):
             if not self._forward_lock.acquire(blocking=False):
                 raise RuntimeError("expert forward is already active")
             try:
                 self.last_trace = []
-                self.pool.validate_reader(self.reader)
-                _validate_routing(hidden_states, top_k_index, top_k_weights, self.pool)
                 differentiable = torch.is_grad_enabled() and (
                     hidden_states.requires_grad or top_k_weights.requires_grad
                 )
-                if differentiable:
-                    _validate_training_activation(self.act_fn)
-                if top_k_index.shape[1] > self.num_experts:
-                    raise ValueError("routing top-k exceeds the expert count")
-                if top_k_index.numel() and (
-                    top_k_index.min().item() < 0 or top_k_index.max().item() >= self.num_experts
-                ):
-                    raise ValueError("routing contains an expert outside the reader")
+                self._validate_pooled_routing(
+                    hidden_states, top_k_index, top_k_weights, differentiable=differentiable
+                )
+                if group_sizes is not None:
+                    rows = hidden_states.shape[0]
+                    if not isinstance(group_sizes, Sequence) or not group_sizes or any(
+                        type(size) is not int or size <= 0 for size in group_sizes
+                    ) or sum(group_sizes) != rows:
+                        raise ValueError(
+                            f"group_sizes must be positive integers covering all {rows} rows"
+                        )
+                compute = self.pool.group_compute
+                replay = self._replaying()
+                if compute is not None and not replay:
+                    compute.check_act_fn(self.act_fn)
+                    compute.check_activations(
+                        tokens=hidden_states.shape[0], top_k=top_k_index.shape[1],
+                        experts=self.num_experts,
+                    )
                 final_hidden_states = torch.zeros_like(hidden_states)
                 expert_mask = functional.one_hot(top_k_index, num_classes=self.num_experts)
                 expert_mask = expert_mask.permute(2, 1, 0)
                 routes = self._routes(expert_mask)
-                replay = self._replaying()
-                # A hint names the next expert of this visit order (and the previous one for the
-                # backward). Hints never cross a layer: the next layer's routes are unknown.
+                boundaries = None
+                if group_sizes is not None and len(group_sizes) > 1:
+                    boundaries = top_k_index.new_tensor(group_sizes).cumsum(0)[:-1]
+                if compute is not None and not replay:
+                    return self._forward_grouped(
+                        hidden_states, top_k_weights, final_hidden_states, routes,
+                        boundaries, group_sizes,
+                    )
+                # Look ahead in this layer's visit order only. Backward walks it in reverse.
                 hinting = bool(self.pool.prefetch_enabled)
-                visit = list(routes) if hinting else None
-                for position, (expert, top_k_pos, token_idx) in enumerate(
-                    visit if hinting else routes
-                ):
-                    nxt = visit[position + 1][0] if hinting and position + 1 < len(visit) else None
-                    prv = visit[position - 1][0] if hinting and position > 0 else None
+                if hinting:
+                    routes = list(routes)
+                    visit = tuple(expert for expert, _, _ in routes)
+                    depth = self.pool.prefetch_staging
+                for position, (expert, top_k_pos, token_idx) in enumerate(routes):
+                    nxt = prv = ()
+                    if hinting:
+                        nxt = visit[position + 1:position + 1 + depth]
+                        prv = visit[max(0, position - depth):position][::-1]
                     row = {
                         "layer": self.layer_idx, "expert": expert,
                         "token_routes": token_idx.numel(),
@@ -1426,15 +1893,21 @@ def _build_streamed_experts_class():
                     before = self.reader.bytes_read
                     fetches = self.pool.fetches
                     try:
+                        token_idx, top_k_pos, segments = self._segment_route(
+                            token_idx, top_k_pos, boundaries, group_sizes,
+                        )
                         current_state, weights = self._gather(
                             hidden_states, top_k_weights, token_idx, top_k_pos
                         )
                         if self.two_reads:
                             current = PooledWeightedExpert.apply(
-                                current_state, weights, self, expert, replay, nxt, prv
+                                current_state, weights, self, expert, replay, nxt, prv, segments,
+                                None,
                             )
                         else:
-                            current = PooledExpert.apply(current_state, self, expert, nxt, prv)
+                            current = PooledExpert.apply(
+                                current_state, self, expert, nxt, prv, None,
+                            )
                             current = current * weights
                         row["status"] = "replay" if replay else "ok"
                     except BaseException:
@@ -1504,6 +1977,7 @@ def install_expert_streaming(
     *,
     two_reads: bool = False,
     grouped_expert_routes: bool = False,
+    expert_gemm: str = "native",
 ) -> int:
     """Replace each MoE layer's experts module with a ``StreamedExperts``.
 
@@ -1518,6 +1992,10 @@ def install_expert_streaming(
     parameters leave the layer and the layer pool never allocates them.
     ``two_reads`` also routes the MoE block's router (``.gate``) through
     :func:`_routing_forward`, whose decisions a two-read recompute replays.
+    ``expert_gemm="batch_invariant"`` selects the fixed-order CUDA matmul and
+    routing-weight reduction for pooled, two-read experts with grouped routes.
+    ``expert_gemm="segmented"`` uses native per-micro-batch projections and a direct VJP
+    for those experts when called with group sizes.
 
     Two-read contract. Each checkpointed layer call keeps its own record, so gradient
     accumulation, several forwards before one backward, ``retain_graph`` backwards, no-grad
@@ -1542,6 +2020,8 @@ def install_expert_streaming(
     """
     import torch.nn as nn
 
+    from soup_cli.utils.invariant_gemm import EXPERT_GEMMS, check_supported
+
     if type(grouped_expert_routes) is not bool:
         raise ValueError("grouped_expert_routes must be a bool")
     if any(
@@ -1550,6 +2030,17 @@ def install_expert_streaming(
     ):
         raise ValueError("expert reader layer index is outside the supplied layers")
     pooled = isinstance(source, ExpertBufferPool)
+    if expert_gemm not in EXPERT_GEMMS:
+        raise ValueError(f"training.stream_expert_gemm must be one of {EXPERT_GEMMS}")
+    if expert_gemm == "batch_invariant":
+        if not (pooled and two_reads and grouped_expert_routes):
+            raise ValueError(
+                "training.stream_expert_gemm='batch_invariant' requires pooled experts, "
+                "two_reads=True and grouped_expert_routes=True"
+            )
+        from soup_cli.utils.layer_stream_runtime import _torch_dtype
+
+        check_supported(source.device, _torch_dtype(source.dtype))
     cls = streamed_experts_class()
     replacements = []
     experts_modules = []
@@ -1622,6 +2113,7 @@ def install_expert_streaming(
             cls(
                 reader, source, module.act_fn, idx,
                 two_reads=two_reads, grouped_expert_routes=grouped_expert_routes,
+                expert_gemm=expert_gemm,
             ),
             router,
         ))

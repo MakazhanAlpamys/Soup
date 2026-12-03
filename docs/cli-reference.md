@@ -670,7 +670,7 @@ Usage: `soup bench infer [OPTIONS] MODEL`
 | `--prompts-file` | text |  |  | Path to custom prompts file (.txt or .jsonl) |
 | `--p50` | flag | off |  | Print p50 (median) per-prompt latency. v0.53.9 #26. |
 | `--p95` | flag | off |  | Print p95 per-prompt latency. v0.53.9 #26. |
-| `--backend` | text | `auto` |  | Inference backend hint: auto (default) \| transformers \| mlx. v0.53.9 #28. |
+| `--backend` | text | `auto` |  | auto (default) \| transformers. soup bench measures the transformers engine; another backend is refused, and an auto-detected one is named and benchmarked as transformers (#1811). |
 | `--cuda-graphs` | flag | off |  | Experimental CUDA graph decode for resident, unquantized Qwen2/Llama models. |
 
 ### `soup bench train`
@@ -1528,7 +1528,7 @@ Usage: `soup data recipe [OPTIONS] PATH`
 
 ### `soup data register`
 
-Register a local dataset by name for use in soup.yaml.
+Record a local dataset under a name in \~/.soup/datasets.json (listed by 'soup data registry'); data.train in soup.yaml takes the file path, not the registered name.
 
 Usage: `soup data register [OPTIONS] [NAME_ARG] [PATH_ARG]`
 
@@ -1616,6 +1616,8 @@ Usage: `soup data split [OPTIONS] PATH`
 | `--stratify` | text |  |  | Field name for stratified splitting (preserves category distribution) |
 | `--stratify-semantic` | flag | off |  | Use semantic clustering (TF-IDF + K-Means) to perform stratified splitting without requiring a category field |
 | `--num-clusters` | integer |  |  | Number of semantic clusters to use for semantic stratified splitting (default: 5) |
+| `--by-time` | text |  |  | Split by this timestamp field: the oldest rows train, the newest rows test. Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or milliseconds; years, compact dates and date-times (20260102, 20260102120000), microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is read as seconds |
+| `--embargo-days` | float |  |  | With --by-time, drop rows closer than this to the first row of the next split |
 
 ### `soup data stats`
 
@@ -2257,7 +2259,7 @@ Usage: `soup eval export-check [OPTIONS]`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `--adapter` | text |  | yes | Path to the LoRA adapter directory used as the reference. Its base model is auto-detected from adapter_config.json unless --base is supplied. |
-| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge'). Standalone GGUF, ONNX, and MLX fused directories are refused with a diagnostic. |
+| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge') or a standalone .gguf file (run through llama-cli). Standalone ONNX and MLX fused directories are refused with a diagnostic. |
 | `--base` | text |  |  | Base model path or HuggingFace Hub id. Auto-detected from adapter_config.json when absent. |
 | `--prompts` | text |  |  | Path to prompts file (JSONL or plain text, one per line). Must be provided: give --prompts to specify representative evaluation prompts. |
 | `--min-agreement` | float, 0.0 to 1.0 | `0.8` |  | Minimum required average character-overlap agreement between the exported model and adapter reference on prompts where the adapter changes behavior. Range \[0.0, 1.0]. Default 0.80. |
@@ -2431,11 +2433,11 @@ Usage: `soup export [OPTIONS]`
 | `--model`, `-m` | text |  | yes | Path to model directory (full model or LoRA adapter) |
 | `--format`, `-f` | text | `gguf` |  | Export format: gguf, onnx, tensorrt, bitnet, tq1_0, torchao, gguf-ud (torchao needs --quant-config) |
 | `--quant`, `-q` | text | `q4_k_m` |  | Quantization type: q4_0, q4_k_m, q5_k_m, q8_0, f16, f32 |
-| `--output`, `-o` | text |  |  | Output file path. Default: &lt;model-name>.&lt;quant>.gguf |
+| `--output`, `-o` | text |  |  | Output path: a file or a directory, depending on --format. GGUF writes a file (default: &lt;model-name>.&lt;quant>.gguf). ONNX and TensorRT write a directory (default: &lt;model-name>\_onnx or &lt;model-name>\_trt, next to the model). |
 | `--base`, `-b` | text |  |  | Base model ID (for LoRA adapters). Auto-detected if not set. |
 | `--llama-cpp` | text |  |  | Path to llama.cpp directory. Auto-detected or cloned to \~/.soup/llama.cpp |
 | `--onnx-task` | text | `text-generation` |  | ONNX export task: text-generation (causal LM) or feature-extraction (embedding) |
-| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. |
+| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. Validation loads the source model on CPU in float32 (about 4 bytes per parameter for weights alone). |
 | `--prompts` | text |  |  | Explicit text/JSONL prompts for --validate-onnx (at most 32). |
 | `--atol` | float |  |  | Absolute logits tolerance for --validate-onnx. Default 1e-4 (FP32 smoke check, not a quality threshold). |
 | `--deploy` | text |  |  | Auto-deploy after export. Currently supported: ollama |
@@ -2836,7 +2838,7 @@ Usage: `soup loop prune [OPTIONS]`
 |---|---|---|---|---|
 | `--yes` | flag | off |  | Delete the listed files; otherwise only show the plan. |
 | `--keep-runs` | integer, at least 1 | `20` |  | Keep at least this many recent loop runs (default: 20). |
-| `--keep-log-lines` | integer, at least 1 | `10000` |  | Keep this many newest lines in each loop JSONL log (default: 10000). |
+| `--keep-log-lines` | integer, at least 1 | `10000` |  | Keep this many newest lines in each loop JSONL log (default: 10000); `versions.jsonl` always retains at least 20 rollback transitions. |
 
 ### `soup loop replay`
 
@@ -3237,7 +3239,7 @@ Usage: `soup quantize [OPTIONS] MODEL_PATH`
 |---|---|---|---|---|
 | `MODEL_PATH` | text |  | yes | Source checkpoint (safetensors directory or single .safetensors). |
 | `--to` | text | `gguf` |  | Target format: gguf \| onnx \| tensorrt. |
-| `--bits` | integer | `4` |  | Quantization bits (1-16; respected by gguf). |
+| `--bits` | integer | `4` |  | Quantization bits (gguf: 4, 5, 8, or 16; 1-16 accepted for onnx/tensorrt). |
 | `--output`, `-o` | text |  |  | Destination directory (default: &lt;model_path>-&lt;to>). |
 
 ## `soup quickstart`
@@ -3384,7 +3386,7 @@ Usage: `soup registry list [OPTIONS]`
 | `--tag`, `-t` | text |  |  | Filter by tag. |
 | `--base`, `-b` | text |  |  | Filter by base model. |
 | `--task` | text |  |  | Filter by training task. |
-| `--limit`, `-l` | integer | `100` |  | Maximum number of entries to show. |
+| `--limit`, `-l` | integer | `100` |  | Maximum number of entries to show (1-1000; out-of-range values are clamped). |
 
 ### `soup registry promote`
 
@@ -3421,7 +3423,7 @@ Usage: `soup registry search [OPTIONS] QUERY`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `QUERY` | text |  | yes | Keyword to search for |
-| `--limit`, `-l` | integer | `50` |  | Maximum number of matching entries to show. |
+| `--limit`, `-l` | integer | `50` |  | Maximum number of matching entries to show (1-500; out-of-range values are clamped). |
 
 ### `soup registry show`
 

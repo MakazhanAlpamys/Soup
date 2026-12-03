@@ -25,6 +25,7 @@ from soup_cli.data.loader import (
     data_config_for_task,
     load_dataset,
     task_preserves_source_columns,
+    validate_mlx_reward_load,
 )
 from soup_cli.monitoring.display import TrainingDisplay
 from soup_cli.trainer.classifier import CLASSIFICATION_TASKS
@@ -40,6 +41,7 @@ from soup_cli.utils.gpu import (
     detect_device,
     get_gpu_info,
 )
+from soup_cli.utils.lora_scaling import lora_scaling_factor
 
 if TYPE_CHECKING:  # pragma: no cover - type hints only, no runtime import
     from soup_cli.config.schema import SoupConfig
@@ -285,6 +287,8 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
     """Why ``flag`` (``--resume`` / ``--hf-resume``) cannot run for ``cfg``, or None."""
     if cfg.task in UNSUPPORTED_RESUME_TASKS:
         return f"{flag} is not supported for task {cfg.task!r}"
+    if cfg.task == "embedding" and cfg.backend == "mlx":
+        return f"{flag} is not supported for task 'embedding' on backend 'mlx'"
     if cfg.task == "sft" and cfg.backend == "mlx" and cfg.training.lora.r == 0:
         from soup_cli.trainer.mlx_full import RESUME_REFUSAL as FULL_RESUME_REFUSAL
 
@@ -293,6 +297,10 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
         # #1976: the native MLX GRPO loop saves the adapter only. The message
         # lives with the trainer (imported lazily: it pulls in mlx-free code only).
         from soup_cli.trainer.mlx_grpo import RESUME_REFUSAL
+
+        return RESUME_REFUSAL.replace("--resume", flag, 1)
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        from soup_cli.trainer.mlx_reward_model import RESUME_REFUSAL
 
         return RESUME_REFUSAL.replace("--resume", flag, 1)
     if cfg.task == "ppo":
@@ -553,6 +561,11 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
     from soup_cli.data.loader import last_load_outcome
 
     outcome = last_load_outcome()
+    try:
+        validate_mlx_reward_load(cfg, outcome)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     fmt = outcome.fmt or cfg.data.format
 
     # kto rows must be {prompt, completion, label}; auto-detection may pick a
@@ -1771,11 +1784,11 @@ def train(
         console.print(f"[red]Invalid distributed launch:[/] {markup_escape(message)}")
         raise typer.Exit(1) from exc
 
-    from soup_cli.utils.terminal import for_terminal
+    from soup_cli.utils.terminal import for_terminal, terminal_text
 
     config_path = Path(config)
     if not config_path.exists():
-        console.print(f"[red]Config not found: {for_terminal(config_path)}[/]")
+        console.print(terminal_text(f"Config not found: {config_path}", "red"))
         console.print("Run [bold]soup init[/] to create one.")
         if receipt is not None:
             receipt.refuse("soup.config.missing")
@@ -1837,7 +1850,7 @@ def train(
     code_revision = capture_code_revision() if not dry_run else CodeRevision()
 
     # Load & validate config
-    console.print(f"[dim]Loading config from {for_terminal(config_path)}...[/]")
+    console.print(terminal_text(f"Loading config from {config_path}...", "dim"))
     try:
         cfg = load_config(
             config_path,
@@ -1853,6 +1866,51 @@ def train(
         if receipt is not None and exc.code == 1:
             receipt.refuse("soup.config.invalid", exc)
         raise
+
+    # Preserve default provenance before runtime overrides assign config values.
+    default_quantization = (
+        cfg.training.quantization if "quantization" not in cfg.training.model_fields_set else None
+    )
+    default_lora_values = {
+        field: getattr(cfg.training.lora, field)
+        for field in ("r", "alpha")
+        if field not in cfg.training.lora.model_fields_set
+    }
+
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        for flag, requested in (
+            ("--resume", resume), ("--hf-resume", hf_resume), ("--push-as", push_as),
+            ("--gate", gate), ("--diagnose-gate", diagnose_gate),
+            ("--capture-activations", capture_activations),
+            ("--capture-prompts", capture_prompts), ("--profile", profile_run),
+            ("--trust-remote-code", trust_remote_code),
+            ("--wandb", wandb), ("--tensorboard", tensorboard), ("--tracker", tracker),
+            ("--deepspeed", deepspeed), ("--fsdp", fsdp), ("--gpus", gpus),
+            ("--cloud", cloud), ("--cloud-submit", cloud_submit),
+        ):
+            if requested:
+                message = _resume_refusal(cfg, flag) if flag in ("--resume", "--hf-resume") else (
+                    f"MLX embedding does not support {flag}. Use the native encode API."
+                )
+                console.print(f"[red]{message}[/]")
+                raise typer.Exit(1)
+
+    # #2003: resume outranks every incompatible language-model operation.
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        for flag, enabled in (("--resume", resume), ("--hf-resume", hf_resume)):
+            if enabled:
+                console.print(_resume_refusal(cfg, flag), markup=False)
+                raise typer.Exit(1)
+        for flag, enabled in (
+            ("--push-as", push_as), ("--gate", gate),
+            ("--diagnose-gate", diagnose_gate), ("--capture-activations", capture_activations),
+        ):
+            if enabled:
+                console.print(
+                    f"MLX reward_model does not support {flag}. Remove {flag}; "
+                    "use load_reward_scorer/score_completions for scoring.", markup=False,
+                )
+                raise typer.Exit(1)
 
     # --- v0.71.36 replay passthrough ---
     try:
@@ -2254,6 +2312,15 @@ def train(
     # --- Resolve resume checkpoint (fail fast before heavy operations) ---
     resume_from = _resolve_resume_or_exit(resume, cfg)
 
+    from soup_cli.utils.training_output import training_output_dir
+
+    run_output_dir = training_output_dir(
+        cfg.output,
+        cfg.experiment_name,
+        backend=cfg.backend,
+        task=cfg.task,
+    )
+
     # --- HF auto-resume: pull latest checkpoint branch into output dir ---
     if hf_resume and push_as and resume_from is None:
         from soup_cli.monitoring.hf_push import prepare_hf_resume
@@ -2272,7 +2339,7 @@ def train(
         else:
             local_ckpt = prepare_hf_resume(
                 repo_id=push_as,
-                output_dir=cfg.output,
+                output_dir=run_output_dir,
                 token=hf_token,
                 endpoint=hf_endpoint,
             )
@@ -2611,10 +2678,30 @@ def train(
         backend_label = "unsloth [green](fast mode)[/]"
 
     quant_label = cfg.training.quantization
+    if quant_label == default_quantization:
+        quant_label += " (default)"
     if cfg.training.quantization_aware == "quest":
         quant_label = "mixed W4/A4+A16 (QuEST fake quant)"
     elif cfg.training.quantization_aware:
         quant_label += " + QAT"
+
+    lora_cfg = cfg.training.lora
+    rank_label = f"r={lora_cfg.r}"
+    alpha_label = f"alpha={lora_cfg.alpha}"
+    if lora_cfg.r == default_lora_values.get("r"):
+        rank_label += " (default)"
+    if lora_cfg.alpha == default_lora_values.get("alpha"):
+        alpha_label += " (default)"
+    lora_label = f"{rank_label}, {alpha_label}"
+    if lora_cfg.r > 0:
+        try:
+            lora_scale = lora_scaling_factor(
+                lora_cfg.r, lora_cfg.alpha, use_rslora=lora_cfg.use_rslora,
+            )
+        except OverflowError:
+            lora_label += ", scale=out of range"
+        else:
+            lora_label += f", scale={lora_scale:.6g}"
 
     # v0.53.2 review-fix: classifier-family tasks train a sequence-classification
     # head, not a causal-LM LoRA — render "head" instead of LoRA r/alpha.
@@ -2625,19 +2712,12 @@ def train(
             f"Head:    [bold]num_labels={cfg.training.num_labels}, "
             f"kind={cfg.training.classifier_kind}[/]"
         )
-        if getattr(cfg.training, "classifier_lora", False) and cfg.training.lora.r > 0:
-            peft_line = (
-                head_line
-                + f"\nLoRA:    [bold]r={cfg.training.lora.r}, "
-                + f"alpha={cfg.training.lora.alpha} (SEQ_CLS)[/]"
-            )
+        if getattr(cfg.training, "classifier_lora", False) and lora_cfg.r > 0:
+            peft_line = f"{head_line}\nLoRA:    [bold]{lora_label} (SEQ_CLS)[/]"
         else:
             peft_line = head_line
     else:
-        peft_line = (
-            f"LoRA:    [bold]r={cfg.training.lora.r}, "
-            f"alpha={cfg.training.lora.alpha}[/]"
-        )
+        peft_line = f"LoRA:    [bold]{lora_label}[/]"
     # #353 review-fix: a wrong seed is invisible, which is how `training.seed`
     # reaching one wrapper out of nineteen survived releases. Report the value
     # the run actually trains at, and say when it is the unset default, so
@@ -3127,7 +3207,7 @@ def train(
             push_private = not push_public
             push_cb = build_push_callback(
                 repo_id=push_as,
-                output_dir=cfg.output,
+                output_dir=run_output_dir,
                 private=push_private,
             )
             hf_trainer = getattr(trainer_wrapper, "trainer", None)
@@ -3163,10 +3243,10 @@ def train(
         if profile_run:
             from soup_cli.utils.profiling import profile_training
 
-            profiler_ctx = profile_training(output_dir=Path(cfg.output), run_id=run_id)
+            profiler_ctx = profile_training(output_dir=Path(run_output_dir), run_id=run_id)
             console.print(
                 "[cyan]--profile:[/] writing torch.profiler trace to "
-                f"{cfg.output}/profiles/{run_id}.trace.json (early-steps window)"
+                f"{run_output_dir}/profiles/{run_id}.trace.json (early-steps window)"
             )
 
         # v0.71.3 #180 — optional codecarbon energy/CO2 measurement around the
@@ -3295,15 +3375,24 @@ def train(
         if cfg.training.relora_steps is not None
         else None
     )
-
     from soup_cli.utils.terminal import for_terminal as _for_terminal
 
-    completion_commands = _completion_commands(
-        result["output_dir"],
-        merge_note,
-        backend_hint=backend_hint,
-        dequantize_hint=dequantize_hint,
-    )
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        completion_commands = (
+            "Python scoring: [bold]soup_cli.utils.mlx_reward.load_reward_scorer[/] "
+            "and [bold]score_completions[/]"
+        )
+    elif cfg.backend == "mlx" and cfg.task == "embedding":
+        completion_commands = (
+            "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)"
+        )
+    else:
+        completion_commands = _completion_commands(
+            result["output_dir"],
+            merge_note,
+            backend_hint=backend_hint,
+            dequantize_hint=dequantize_hint,
+        )
 
     if manual_stop.stopped:
         title = "[bold yellow]Training Stopped — Ctrl+C[/]"
@@ -4046,6 +4135,9 @@ def _live_lr_sweep_from_config(
     # v0.40.1 Part C / G12 — fix broken `load_local` import that previously
     # made the live sweep fail every time. The actual exported symbol
     # is ``load_raw_data`` (path-only loader) — we use that.
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        raise ValueError("MLX embedding does not support --find-lr. Use the native trainer.")
+
     from pathlib import Path as _Path
 
     import torch
