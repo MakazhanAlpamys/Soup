@@ -82,10 +82,21 @@ if mode.get("sleep"):
 
 args = sys.argv[1:]
 prompt = ""
+raw_prompt = None
 for i, a in enumerate(args):
     if a == "-f" and i + 1 < len(args):
         with open(args[i + 1], encoding="utf-8") as fh:
             prompt = fh.read()
+        # b12423 reads the -f file with fgets-style handling that strips
+        # exactly one final LF (common/arg.cpp): the model and the echo see
+        # the prompt without it. The raw file bytes are logged separately so
+        # tests can pin the payload the evaluator wrote.
+        with open(args[i + 1], "rb") as fh:
+            raw_prompt = fh.read().decode("utf-8")
+        with open(__file__ + ".prompt.log", "a", encoding="utf-8", newline="") as fh:
+            fh.write(raw_prompt)
+        if prompt.endswith("\\n"):
+            prompt = prompt[:-1]
 
 forced = mode.get("force")
 if forced == "base":
@@ -140,6 +151,15 @@ def _set_fake_mode(script, mode):
 def _fake_argv_log(script):
     log = script.parent / (script.name + ".argv.log")
     return log.read_text(encoding="utf-8") if log.exists() else ""
+
+
+def _fake_prompt_log(script):
+    """Raw bytes of every prompt file the evaluator wrote, per run."""
+    log = script.parent / (script.name + ".prompt.log")
+    if not log.exists():
+        return ""
+    with open(log, encoding="utf-8", newline="") as fh:
+        return fh.read()
 
 
 def _fake_binary_runnable() -> bool:
@@ -359,6 +379,69 @@ def test_extract_completion_control_char_prompt_matches():
     """A control character in the prompt is stripped from the marker too."""
     stdout = "> ab\ncompletion here\n\n[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
     assert _extract_completion(stdout, "a\x01b") == "completion here\n"
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_prompt_file_carries_transport_lf(tmp_path):
+    """The prompt file holds the prompt plus one transport LF.
+
+    The pinned b12423 binary strips exactly one final LF from a ``-f``
+    file, so the transport LF is consumed by that strip and the model
+    receives every byte of the prompt, trailing newline included. The fake
+    binary logs the raw file payload, so the payload can be pinned
+    directly. The echo check keeps matching the original prompt, which is
+    what makes trailing-LF prompts parse instead of aborting.
+    """
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    for prompt in (
+        "Once upon a time",
+        "Once upon a time\n",
+        "Once upon a time\n\n",
+        "first line\nsecond line\n",
+        "crlf end\r\n",
+        "DELTA with trailing LF\n",
+    ):
+        out = evaluator.generate(prompt, max_new_tokens=8)
+        expected = "adapted output" if "DELTA" in prompt else "base output"
+        assert out.text.strip() == expected, repr(prompt)
+    payload = _fake_prompt_log(script)
+    assert payload == (
+        "Once upon a time\n"
+        "Once upon a time\n\n"
+        "Once upon a time\n\n\n"
+        "first line\nsecond line\n\n"
+        "crlf end\r\n\n"
+        "DELTA with trailing LF\n\n"
+    )
+    # The hostile-prompt controls still hold: the prompt never appears in
+    # argv and every temp file is removed after its run.
+    argv = _fake_argv_log(script)
+    assert "Once upon a time" not in argv
+    for i, token in enumerate(argv.split()):
+        if token == "-f":
+            assert not os.path.exists(argv.split()[i + 1])
+
+
+@needs_fake_llama_cli
+def test_gguf_evaluator_trailing_lf_prompt_parses_echo(tmp_path):
+    """A prompt ending in a newline generates instead of failing the echo.
+
+    The b12423 fake strips the transport LF and echoes the exact prompt,
+    so the echo marker built from the original prompt is found and the
+    completion is parsed. This is the regression for the abort reported in
+    the issue: the run used to exit 0 in llama-cli and then fail Soup's
+    echo search.
+    """
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate("Once upon a time\n", max_new_tokens=8)
+    assert out.text.strip() == "base output"
+    assert out.token_ids == list(out.text.encode("utf-8"))
 
 
 @needs_fake_llama_cli
