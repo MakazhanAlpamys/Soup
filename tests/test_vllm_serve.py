@@ -320,7 +320,8 @@ class TestServeBackendFlag:
             )
 
         assert result.exit_code == 1
-        assert "must match model dtype 'float16'" in result.output
+        output = " ".join(_strip_ansi(result.output).split())
+        assert "must match model dtype 'float16'" in output
         mock_terminal_text.assert_called_once_with(
             "vLLM KV-cache dtype 'bfloat16' must match model dtype 'float16'.",
             "red",
@@ -958,7 +959,12 @@ class TestServeVllmIntegration:
         with (
             patch.dict(
                 "sys.modules",
-                {"transformers": MagicMock(AutoConfig=mock_auto_config)},
+                {
+                    "transformers": MagicMock(AutoConfig=mock_auto_config),
+                    "vllm": MagicMock(
+                        envs=SimpleNamespace(VLLM_USE_MODELSCOPE=False)
+                    ),
+                },
             ),
             patch(
                 "soup_cli.utils.vllm.create_vllm_engine",
@@ -979,9 +985,6 @@ class TestServeVllmIntegration:
                 return_value=base_revision,
             ), patch(
                 "soup_cli.commands.serve._report_serve_base_revision",
-            ), patch(
-                "vllm.envs",
-                SimpleNamespace(VLLM_USE_MODELSCOPE=False),
             ):
                 _serve_vllm(
                     model_path=adapter_path,
