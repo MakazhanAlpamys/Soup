@@ -32,6 +32,7 @@ import typer
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
 from soup_cli.utils.canary_router import CanaryPolicy
 from soup_cli.utils.loop_budget import (
@@ -100,7 +101,7 @@ from soup_cli.utils.loop_state import (
     validate_sft_recipe_value,
     write_state,
 )
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, terminal_text
 
 app = typer.Typer(
     name="loop",
@@ -601,13 +602,15 @@ def init_cmd(
             console.print("[red]--trace-dir must not be empty[/]")
             raise typer.Exit(code=2)
         if os.path.exists(trace_dir) and not os.path.isdir(trace_dir):
-            console.print(f"[red]--trace-dir:[/] {for_terminal(trace_dir)} is not a directory")
+            console.print(Text.assemble(
+                ("--trace-dir:", "red"), " ", terminal_text(trace_dir), " is not a directory",
+            ))
             raise typer.Exit(code=2)
         if not os.path.isdir(trace_dir):
-            console.print(
-                f"[yellow]warning:[/] no conversation logs at {for_terminal(trace_dir)} yet; "
-                "soup serve --trace-log <dir>/<file>.jsonl writes them"
-            )
+            console.print(Text.assemble(
+                ("warning:", "yellow"), " no conversation logs at ", terminal_text(trace_dir),
+                " yet; soup serve --trace-log <dir>/<file>.jsonl writes them",
+            ))
     method = train_method.strip().lower()
     if method not in TRAIN_METHODS:
         console.print(
@@ -637,13 +640,15 @@ def init_cmd(
             what = "not a regular file"
             if os.path.isdir(feedback_log):
                 what = "a directory, not a file"
-            console.print(f"[red]--feedback-log:[/] {for_terminal(feedback_log)} is {what}")
+            console.print(Text.assemble(
+                ("--feedback-log:", "red"), " ", terminal_text(feedback_log), f" is {what}",
+            ))
             raise typer.Exit(code=2)
         if not os.path.exists(feedback_log):
-            console.print(
-                f"[yellow]warning:[/] no feedback log at {for_terminal(feedback_log)} yet; "
-                "the loop reads it once feedback lines are written there"
-            )
+            console.print(Text.assemble(
+                ("warning:", "yellow"), " no feedback log at ", terminal_text(feedback_log),
+                " yet; the loop reads it once feedback lines are written there",
+            ))
     paraphraser_endpoint, paraphraser_model = _paraphraser_from_flags(
         paraphraser_endpoint, paraphraser_model
     )
@@ -737,15 +742,17 @@ def init_cmd(
         if started is not state:
             write_state(started, path)
         _warn_log(log, hint="; soup loop watch tries again")
-    console.print(
-        Panel.fit(
+    summary = Text.assemble(
+        Text.from_markup(
             f"loop state created at [bold]{for_terminal(os.path.relpath(path))}[/]\n"
             f"served_model: [bold]{for_terminal(state.served_model)}[/]\n"
             f"eval_suite:   [bold]{for_terminal(state.eval_suite)}[/]"
             f" (verify: {for_terminal(state.verify or 'eval_gate')})\n"
-            f"baseline:     [bold]{for_terminal(state.baseline)}[/]\n"
-            f"trace_dir:    [bold]{for_terminal(_trace_dir_label(state))}[/]\n"
-            f"feedback_log: [bold]{for_terminal(_feedback_log_label(state))}[/]\n"
+            f"baseline:     [bold]{for_terminal(state.baseline)}[/]\n",
+        ),
+        "trace_dir:    ", terminal_text(_trace_dir_label(state), "bold"),
+        "\nfeedback_log: ", terminal_text(_feedback_log_label(state), "bold"), "\n",
+        Text.from_markup(
             f"train_method: [bold]{for_terminal(state.train_method)}[/]\n"
             f"{_train_method_note(state)}"
             f"{_paraphraser_line(state)}"
@@ -753,9 +760,9 @@ def init_cmd(
             f"canary_on_timeout: [bold]{for_terminal(state.canary_on_timeout)}[/]\n"
             f"base_model:   [bold]{for_terminal(state.base_model or 'unknown')}[/]"
             + (f" (from {for_terminal(base_source)})" if base_source else ""),
-            title="soup loop init",
-        )
+        ),
     )
+    console.print(Panel.fit(summary, title="soup loop init"))
 
 
 @app.command("prune")
