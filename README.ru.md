@@ -61,7 +61,7 @@ soup train
 
 **Дообучите модель 8B на видеокарте ноутбука с 4 GB VRAM.** Потоковая подгрузка слоёв (layer streaming) держит
 замороженную базовую модель вне VRAM и подаёт её на GPU по одному слою декодера за раз. Замеры на
-RTX 3050 Laptop 4 GB: Llama-3.1-8B-Instruct + NF4 показывает **119.6 tok/s при 952 MHz и пик 3.32 GB** — результат
+RTX 3050 Laptop 4 GB: Llama-3.1-8B-Instruct + NF4 показывает **119.6 tok/s при 952 MHz и пик 3.32 GB** (до исправления) — результат
 побитово совпадает с обычным запуском, при котором модель целиком находится в видеопамяти, и независимо
 воспроизведён на H100: 113.00 tok/s при тех же 3.32 GB.
 (Обе цифры измерены на v0.72.2, до исправления корректности в v0.73.0, которое стоило
@@ -70,7 +70,7 @@ RTX 3050 Laptop 4 GB: Llama-3.1-8B-Instruct + NF4 показывает **119.6 t
 той же сессии, то есть примерно на 14% медленнее на единицу частоты: прирост 1.74x объясняется
 частотой, а не ускорением; потоковая подгрузка крупных слоёв также
 изменила профиль памяти между двумя замерами, поэтому даже эти доли нельзя сравнивать напрямую
-([протокол измерения](benchmarks/gate-v0.72.2-nf4.md)). Функция включается
+— [протокол измерения](benchmarks/gate-v0.72.2-nf4.md).) Функция включается
 явно (`stream_layers: true`) и пока остаётся в статусе BETA —
 [как это работает](docs/performance-and-quantization.md#layer-streaming-beta-v0720-nf4-v0722-disk--wider-archs-v0723-preference-losses-v0724) ·
 [все замеры](benchmarks/) · [статья](https://doi.org/10.5281/zenodo.21771064) ·
@@ -94,8 +94,8 @@ RTX 3050 Laptop 4 GB: Llama-3.1-8B-Instruct + NF4 показывает **119.6 t
 
 ## Что нового
 
-**v0.78.0 — срез `main` после v0.77.2: 271 pull request, 218 из них от 48 человек вне круга
-мейнтейнера.** Он добавляет возможности и несколько правил, которые отклоняют ввод, принимавшийся в
+**v0.78.0 — срез `main` после v0.77.2: 271 pull request, 218 из них от 48 внешних
+контрибьюторов.** Он добавляет возможности и несколько правил, которые отклоняют ввод, принимавшийся в
 v0.77.2, поэтому прочитайте
 [примечания к выпуску v0.78.0](https://github.com/MakazhanAlpamys/Soup/releases/tag/v0.78.0) перед
 обновлением конфигурации или скрипта. При переходе с 0.76.x сначала выполните
@@ -116,9 +116,9 @@ v0.77.2, поэтому прочитайте
   кэши предобработки, расширение словаря, расширение RoPE и плотное SFT для Llama.
 - **Layer streaming умеет больше.** Режим вывода только с прямым проходом, импорт предквантованного
   NF4, а BCO, IPO и `task: preference` с одной функцией потерь обучаются на потоковой базе.
-- **Оценки VRAM, подходящие для коротких строк.** Запуск SFT с дополнением оценивается по самой
+- **Оценки VRAM, подходящие для коротких строк.** Запуск SFT с дополнением (padded) оценивается по самой
   длинной строке, учитываются 8-битный чекпойнтинг, рабочие области cuBLAS и учитель дистилляции, а
-  предварительная проверка объясняет, почему соответствие не проверяется.
+  предварительная проверка объясняет, почему не проверяется, помещается ли запуск в VRAM.
 - **8 новых рецептов** (всего 181) и библиотека ядер Triton для Qwen2 QLoRA SFT (без ключа
   конфигурации).
 - **Текст показывается как набран.** Ещё десятки команд выводят пути и имена со скобками и текстом
@@ -208,7 +208,7 @@ soup merge  --adapter ./output                              # merge LoRA into th
 soup export --model ./output --format gguf --quant q4_k_m   # GGUF for Ollama / llama.cpp
 ```
 
-Другие форматы экспорта (ONNX, TensorRT, AWQ, GPTQ, BitNet) и варианты развёртывания описаны в
+Другие форматы экспорта (ONNX, TensorRT, BitNet) и варианты развёртывания описаны в
 [`docs/serving-and-export.md`](docs/serving-and-export.md).
 
 ## Веб-интерфейс
@@ -219,7 +219,7 @@ soup export --model ./output --format gguf --quant q4_k_m   # GGUF for Ollama / 
 ```bash
 pip install "soup-cli[ui]"
 soup ui
-# Opens http://127.0.0.1:7860
+# Opens http://127.0.0.1:7860/?token=<token> and prints the same URL
 ```
 
 ![Веб-интерфейс Soup — новое обучение](docs/assets/web-ui-new-training.png)
@@ -297,7 +297,7 @@ soup train  --config soup.yaml        # train (SFT/DPO/GRPO/PPO/KTO/ORPO/SimPO/I
 soup infer  --model ./output --input prompts.jsonl --output results.jsonl   # batch inference
 soup chat   --model ./output          # interactive chat
 soup serve  --model ./output          # OpenAI-compatible API server
-soup serve  --backend mlx --model ./mlx-output  # нативная плотная текстовая модель / LoRA на Apple Silicon
+soup serve  --backend mlx --model ./mlx-output  # native dense text model / LoRA on Apple Silicon
 soup ui                               # local browser dashboard
 soup merge  --adapter ./output        # merge LoRA into the base model
 soup export --model ./output --format gguf           # export for deployment
