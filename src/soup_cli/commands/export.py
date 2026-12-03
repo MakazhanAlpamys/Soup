@@ -182,6 +182,12 @@ def export(
 
     refuse_embedding_cli(model, base)
 
+    from soup_cli.utils.mlx_generation import is_native_adapter, native_adapter_refusal
+
+    if is_native_adapter(model):
+        console.print(native_adapter_refusal("export"), markup=False)
+        raise typer.Exit(1)
+
     if hub and hub != "hf":
         from soup_cli.utils.hubs import apply_hub_to_cli_model
 
