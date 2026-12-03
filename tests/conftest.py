@@ -1,9 +1,11 @@
 """Shared pytest fixtures and helpers."""
 
 import functools
+import gc
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -18,6 +20,12 @@ from tests import _source_scan
 # variable once, at its first matmul, so it is set here, before any test runs one;
 # an explicit MLX_ENABLE_TF32=1 is left alone.
 os.environ.setdefault("MLX_ENABLE_TF32", "0")
+
+# Hosted macOS can stall when a Gloo process group looks for an interface by host name,
+# until the group timeout (test_multipack_distributed on 2026-11-30, see #3539). Workers are
+# spawned from here and inherit the loopback interface; an explicit value is left alone.
+if sys.platform == "darwin":
+    os.environ.setdefault("GLOO_SOCKET_IFNAME", "lo0")
 
 #: The skip message for a ``gpu``-marked test on a machine without CUDA (#833).
 GPU_SKIP_REASON = "needs a CUDA device (run the GPU subset with: pytest -m gpu --no-cov)"
@@ -162,6 +170,19 @@ def can_hardlink() -> bool:
         except (OSError, NotImplementedError, AttributeError):
             return False
     return True
+
+
+def pytest_collection_finish(session: pytest.Session) -> None:
+    """Keep the collected items out of every later garbage collection.
+
+    Each worker collects the whole suite and keeps it to the end: about 2.5 million tracked
+    objects. Every ``gc.collect()`` in a test (accelerate and the HF Trainer call it) walked all
+    of them, 1.5 s on a Linux box and much longer on a macOS runner short of memory. Frozen
+    objects are still alive and still freed when their reference count reaches zero; only a
+    cycle that was made before this point and dies later is not collected any more.
+    """
+    gc.collect()
+    gc.freeze()
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:

@@ -309,7 +309,7 @@ class TestShipPairwise:
 
         monkeypatch.setattr(
             "soup_cli.eval.custom.load_eval_tasks",
-            lambda path: [_Task("q1"), _Task("q2")],
+            lambda path, **_kwargs: [_Task("q1"), _Task("q2")],
         )
         monkeypatch.setattr(
             "soup_cli.eval.gate._parse_judge_url",
@@ -915,7 +915,7 @@ class TestBestOfN:
 
 class TestBestOfNCli:
     @staticmethod
-    def _invoke_guard(monkeypatch, tmp_path, *sampler_args):
+    def _invoke_guard(monkeypatch, tmp_path, *sampler_args, judge_url="ollama://judge"):
         from typer.testing import CliRunner
 
         from soup_cli.commands.data import app
@@ -931,7 +931,7 @@ class TestBestOfNCli:
                 "--prompts",
                 str(prompts),
                 "--judge",
-                "ollama://judge",
+                judge_url,
                 "--plan-only",
                 *sampler_args,
             ],
@@ -1335,6 +1335,35 @@ class TestBestOfNCli:
         finally:
             os.remove(path)
 
+    def test_plan_only_hides_judge_userinfo(self, monkeypatch, tmp_path):
+        result = self._invoke_guard(
+            monkeypatch,
+            tmp_path,
+            "--base",
+            "local-model",
+            judge_url="https://sample-user:sample-pass@judge.example.invalid/model",
+        )
+
+        assert result.exit_code == 0
+        output = _plain(result.output)
+        assert "Judge: https://judge.example.invalid/model" in output
+        assert "sample-user" not in output
+        assert "sample-pass" not in output
+
+    def test_plan_only_strips_escape_byte_from_judge(self, monkeypatch, tmp_path):
+        result = self._invoke_guard(
+            monkeypatch,
+            tmp_path,
+            "--base",
+            "local-model",
+            judge_url="https://judge.example.invalid/mo\x1bdel",
+        )
+
+        assert result.exit_code == 0
+        output = _plain(result.output)
+        assert "Judge: https://judge.example.invalid/model" in output
+        assert "\x1b" not in output
+
     def test_prompt_loader_fails_closed_with_line_number(self, monkeypatch, tmp_path):
         from typer.testing import CliRunner
 
@@ -1602,6 +1631,32 @@ class TestEvolveCli:
             assert result.exit_code == 0, (result.output, repr(result.exception))
         finally:
             os.remove(path)
+
+    def test_plan_only_keeps_both_seeds_with_a_utf8_bom(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from soup_cli.commands.data import _evolve_load_prompts, app
+
+        monkeypatch.chdir(tmp_path)
+        rows = '{"prompt": "write a poem"}\n{"instruction": "sort a list"}\n'
+        plain = tmp_path / "plain.jsonl"
+        with_bom = tmp_path / "with-bom.jsonl"
+        plain.write_text(rows, encoding="utf-8")
+        with_bom.write_text(rows, encoding="utf-8-sig")
+
+        runner = CliRunner()
+        for path in (plain, with_bom):
+            result = runner.invoke(
+                app,
+                ["evolve", "--input", str(path), "--provider", "ollama", "--model", "m",
+                 "--plan-only"],
+            )
+            assert result.exit_code == 0, (result.output, repr(result.exception))
+            assert "Seeds: 2" in _plain(result.output)
+
+        assert _evolve_load_prompts(str(with_bom)) == _evolve_load_prompts(str(plain)) == [
+            "write a poem", "sort a list",
+        ]
 
     def test_reject_output_outside_cwd(self):
         import os

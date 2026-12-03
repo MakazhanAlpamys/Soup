@@ -6,7 +6,7 @@ import inspect
 import json
 import math
 import os
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -37,6 +37,31 @@ def _same_base(left: str, right: str) -> bool:
     if Path(left).exists() or Path(right).exists():
         return os.path.normcase(os.path.realpath(left)) == os.path.normcase(os.path.realpath(right))
     return left == right
+
+
+def _resolve_adapter_base(stored: str, base: str | None) -> tuple[str, str, bool]:
+    """Keep the selected spelling alongside the resolved legacy local identity."""
+    path = Path(stored)
+    legacy = not path.is_absolute() and (
+        stored.startswith(("./", "../", ".\\", "..\\")) or path.is_dir()
+    )
+    if legacy and base is not None and Path(base).is_absolute():
+        if not Path(base).is_dir():
+            raise ValueError(
+                f"Native MLX legacy relative base {stored!r}: "
+                "--base must name an existing absolute local directory"
+            )
+        return base, os.path.realpath(base), True
+    if base is not None and not _same_base(base, stored):
+        raise ValueError("--base does not match the native MLX metadata model identity")
+    if legacy:
+        if not path.is_dir():
+            raise ValueError(
+                f"Native MLX legacy relative base {stored!r} is not a directory in cwd; "
+                "pass --base with the absolute path to the original local base directory"
+            )
+        return stored, os.path.realpath(stored), True
+    return stored, stored, False
 
 
 #: Bounds on native adapter metadata; a file past them is refused.
@@ -92,20 +117,45 @@ def _validate_adapter_rope_scaling(config: dict[str, Any]) -> None:
         )
 
 
-def read_native_adapter(path: Path, base: str | None = None) -> dict | None:
-    """Validate metadata before loading optional dependencies or allocating a model."""
-    if (path / "added_tokens.safetensors").exists():
+def read_native_adapter(
+    path: Path, base: str | None = None, *, announce: bool = True,
+    validate_base: Callable[[str], None] | None = None,
+    allow_vocab_expansion: bool = False,
+) -> dict | None:
+    """Validate metadata and the selected base spelling before announcing or loading it."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    for reward_path in (path, base):
+        if isinstance(reward_path, (str, Path)):
+            refuse_reward_artifact(reward_path)
+
+    config, _ = _read_native_adapter_details(
+        path, base, announce=announce, validate_base=validate_base,
+        allow_vocab_expansion=allow_vocab_expansion,
+    )
+    return config
+
+
+def _read_native_adapter_details(
+    path: Path, base: str | None = None, *, announce: bool = True,
+    validate_base: Callable[[str], None] | None = None,
+    allow_vocab_expansion: bool = False,
+) -> tuple[dict | None, dict | None]:
+    added_weights = path / "added_tokens.safetensors"
+    added_info = path / "added_tokens_info.json"
+    has_vocab_files = added_weights.exists() or added_info.exists()
+    if added_weights.exists() and not allow_vocab_expansion:
         raise ValueError(
             "Native MLX generation does not currently support artifacts "
             "with expanded vocabularies (#3089)"
         )
     config_path = path / "adapter_config.json"
     if not config_path.exists():
-        if (path / "adapters.safetensors").exists():
+        if (path / "adapters.safetensors").exists() or has_vocab_files:
             raise ValueError("Native MLX adapter weights require adapter_config.json")
         if base is not None:
             raise ValueError("--base is only valid for a native MLX adapter")
-        return None
+        return None, None
     try:
         if config_path.stat().st_size > _MAX_ADAPTER_CONFIG_BYTES:
             raise ValueError("adapter_config.json is larger than 4 MiB")
@@ -116,13 +166,20 @@ def read_native_adapter(path: Path, base: str | None = None) -> dict | None:
         raise ValueError("Expected native MLX metadata with a model identity, not a PEFT adapter")
     if not config["model"].strip() or "base_model_name_or_path" in config:
         raise ValueError("Ambiguous or empty native MLX metadata model identity")
-    if base is not None and not _same_base(base, config["model"]):
-        raise ValueError("--base does not match the native MLX metadata model identity")
-    if config.get("vocab_expansion"):
+    selected_base, resolved_base, legacy = _resolve_adapter_base(config["model"], base)
+    expanded = config.get("vocab_expansion")
+    if expanded and not allow_vocab_expansion:
         raise ValueError(
             "Native MLX generation does not currently support artifacts "
             "with expanded vocabularies (#3089)"
         )
+    if allow_vocab_expansion and (expanded or has_vocab_files):
+        if expanded is not True:
+            raise ValueError("Expanded MLX adapter requires vocab_expansion: true in its config")
+        if not added_weights.is_file() or not added_info.is_file():
+            raise ValueError(
+                "Expanded MLX adapter requires added_tokens.safetensors and added_tokens_info.json"
+            )
     if config.get("fine_tune_type") != "lora" or config.get("use_dora", False):
         raise ValueError("Native MLX generation currently supports ordinary linear LoRA only")
     _validate_adapter_rope_scaling(config)
@@ -157,7 +214,34 @@ def read_native_adapter(path: Path, base: str | None = None) -> dict | None:
         raise ValueError("Native MLX metadata requires unique resolved target keys")
     if not (path / "adapters.safetensors").is_file():
         raise ValueError("Native MLX adapter is missing adapters.safetensors")
-    return config
+    vocab_info = None
+    if expanded:
+        from soup_cli.utils.mlx_vocab import read_mlx_vocab_info
+
+        vocab_info = read_mlx_vocab_info(path)
+        for key in ("base_vocab_size", "added_vocab_size", "is_tied", "added_tokens"):
+            if type(config.get(key)) is not type(vocab_info[key]) or config[key] != vocab_info[key]:
+                raise ValueError(f"Expanded MLX adapter metadata disagrees on {key}")
+        if "added_special_tokens" not in vocab_info or "added_regular_tokens" not in vocab_info:
+            raise ValueError(
+                "Expanded MLX adapter metadata requires special and regular token lists"
+            )
+        if {"lm_head", "model.embed_tokens"}.intersection(keys):
+            raise ValueError("Expanded MLX adapters do not support LoRA on embed_tokens or lm_head")
+    if validate_base is not None:
+        validate_base(selected_base)
+    if legacy:
+        if announce:
+            from rich.console import Console
+
+            from soup_cli.utils.terminal import for_terminal
+
+            Console().print(for_terminal(
+                f"Native MLX legacy relative base {config['model']!r} "
+                f"resolved to {resolved_base!r}; the original training cwd is unknown."
+            ))
+        config["model"] = resolved_base
+    return config, vocab_info
 
 
 def reject_native_adapter(model: str) -> None:
@@ -175,10 +259,19 @@ def reject_native_adapter(model: str) -> None:
 def load_native_model(
     model_path: str, base_model: str | None = None, *, trust_remote_code: bool = False,
     require_dense: bool = False, return_config: bool = False,
+    allow_vocab_expansion: bool = False,
 ) -> tuple[Any, Any] | tuple[Any, Any, dict]:
     """Load a base and strictly apply every saved ordinary linear LoRA tensor."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    for reward_path in (model_path, base_model):
+        if isinstance(reward_path, (str, Path)):
+            refuse_reward_artifact(reward_path)
+
     path = Path(model_path)
-    config = read_native_adapter(path, base_model)
+    config, vocab_info = _read_native_adapter_details(
+        path, base_model, allow_vocab_expansion=allow_vocab_expansion,
+    )
     from rich.console import Console
 
     from soup_cli.utils.trust_remote import (
@@ -187,6 +280,7 @@ def load_native_model(
     )
 
     base = config["model"] if config else model_path
+    refuse_reward_artifact(base)
     trust_remote_code = resolve_trust_remote_code(
         base, requested=trust_remote_code, console=Console(),
         requires_remote_code=bool(model_requires_trust_remote_code(base)),
@@ -255,6 +349,25 @@ def load_native_model(
         tokenizer_config={"trust_remote_code": trust_remote_code},
         return_config=True, **trust, **model_config_arg,
     )
+    if vocab_info is not None:
+        from mlx_lm.models.switch_layers import QuantizedSwitchLinear
+
+        if base_config.get("quantization") or base_config.get("quantization_config") or any(
+            isinstance(mod, (nn.QuantizedLinear, nn.QuantizedEmbedding, QuantizedSwitchLinear))
+            for _, mod in model.named_modules()
+        ):
+            raise ValueError("Expanded MLX adapters require an unquantized base")
+        embedding = getattr(getattr(model, "model", None), "embed_tokens", None)
+        head = getattr(model, "lm_head", None)
+        if (
+            base_config.get("model_type") != "llama"
+            or not isinstance(embedding, nn.Embedding)
+            or (head is not None and (
+                not isinstance(head, nn.Linear) or "bias" in head
+                or head.weight.shape != embedding.weight.shape
+            ))
+        ):
+            raise ValueError("Expanded MLX adapters require a supported dense Llama base")
     if require_dense and (
         base_config.get("quantization") or base_config.get("quantization_config")
         or any(isinstance(module, (nn.QuantizedLinear,
@@ -342,6 +455,12 @@ def load_native_model(
         ):
             raise ValueError("Native MLX adapter tensors must be finite floating point values")
         model.load_weights(list(weights.items()), strict=False)
+        mx.eval(model.parameters())
+    if vocab_info is not None:
+        from soup_cli.utils.mlx_vocab import restore_mlx_inference_vocab
+
+        tokenizer, vocab_size = restore_mlx_inference_vocab(path, model, tokenizer, vocab_info)
+        base_config = {**base_config, "vocab_size": vocab_size}
         mx.eval(model.parameters())
     model.eval()
     return (model, tokenizer, base_config) if return_config else (model, tokenizer)

@@ -1,5 +1,6 @@
 """Tests for soup recipes — ready-made configs for popular models."""
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -116,8 +117,10 @@ class TestRecipeCatalog:
 
         from soup_cli.recipes.catalog import RECIPES
 
-        preference_tasks = {"dpo", "ipo", "simpo", "orpo", "bco", "preference"}
-        vision_preference_formats = {"llava", "sharegpt4v"}
+        preference_tasks = {
+            "dpo", "ipo", "simpo", "orpo", "bco", "preference", "kto", "reward_model",
+        }
+        vision_preference_formats = {"llava", "sharegpt4v", "video", "multimodal"}
         for name, recipe in RECIPES.items():
             parsed = yaml.safe_load(recipe.yaml_str)
             data_format = parsed.get("data", {}).get("format", "auto")
@@ -180,6 +183,7 @@ class TestRecipesCLI:
         assert out_path.exists()
         content = out_path.read_text(encoding="utf-8")
         assert "meta-llama/Llama-3.1-8B-Instruct" in content
+        assert "Next: soup train --config soup.yaml" in strip_ansi(result.output).splitlines()
 
     def test_use_custom_output(self, tmp_path, monkeypatch):
         """soup recipes use <name> -o custom.yaml writes to custom path."""
@@ -191,6 +195,35 @@ class TestRecipesCLI:
         ])
         assert result.exit_code == 0
         assert (tmp_path / "my_config.yaml").exists()
+
+    def test_use_hint_keeps_output_as_one_argument(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        output = Path("run configs") / "config [green]&.yaml"
+        output.parent.mkdir()
+        result = runner.invoke(app, [
+            "recipes", "use", "qwen2.5-7b-sft", "-o", str(output), "--yes",
+        ])
+        assert result.exit_code == 0
+        assert output.is_file()
+        lines = strip_ansi(result.output).splitlines()
+        hint = next(line.removeprefix("Next: ") for line in lines if line.startswith("Next: "))
+        assert hint == 'soup train --config "run configs/config [green]&.yaml"'
+        assert shlex.split(hint) == ["soup", "train", "--config", output.as_posix()]
+
+    def test_use_hint_describes_shell_specific_output(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        output = Path("config %done%.yaml")
+        result = runner.invoke(app, [
+            "recipes", "use", "qwen2.5-7b-sft", "-o", str(output), "--yes",
+        ])
+        assert result.exit_code == 0
+        assert output.is_file()
+        lines = strip_ansi(result.output).splitlines()
+        assert "✓ Recipe qwen2.5-7b-sft written to config %done%.yaml" in lines
+        assert "Next: pass the path above as --config to soup train. Quote it for your shell." in (
+            lines
+        )
+        assert not any(line.startswith("Next: soup train --config") for line in lines)
 
     def test_use_overwrite_confirmation(self, tmp_path, monkeypatch):
         """Existing file asks for confirmation."""
@@ -449,47 +482,70 @@ class TestQwen35SmallGrpoRecipes:
         assert model in (tmp_path / "soup.yaml").read_text(encoding="utf-8")
 
 
-class TestIssue280Glm51DpoRecipe:
-    """Regression coverage for the glm-5.1-dpo recipe."""
-
-    def test_recipe_loads_with_expected_dpo_moe_shape(self) -> None:
+@pytest.mark.parametrize(("name", "model"), [
+    ("glm-5-dpo", "zai-org/GLM-5"),
+    ("glm-5.1-dpo", "zai-org/GLM-5.1"),
+])
+class TestGlmDpoRecipes:
+    def test_recipe_loads_with_expected_dpo_moe_shape(
+        self, name: str, model: str,
+    ) -> None:
         from soup_cli.config.loader import load_config_from_string
         from soup_cli.recipes.catalog import get_recipe
 
-        recipe = get_recipe("glm-5.1-dpo")
+        recipe = get_recipe(name)
         assert recipe is not None
-        assert recipe.model == "zai-org/GLM-5.1"
+        assert recipe.model == model
         assert recipe.task == "dpo"
 
         config = load_config_from_string(recipe.yaml_str)
-        assert config.base == "zai-org/GLM-5.1"
+        assert config.base == model
         assert config.task == "dpo"
         assert config.data.format == "dpo"
         assert config.training.dpo_beta == 0.1
         assert config.training.batch_size == 1
         assert config.training.gradient_accumulation_steps == 16
         assert config.training.lora.r == 32
+        assert config.training.lora.alpha == 64
+        assert config.training.lora.dropout == 0.0
         assert config.training.moe_lora is True
         assert config.training.gradient_checkpointing is True
 
     def test_show_and_use_recipe(
         self,
+        name: str,
+        model: str,
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        show_result = runner.invoke(app, ["recipes", "show", "glm-5.1-dpo"])
-        assert show_result.exit_code == 0
-        assert "zai-org/GLM-5.1" in show_result.output
+        from soup_cli.config.loader import load_config
 
         monkeypatch.chdir(tmp_path)
-        use_result = runner.invoke(
-            app,
-            ["recipes", "use", "glm-5.1-dpo", "--yes"],
-        )
-        assert use_result.exit_code == 0
-        assert "zai-org/GLM-5.1" in (tmp_path / "soup.yaml").read_text(
-            encoding="utf-8"
-        )
+        shown = runner.invoke(app, ["recipes", "show", name])
+        assert shown.exit_code == 0, shown.output
+        assert model in strip_ansi(shown.output).split()
+
+        used = runner.invoke(app, ["recipes", "use", name, "--yes"])
+        assert used.exit_code == 0, used.output
+        config = load_config(tmp_path / "soup.yaml")
+        assert config.base == model
+        assert config.task == "dpo"
+
+
+def test_glm5_dpo_inherits_glm51_settings_without_explicit_aux_loss() -> None:
+    import yaml
+
+    from soup_cli.config.loader import load_config_from_string
+    from soup_cli.recipes.catalog import RECIPES
+
+    recipe = RECIPES["glm-5-dpo"]
+    assert recipe.size == "744B"
+    original = recipe.yaml_str
+    config = load_config_from_string(original)
+    reference = load_config_from_string(RECIPES["glm-5.1-dpo"].yaml_str)
+    assert config.data == reference.data
+    assert config.training == reference.training
+    assert "moe_aux_loss_coeff" not in yaml.safe_load(original)["training"]
 
 
 class TestGlm51GrpoRecipe:
@@ -609,6 +665,41 @@ class TestGlm51GrpoRecipe:
 
         assert grpo.size == sft.size == dpo.size == "754B"
         assert grpo.model == sft.model == dpo.model == self.MODEL
+
+
+class TestGlm5GrpoRecipe:
+    RECIPE = "glm-5-grpo"
+    MODEL = "zai-org/GLM-5"
+
+    def test_metadata_names_original_glm5(self) -> None:
+        from soup_cli.recipes.catalog import get_recipe
+
+        recipe = get_recipe(self.RECIPE)
+        assert recipe is not None
+        assert (recipe.model, recipe.task, recipe.size) == (self.MODEL, "grpo", "744B")
+
+    def test_cli_writes_original_glm5_with_inherited_grpo_settings(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from soup_cli.config.loader import load_config_from_string
+        from soup_cli.recipes.catalog import get_recipe
+
+        monkeypatch.chdir(tmp_path)
+        shown = runner.invoke(app, ["recipes", "show", self.RECIPE])
+        assert shown.exit_code == 0, shown.output
+        lines = [line.strip("│| ") for line in strip_ansi(shown.output).splitlines()]
+        assert f"base: {self.MODEL}" in lines
+
+        used = runner.invoke(app, ["recipes", "use", self.RECIPE, "--yes"])
+        assert used.exit_code == 0, used.output
+        actual = load_config_from_string((tmp_path / "soup.yaml").read_text(encoding="utf-8"))
+        assert actual.base == self.MODEL
+        assert actual.task == "grpo"
+
+        reference = get_recipe("glm-5.1-grpo")
+        assert reference is not None
+        inherited = load_config_from_string(reference.yaml_str)
+        assert actual.model_dump(exclude={"base"}) == inherited.model_dump(exclude={"base"})
 
 
 class TestDeepSeekV4FlashDpoRecipe:

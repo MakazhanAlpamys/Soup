@@ -1,6 +1,7 @@
 """Tests for soup infer — batch inference command."""
 
 import json
+import os
 from unittest.mock import MagicMock, PropertyMock
 
 import pytest
@@ -233,6 +234,53 @@ class TestReadPrompts:
             {"prompt": prompt, "response": f"echo: {prompt}", "tokens_generated": 1}
             for prompt in prompts
         ]
+
+    @pytest.mark.parametrize(
+        "alias", ["same-path", "hard-link", "asr-task"]
+    )
+    def test_cli_refuses_output_that_aliases_the_input(
+        self, tmp_path, monkeypatch, alias,
+    ):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        input_path = tmp_path / "prompts.jsonl"
+        input_path.write_text(
+            json.dumps({"prompt": "first", "prompt_id": "retain_me"}) + "\n",
+            encoding="utf-8",
+        )
+        original = input_path.read_bytes()
+        output_path = (
+            input_path
+            if alias in ("same-path", "asr-task")
+            else tmp_path / "prompts-alias.jsonl"
+        )
+        if alias == "hard-link":
+            os.link(input_path, output_path)
+
+        def fail_model_load(*args, **kwargs):
+            raise AssertionError(
+                "the model must not load when --output aliases --input"
+            )
+
+        monkeypatch.setattr(
+            "soup_cli.commands.infer._load_model", fail_model_load
+        )
+        task = ["--task", "asr"] if alias == "asr-task" else []
+        result = CliRunner().invoke(app, [
+            "infer", "--model", "fake/model",
+            "--input", str(input_path), "--output", str(output_path),
+            "--device", "cpu",
+            *task,
+        ])
+
+        assert result.exit_code == 2, (result.output, repr(result.exception))
+        collapsed = " ".join(strip_ansi(result.output).split())
+        assert "same file" in collapsed
+        assert "--output" in collapsed
+        assert input_path.read_bytes() == original
 
 
 class TestPromptDependentBatchPairing:
@@ -1343,3 +1391,58 @@ class TestInferHFRepoId:
             assert called_model_arg == repo_id
             assert "\\" not in called_model_arg
             assert "/" in called_model_arg
+
+
+# #2003: scoring bundles must stop before the first LM-consumer operation.
+@pytest.mark.parametrize("artifact_kind", ["root", "payload", "recorded-base"])
+@pytest.mark.parametrize(
+    "function_name, argument, first_work_line, list_input",
+    [
+        (
+            "infer",
+            "model",
+            "from soup_cli.utils.mlx_generation import reject_native_adapter, "
+            "validate_native_options",
+            False,
+        ),
+        (
+            "infer",
+            "base",
+            "from soup_cli.utils.mlx_generation import reject_native_adapter, "
+            "validate_native_options",
+            False,
+        ),
+    ],
+)
+def test_reward_bundle_refused_before_work(
+    tmp_path,
+    function_name,
+    argument,
+    first_work_line,
+    list_input,
+    artifact_kind,
+):
+    from importlib import import_module
+
+    from tests.reward_guard_helpers import assert_reward_guard
+
+    root = tmp_path / "reward"
+    root.mkdir()
+    if artifact_kind == "payload":
+        (root / "reward.safetensors").write_bytes(b"broken")
+    else:
+        (root / "reward_model.json").write_text("broken")
+    if artifact_kind == "recorded-base":
+        import json
+
+        adapter = tmp_path / "lm-adapter"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(
+            json.dumps({"base_model_name_or_path": str(root)})
+        )
+        root = adapter
+    function = getattr(import_module("soup_cli.commands.infer"), function_name)
+    value = [str(root)] if list_input else str(root)
+    kwargs = {}
+    kwargs[argument] = value
+    assert_reward_guard(function, kwargs, first_work_line)

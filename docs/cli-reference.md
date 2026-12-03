@@ -70,7 +70,7 @@ Usage: `soup [OPTIONS] <command> [ARGS]...`
 | [`soup data`](#soup-data) | Dataset tools: inspect, convert, merge, dedup, validate, stats. |
 | [`soup delinearize-llama4`](#soup-delinearize-llama4) | Delinearize Llama 4 fused expert weights to 3-D form. |
 | [`soup deploy`](#soup-deploy) | Deploy models: Ollama integration (deploy, list, remove). |
-| [`soup diagnose`](#soup-diagnose) | Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination (v0.56.0). |
+| [`soup diagnose`](#soup-diagnose) | Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination / citation (v0.56.0; citation v0.71.10). |
 | [`soup diff`](#soup-diff) | Compare outputs of two models side-by-side on the same prompts. |
 | [`soup distill-prompt`](#soup-distill-prompt) | Distill prompt-heavy traces into a small FT plan (v0.68.0). |
 | [`soup docs`](#soup-docs) | Documentation search &amp; offline reference guides. |
@@ -670,7 +670,7 @@ Usage: `soup bench infer [OPTIONS] MODEL`
 | `--prompts-file` | text |  |  | Path to custom prompts file (.txt or .jsonl) |
 | `--p50` | flag | off |  | Print p50 (median) per-prompt latency. v0.53.9 #26. |
 | `--p95` | flag | off |  | Print p95 per-prompt latency. v0.53.9 #26. |
-| `--backend` | text | `auto` |  | Inference backend hint: auto (default) \| transformers \| mlx. v0.53.9 #28. |
+| `--backend` | text | `auto` |  | auto (default) \| transformers. soup bench measures the transformers engine; another backend is refused, and an auto-detected one is named and benchmarked as transformers (#1811). |
 | `--cuda-graphs` | flag | off |  | Experimental CUDA graph decode for resident, unquantized Qwen2/Llama models. |
 
 ### `soup bench train`
@@ -927,6 +927,7 @@ Usage: `soup cost [OPTIONS]`
 | `--config`, `-c` | text | `soup.yaml` |  | Path to soup.yaml config file |
 | `--gpu`, `-g` | text |  |  | Filter by specific GPU (e.g., A100, H100, RTX 4090) |
 | `--json` | flag | off |  | Output as JSON for scripting |
+| `--history` | flag | off |  | Use comparable local SFT runs with one GPU selected by --gpu. |
 
 ## `soup data`
 
@@ -1157,7 +1158,7 @@ Usage: `soup data dedup [OPTIONS] PATH`
 |---|---|---|---|---|
 | `PATH` | text |  | yes | Path to dataset file |
 | `--output`, `-o` | text |  |  | Output file path (default: &lt;input>\_deduped.jsonl) |
-| `--threshold` | float | `0.8` |  | Similarity threshold (0.0-1.0): MinHash Jaccard by default, embedding cosine under --semantic. |
+| `--threshold` | float, 0.0 to 1.0 | `0.8` |  | Similarity threshold (0.0-1.0): MinHash Jaccard by default, embedding cosine under --semantic. |
 | `--field`, `-f` | text |  |  | Field to hash/embed (default: all text fields concatenated) |
 | `--semantic` | flag | off |  | Use embedding cosine (SemDeDup) instead of MinHash. Catches paraphrases MinHash misses. Requires soup-cli\[train]. |
 | `--embed-model` | text | `sentence-transformers/all-MiniLM-L6-v2` |  | Embedding model used by --semantic. |
@@ -1251,8 +1252,8 @@ Usage: `soup data filter [OPTIONS] PATH`
 |---|---|---|---|---|
 | `PATH` | text |  | yes | Path to dataset file |
 | `--output`, `-o` | text |  |  | Output file path (default: &lt;input>\_filtered.jsonl) |
-| `--perplexity`, `--ppl` | float |  |  | Max perplexity threshold (rows above this are removed) |
-| `--coherence`, `--min-coherence` | float |  |  | Min coherence threshold 0.0-1.0 (rows below this are removed) |
+| `--perplexity`, `--ppl` | float, at least 0.0 |  |  | Max perplexity threshold (rows above this are removed) |
+| `--coherence`, `--min-coherence` | float, 0.0 to 1.0 |  |  | Min coherence threshold 0.0-1.0 (rows below this are removed) |
 | `--ppl-model` | text | `gpt2` |  | Model for perplexity scoring (default: gpt2) |
 | `--field`, `-f` | text |  |  | Field to score (default: all text fields concatenated) |
 | `--score-only` | flag | off |  | Add scores to data without filtering (writes \_scored.jsonl) |
@@ -1327,7 +1328,8 @@ Usage: `soup data generate [OPTIONS]`
 | `--format`, `-f` | text | `alpaca` |  | Output format: alpaca, sharegpt, chatml |
 | `--provider` | text | `openai` |  | LLM provider: openai, local, server, ollama, anthropic, vllm |
 | `--model`, `-m` | text | `gpt-4o-mini` |  | Model name (OpenAI model ID, Ollama model, or local model path) |
-| `--api-key` | text |  |  | \[deprecated] Use OPENAI_API_KEY env var instead. Env: `OPENAI_API_KEY`. |
+| `--api-key` | text |  |  | \[deprecated] Use OPENAI_API_KEY env var instead |
+| `--api-key-env` | text |  |  | Environment variable holding the API key for a custom --api-base (default: OPENAI_API_KEY) |
 | `--api-base` | text |  |  | Custom API base URL (must use HTTPS for remote APIs) |
 | `--batch-size` | integer | `5` |  | Number of examples per API call |
 | `--temperature`, `-t` | float | `0.8` |  | Sampling temperature for generation |
@@ -1395,6 +1397,10 @@ Usage: `soup data leakage [OPTIONS]`
 | `--eval` | text |  | yes | Evaluation JSONL under cwd. |
 | `--samples` | integer, 0 to 20 | `5` |  | Maximum example pairs. |
 | `--json` | flag | off |  | Print a machine-readable JSON report. |
+| `--near-duplicates` | flag | off |  | Look for lexical near-duplicates with the optional data extra. |
+| `--threshold` | text |  |  | Minimum Jaccard score, greater than 0 and at most 1 (default 0.8). |
+| `--permutations` | text |  |  | MinHash permutations, 16 to 256 (default 128). |
+| `--seed` | text |  |  | MinHash seed, 0 to 4294967295 (default 1). |
 
 ### `soup data lint`
 
@@ -1522,7 +1528,7 @@ Usage: `soup data recipe [OPTIONS] PATH`
 
 ### `soup data register`
 
-Register a local dataset by name for use in soup.yaml.
+Record a local dataset under a name in \~/.soup/datasets.json (listed by 'soup data registry'); data.train in soup.yaml takes the file path, not the registered name.
 
 Usage: `soup data register [OPTIONS] [NAME_ARG] [PATH_ARG]`
 
@@ -1610,6 +1616,8 @@ Usage: `soup data split [OPTIONS] PATH`
 | `--stratify` | text |  |  | Field name for stratified splitting (preserves category distribution) |
 | `--stratify-semantic` | flag | off |  | Use semantic clustering (TF-IDF + K-Means) to perform stratified splitting without requiring a category field |
 | `--num-clusters` | integer |  |  | Number of semantic clusters to use for semantic stratified splitting (default: 5) |
+| `--by-time` | text |  |  | Split by this timestamp field: the oldest rows train, the newest rows test. Rows with one timestamp stay together. Takes ISO 8601, or epoch seconds or milliseconds; years, compact dates and date-times (20260102, 20260102120000), microseconds and nanoseconds as numbers are refused. A ten-digit YYYYMMDDHH is read as seconds |
+| `--embargo-days` | float |  |  | With --by-time, drop rows closer than this to the first row of the next split |
 
 ### `soup data stats`
 
@@ -1670,6 +1678,8 @@ Usage: `soup data validate [OPTIONS] PATH`
 | `PATH` | text |  | yes | Path to dataset file |
 | `--format`, `-f` | text | `auto` |  | Expected format: auto, alpaca, sharegpt, chatml, dpo, kto, plaintext |
 | `--min-valid-fraction` | float, 0.0 to 1.0 | `0.0` |  | Exit 2 when the fraction of valid rows is below this value |
+| `--result-json` | flag | off |  | Emit a machine-readable result (preview) |
+| `--json` | flag | off |  | Print one JSON validation report to stdout; messages go to stderr |
 
 ## `soup delinearize-llama4`
 
@@ -1750,7 +1760,7 @@ Usage: `soup deploy ollama [OPTIONS]`
 
 ## `soup diagnose`
 
-Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination (v0.56.0).
+Post-training report card: forgetting / refusal / format / mode_collapse / memorization / contamination / citation (v0.56.0; citation v0.71.10).
 
 Usage: `soup diagnose [OPTIONS] RUN_ID`
 
@@ -1763,8 +1773,8 @@ Usage: `soup diagnose [OPTIONS] RUN_ID`
 | `--output`, `-o` | text |  |  | Write the report JSON to this path. |
 | `--badge` | text |  |  | Write an SVG badge to this path. |
 | `--attach-to-registry` | text |  |  | Attach the --output report to a registry entry id (needs --output). Exits 1 when the attach fails. |
-| `--base-model` | text |  |  | Base model id to LOAD for a live diagnose run (e.g. HuggingFaceTB/SmolLM2-135M). When set, the 6 probes run live against the model instead of emitting neutral scores. |
-| `--dataset` | text |  |  | Training JSONL for live format / memorization / citation probes (must stay under cwd). |
+| `--base-model` | text |  |  | Base model id to LOAD for a live diagnose run (e.g. HuggingFaceTB/SmolLM2-135M). When set, the report's probes run live against the model instead of emitting neutral scores; format, mode_collapse, memorization and citation need --dataset, and citation only RAFT-shaped rows. |
+| `--dataset` | text |  |  | Training JSONL for live format / mode_collapse / memorization / citation probes (must stay under cwd). |
 | `--holdout` | text |  |  | Held-out evaluation JSONL for the live forgetting probe (must stay under cwd; falls back to built-in general prompts if unset). |
 | `--tokenizer` | text |  |  | Tokenizer id/path for a sub-word memorization probe (live). |
 | `--device` | text |  |  | Device for the live run (cuda / cpu). |
@@ -2042,6 +2052,7 @@ Subcommands:
 - [`custom`](#soup-eval-custom)
 - [`design`](#soup-eval-design)
 - [`discover`](#soup-eval-discover)
+- [`export-check`](#soup-eval-export-check)
 - [`gate`](#soup-eval-gate)
 - [`gate-install`](#soup-eval-gate-install)
 - [`human`](#soup-eval-human)
@@ -2127,7 +2138,7 @@ Usage: `soup eval benchmark [OPTIONS]`
 | `--model`, `-m` | text |  | yes | Path to model or LoRA adapter directory |
 | `--benchmarks`, `-b` | text | `mmlu` |  | Comma-separated benchmark names (mmlu, gsm8k, hellaswag, etc.) |
 | `--fewshot`, `-f` | integer |  |  | Number of few-shot examples (benchmark default if not set) |
-| `--batch-size` | integer | `8` |  | Batch size for evaluation |
+| `--batch-size` | integer, at least 1 | `8` |  | Batch size for evaluation (at least 1) |
 | `--run-id` | text |  |  | Link results to an existing training run |
 | `--device` | text |  |  | Device: cuda, mps, cpu. Auto-detected if not set. |
 | `--trust-remote-code` | flag | off |  | Allow loading models that ship custom Python via auto_map. Default deny (v0.36.0). Only enable if you trust the source. |
@@ -2239,6 +2250,22 @@ Usage: `soup eval discover [OPTIONS] DATA`
 | `--seed` | integer | `0` |  | Deterministic seed. |
 | `--output`, `-o` | text | `evals/canaries.json` |  | Where to write the rendered CanarySet JSON. |
 
+### `soup eval export-check`
+
+Verify that an exported model preserved the adapter's behavioral delta.
+
+Usage: `soup eval export-check [OPTIONS]`
+
+| Name | Type | Default | Required | Help |
+|---|---|---|---|---|
+| `--adapter` | text |  | yes | Path to the LoRA adapter directory used as the reference. Its base model is auto-detected from adapter_config.json unless --base is supplied. |
+| `--exported` | text |  | yes | Path to the exported artifact to test — a merged safetensors directory (from 'soup merge') or a standalone .gguf file (run through llama-cli). Standalone ONNX and MLX fused directories are refused with a diagnostic. |
+| `--base` | text |  |  | Base model path or HuggingFace Hub id. Auto-detected from adapter_config.json when absent. |
+| `--prompts` | text |  |  | Path to prompts file (JSONL or plain text, one per line). Must be provided: give --prompts to specify representative evaluation prompts. |
+| `--min-agreement` | float, 0.0 to 1.0 | `0.8` |  | Minimum required average character-overlap agreement between the exported model and adapter reference on prompts where the adapter changes behavior. Range \[0.0, 1.0]. Default 0.80. |
+| `--format` | text | `table` |  | Output format: table \| json \| markdown |
+| `--allow-stub` | flag | off |  | Use deterministic stub generators if live model loading fails (for CI smoke-testing only; stubs do not verify fidelity and fail the gate). |
+
 ### `soup eval gate`
 
 Run an eval-gate suite standalone (post-hoc verdict).
@@ -2315,7 +2342,7 @@ Usage: `soup eval leaderboard [OPTIONS]`
 
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
-| `--sort-by`, `-s` | text |  |  | Sort by specific benchmark (default: average) |
+| `--sort-by`, `-s` | text |  |  | Sort the table, JSON and CSV rows by one benchmark (default: average) |
 | `--format`, `-f` | text | `table` |  | Output format: table, json, csv |
 
 ### `soup eval lock`
@@ -2406,11 +2433,11 @@ Usage: `soup export [OPTIONS]`
 | `--model`, `-m` | text |  | yes | Path to model directory (full model or LoRA adapter) |
 | `--format`, `-f` | text | `gguf` |  | Export format: gguf, onnx, tensorrt, bitnet, tq1_0, torchao, gguf-ud (torchao needs --quant-config) |
 | `--quant`, `-q` | text | `q4_k_m` |  | Quantization type: q4_0, q4_k_m, q5_k_m, q8_0, f16, f32 |
-| `--output`, `-o` | text |  |  | Output file path. Default: &lt;model-name>.&lt;quant>.gguf |
+| `--output`, `-o` | text |  |  | Output path: a file or a directory, depending on --format. GGUF writes a file (default: &lt;model-name>.&lt;quant>.gguf). ONNX and TensorRT write a directory (default: &lt;model-name>\_onnx or &lt;model-name>\_trt, next to the model). |
 | `--base`, `-b` | text |  |  | Base model ID (for LoRA adapters). Auto-detected if not set. |
 | `--llama-cpp` | text |  |  | Path to llama.cpp directory. Auto-detected or cloned to \~/.soup/llama.cpp |
 | `--onnx-task` | text | `text-generation` |  | ONNX export task: text-generation (causal LM) or feature-extraction (embedding) |
-| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. |
+| `--validate-onnx` | flag | off |  | ONNX logits check on --prompts: 0=PASS, 2=numerical FAIL, 3=unusable validation. Other export option conflicts also use 2; inspect the diagnostic. Validation loads the source model on CPU in float32 (about 4 bytes per parameter for weights alone). |
 | `--prompts` | text |  |  | Explicit text/JSONL prompts for --validate-onnx (at most 32). |
 | `--atol` | float |  |  | Absolute logits tolerance for --validate-onnx. Default 1e-4 (FP32 smoke check, not a quality threshold). |
 | `--deploy` | text |  |  | Auto-deploy after export. Currently supported: ollama |
@@ -2483,10 +2510,10 @@ Usage: `soup ingest [OPTIONS]`
 | `--source` | text |  | yes | Trace source: langfuse \| langsmith \| helicone \| openpipe \| otel \| openai-stored |
 | `--logs` | text |  |  | Path to JSONL trace export (one event per line). Required unless --pull. |
 | `--output`, `-o` | text |  |  | Output JSONL (default: traces.jsonl in cwd). |
-| `--pull` | flag | off |  | Fetch generations live from the Langfuse API instead of reading --logs (--source langfuse only). Reads LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, plus LANGFUSE_HOST for another region or a self-hosted instance. |
+| `--pull` | flag | off |  | Fetch live from the vendor's API instead of reading --logs (--source langfuse or langsmith). Langfuse: LANGFUSE_PUBLIC_KEY and LANGFUSE_SECRET_KEY, plus LANGFUSE_HOST for another region or a self-hosted instance. LangSmith: LANGSMITH_API_KEY and LANGSMITH_PROJECT, plus LANGSMITH_ENDPOINT for another region or a self-hosted instance. |
 | `--since` | text |  |  | With --pull: how far back to fetch, e.g. 30m, 24h, 7d (default 7d, max 365d). |
-| `--max-pages` | integer, 1 to 10000 |  |  | With --pull: stop with an error, writing nothing, if results are still pending after this many pages of 100 generations (default 100). |
-| `--allow-private-host` | flag | off |  | With --pull: allow LANGFUSE_HOST to be a private or loopback address (self-hosted Langfuse). HTTPS is still required. |
+| `--max-pages` | integer, 1 to 10000 |  |  | With --pull: stop with an error, writing nothing, if results are still pending after this many pages of 100 generations or LLM runs (default 100). |
+| `--allow-private-host` | flag | off |  | With --pull: allow LANGFUSE_HOST or LANGSMITH_ENDPOINT to be a private or loopback address (self-hosted). HTTPS is still required. |
 | `--slack-url` | text |  |  | Optional Slack webhook URL — POSTed on completion. SSRF-validated. |
 | `--discord-url` | text |  |  | Optional Discord webhook URL — POSTed on completion. SSRF-validated. |
 
@@ -2822,7 +2849,7 @@ Usage: `soup loop replay [OPTIONS] [ITERATION_ID]`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `ITERATION_ID` | text |  |  | Iteration id (omit to list all). |
-| `--extract` | text |  |  | Extract the iteration's .can to this directory for a what-if re-run (v0.71.4). |
+| `--extract` | text |  |  | Extract the given iteration's .can to this directory for a what-if re-run (needs the iteration ID; v0.71.4). |
 
 ### `soup loop resume`
 
@@ -2909,7 +2936,7 @@ Usage: `soup mcp runs reconcile [OPTIONS]`
 
 ### `soup mcp serve`
 
-Start the MCP server (read-only tools by default).
+Start the MCP server (ungated tools available by default).
 
 Usage: `soup mcp serve [OPTIONS]`
 
@@ -3168,6 +3195,7 @@ Usage: `soup prune-layer-cache [OPTIONS]`
 | `--model` | text |  | yes | Base model id whose cache slots to inspect. |
 | `--cache-dir` | text |  |  | Cache root (default: the layer-stream root). |
 | `--yes` | flag | off |  | Actually remove. Without it: dry run. |
+| `--keep` | text, repeatable |  |  | Protect a lowercase 40-hex commit. Repeat up to 64 times. |
 
 ## `soup prune-prompt`
 
@@ -3211,7 +3239,7 @@ Usage: `soup quantize [OPTIONS] MODEL_PATH`
 |---|---|---|---|---|
 | `MODEL_PATH` | text |  | yes | Source checkpoint (safetensors directory or single .safetensors). |
 | `--to` | text | `gguf` |  | Target format: gguf \| onnx \| tensorrt. |
-| `--bits` | integer | `4` |  | Quantization bits (1-16; respected by gguf). |
+| `--bits` | integer | `4` |  | Quantization bits (gguf: 4, 5, 8, or 16; 1-16 accepted for onnx/tensorrt). |
 | `--output`, `-o` | text |  |  | Destination directory (default: &lt;model_path>-&lt;to>). |
 
 ## `soup quickstart`
@@ -3358,7 +3386,7 @@ Usage: `soup registry list [OPTIONS]`
 | `--tag`, `-t` | text |  |  | Filter by tag. |
 | `--base`, `-b` | text |  |  | Filter by base model. |
 | `--task` | text |  |  | Filter by training task. |
-| `--limit`, `-l` | integer | `100` |  | Maximum number of entries to show. |
+| `--limit`, `-l` | integer | `100` |  | Maximum number of entries to show (1-1000; out-of-range values are clamped). |
 
 ### `soup registry promote`
 
@@ -3395,7 +3423,7 @@ Usage: `soup registry search [OPTIONS] QUERY`
 | Name | Type | Default | Required | Help |
 |---|---|---|---|---|
 | `QUERY` | text |  | yes | Keyword to search for |
-| `--limit`, `-l` | integer | `50` |  | Maximum number of matching entries to show. |
+| `--limit`, `-l` | integer | `50` |  | Maximum number of matching entries to show (1-500; out-of-range values are clamped). |
 
 ### `soup registry show`
 
@@ -3601,7 +3629,7 @@ Usage: `soup serve [OPTIONS]`
 | `--bank` | text |  |  | Path to a VeRA / VB-LoRA vector bank (JSON). Multi-tenant LoRA serving at MB-per-user: the per-token delta is v_u ⊙ Px, routed by the X-User-Id request header. Requires --backend transformers. (v0.71.12 #221) |
 | `--bank-strength` | float | `1.0` |  | Vector-bank delta strength multiplier. Ignored when --bank is unset. |
 | `--mole` | text |  |  | Path to a MoLE training output dir (mole_gate.pt + mole_manifest.json). Serves the base + N frozen task LoRAs with per-token gate blending at decode time. Requires --backend transformers; not combinable with --bank / --steer / --adapters. (v0.71.17 #259) |
-| `--kv-cache-type` | text |  |  | KV-cache type for decoding: q8_0 (8-bit quantized, needs hqq) / bf16 / f16 (cache dtype) / fp8 (vLLM+Hopper only). Transformers backend only — vLLM / SGLang routing is in the blocked tail. v0.71.14 (#140). |
+| `--kv-cache-type` | text |  |  | KV-cache type for decoding, on --backend transformers only: q8_0 (8-bit quantized cache, needs hqq), bf16 or f16 (cache dtype). fp8 is refused on every backend, Hopper GPUs included, and every other backend refuses this option. v0.71.14 (#140). |
 | `--tool-auth-token` | text |  |  | Require 'Authorization: Bearer &lt;token>' on the tool endpoints (/v1/tools/python, /v1/tools/bash, /v1/tools/web_search), and on /v1/thumbs, /v1/feedback and the adapter routes (/v1/adapters, /v1/adapters/activate/&lt;name>, /v1/adapters/deactivate). Without it, /v1/tools/python and /v1/tools/bash answer 401 on every bind and a non-loopback --host is refused. 16-128 characters of A-Z, a-z, 0-9, '\_' and '-', as secrets.token_urlsafe(32) makes. Env: `SOUP_TOOL_AUTH_TOKEN`. |
 
 ## `soup ship`
@@ -3634,7 +3662,7 @@ Usage: `soup ship [OPTIONS] [<command>] [ARGS]...`
 | `--push` | text |  |  | Post the verdict as a GitHub PR comment (owner/repo#N). Auth via GITHUB_TOKEN / GH_TOKEN; needs the `gh` CLI. |
 | `--device` | text |  |  | Device for the live run (cuda / cpu). |
 | `--chat-template-kwargs` | text |  |  | Live chat-template variables as a JSON object, e.g. {"enable_thinking":false}. |
-| `--gate` | text |  |  | Decision gate: loop-v2 = SHIP needs the --corrections learned, the --held-out edits not significantly worse and the suites holding; the task win is information only. Live run only. |
+| `--gate` | text |  |  | Decision gate: loop-v2 = SHIP needs --corrections learned, --held-out edits not significantly worse and the suites holding (live runs check inputs; --evidence replays stored gate results; task win is information only). |
 | `--corrections` | text |  |  | JSONL of corrections for --gate loop-v2: {edit_id, expected, original, paraphrases}. Check 1 asks both versions every paraphrase. |
 | `--held-out` | text |  |  | JSONL of held-out edits for --gate loop-v2: {edit_id, prompt, expected, original}. Check 2: the new version must not be significantly worse on them. |
 | `--judge-reference` | flag | off |  | Show the judge each task's `expected` answer as a reference (--task-mode judge_score or pairwise; live runs only). |
@@ -3786,7 +3814,7 @@ Usage: `soup train [OPTIONS]`
 |---|---|---|---|---|
 | `--config`, `-c` | text | `soup.yaml` |  | Path to soup.yaml config file |
 | `--name`, `-n` | text |  |  | Experiment name (auto-generated if not set) |
-| `--dry-run` | flag | off |  | Validate config and data without training |
+| `--dry-run` | flag | off |  | Validate config and data without training. Cannot be combined with --find-lr. |
 | `--resume`, `-r` | text |  |  | Resume from checkpoint: path to checkpoint dir ('auto' for latest); on the MLX backend, a path to a .safetensors adapter file instead. Not supported when training.relora_steps is configured, for task: unlearn or task: ppo, and on backend: mlx for a full fine-tune (lora.r: 0) or task: grpo |
 | `--wandb` | flag | off |  | Enable Weights &amp; Biases logging |
 | `--tensorboard` | flag | off |  | Enable TensorBoard logging (logs to output_dir/runs/) |
@@ -3832,6 +3860,7 @@ Usage: `soup train [OPTIONS]`
 | `--cloud` | text |  |  | Train on a cloud GPU instead of locally (v0.71.18 #16). Supported: modal, lambda, runpod. Renders a cloud app stub from the config (plan-only); use --cloud-submit to submit live. |
 | `--gpu` | text | `a100` |  | Cloud GPU type for --cloud. modal: t4, l4, a10g, a100, a100-80gb, l40s, h100. lambda: a10, a100, a6000, h100. runpod: a100, a40, h100, rtx3090, rtx4090. Default a100. A type another provider lists is refused with exit 2. |
 | `--cloud-submit` | flag | off |  | With --cloud, submit the rendered run live via the cloud's SDK or API (gated on respective provider token/API key). Default is plan-only (render + print the command). Lambda requires a registered SSH key. |
+| `--result-json` | flag | off |  | Emit a machine-readable dry-run result (preview). |
 
 ## `soup tui`
 

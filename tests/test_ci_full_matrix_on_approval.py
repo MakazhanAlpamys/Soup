@@ -49,6 +49,8 @@ evaluated by a small interpreter for exactly the operators they use.
 
 from __future__ import annotations
 
+import copy
+import functools
 import json
 import os
 import re
@@ -56,6 +58,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import textwrap
 from pathlib import Path
 from typing import Any
 
@@ -78,6 +81,7 @@ GATED_JOBS = (
     "pytorch-smoke",
     "transformers-floor",
     "core-floor",
+    "mcp-1-10-floor",
 )
 NIGHTLY_JOBS = ("typer-vendored",)
 #: The two gated jobs that are not required checks and never fail the build: they run in the
@@ -134,7 +138,10 @@ NIGHTLY_ONLY_CONTEXTS = frozenset(
 #: The two cells only a push to ``release/**`` runs. Not required, so not a merge gate.
 RELEASE_ONLY_CONTEXTS = frozenset({"test (windows-latest, 3.11)", "test (macos-latest, 3.11)"})
 #: The condition on the two jobs that wait for nothing: everything but a draft pull request.
-DRAFT_GATE = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+DRAFT_GATE = (
+    "github.event_name != 'pull_request' || (github.event.pull_request.draft == false "
+    "&& (github.event.action != 'labeled' || github.event.label.name == 'ci:full'))"
+)
 UNGATED_JOBS = ("plan", "lint")
 #: The pinned upstream stack, relative to the checkout: what a pull-request run and a push
 #: to ``main`` install under.
@@ -147,6 +154,7 @@ SWITCHED_JOBS = ("test", "pytorch-smoke", "torchao-contract", "mlx-smoke")
 #: ``transformers-floor`` installs under its own exact floor on every run it is part of.
 FLOOR_JOB = "transformers-floor"
 FLOOR_CONSTRAINTS = ".github/constraints/transformers-floor.txt"
+MCP_FLOOR_JOB = "mcp-1-10-floor"
 #: How a step refers to ``plan``'s choice.
 CONSTRAINTS_OUTPUT = "needs.plan.outputs.constraints"
 
@@ -154,10 +162,16 @@ CONSTRAINTS_OUTPUT = "needs.plan.outputs.constraints"
 # --- Reading the workflow ----------------------------------------------------
 
 
+@functools.lru_cache(maxsize=4)
+def _parsed_workflow(text: str) -> Any:
+    """Keyed by the text, so an edited or patched file is parsed again."""
+    return yaml.safe_load(text)
+
+
 def _workflow() -> dict[str, Any]:
-    data = yaml.safe_load(CI.read_text(encoding="utf-8"))
+    data = _parsed_workflow(CI.read_text(encoding="utf-8"))
     assert isinstance(data, dict), "ci.yml did not parse to a mapping"
-    return data
+    return copy.deepcopy(data)  # a caller may change what it gets
 
 
 def _triggers() -> Any:
@@ -503,6 +517,9 @@ def _release_for(context: dict[str, Any]) -> str:
 def _approval_for(context: dict[str, Any]) -> str:
     expression = _decide_step()["env"].get("APPROVAL")
     assert isinstance(expression, str), "the decide step must compute APPROVAL in its env"
+    if "steps" not in context:
+        # The approval probe's own script and gate are exercised in the head tests.
+        context = {**context, "steps": {"approval": {"outputs": {"current": "true"}}}}
     return _render(expression, context)
 
 
@@ -525,13 +542,13 @@ EVENTS = [
     pytest.param(_pull_request("opened"), "QUICK", id="pr-opened"),
     pytest.param(_pull_request("synchronize", labels=("bug",)), "QUICK", id="pr-push-other-label"),
     pytest.param(
-        _pull_request("synchronize", labels=("bug", LABEL)), "APPROVAL", id="pr-push-ci-full"
+        _pull_request("synchronize", labels=("bug", LABEL)), "QUICK", id="pr-push-ci-full"
     ),
     pytest.param(_pull_request("labeled", label=LABEL), "APPROVAL", id="adds-ci-full"),
     pytest.param(_pull_request("labeled", label="bug"), "QUICK", id="adds-other"),
     pytest.param(
         _pull_request("labeled", label="bug", labels=(LABEL,)),
-        "APPROVAL",
+        "QUICK",
         id="adds-other-while-ci-full",
     ),
 ]
@@ -651,10 +668,7 @@ class TestPlanDecision:
         }
 
     @pytest.mark.parametrize(("context", "kind"), EVENTS)
-    def test_the_decision_follows_the_event_and_the_current_labels(self, context, kind):
-        """RELEASE only for a push to release/**; FULL for that, the nightly run and a
-        manual dispatch; APPROVAL for a pull request whose CURRENT labels carry ci:full,
-        whichever event started the run."""
+    def test_the_decision_follows_the_event_and_the_approved_head(self, context, kind):
         assert _release_for(context) == ("true" if kind == "RELEASE" else "false")
         assert _full_for(context) == ("true" if kind in ("RELEASE", "FULL") else "false")
         assert _approval_for(context) == ("true" if kind == "APPROVAL" else "false")
@@ -819,9 +833,11 @@ class TestConcurrency:
         second = _group(_pull_request("labeled", label="bug", run_id="2"))
         assert first != second
 
-    def test_adding_ci_full_supersedes_the_quick_run(self):
+    def test_adding_ci_full_has_its_own_group(self):
         quick = _group(_pull_request("synchronize"))
-        assert _group(_pull_request("labeled", label=LABEL, run_id="2")) == quick
+        first = _group(_pull_request("labeled", label=LABEL, run_id="1"))
+        second = _group(_pull_request("labeled", label=LABEL, run_id="2"))
+        assert first == second != quick
 
     @pytest.mark.parametrize("action", ["opened", "synchronize", "reopened", "ready_for_review"])
     def test_every_other_pull_request_event_still_supersedes(self, action):
@@ -856,7 +872,7 @@ class TestConcurrency:
         """Renaming the label in one expression only would make the approval label either
         start a quick run or cancel nothing -- both silently."""
         event = _pull_request("labeled", label=label)
-        joins = _group(event) == _group(_pull_request("synchronize"))
+        joins = _group(event) == _group(_pull_request("labeled", label=LABEL))
         assert joins == (_approval_for(event) == "true")
 
 
@@ -905,6 +921,7 @@ def _decide(tmp_path: Path, *, release: str, full: str, approval: str) -> dict[s
         "RELEASE": release,
         "FULL": full,
         "APPROVAL": approval,
+        "EVENT_NAME": "pull_request",
         "GITHUB_OUTPUT": output.as_posix(),
     }
     result = subprocess.run(
@@ -1114,7 +1131,25 @@ class TestPinnedUpstream:
         """A new job that installs `.[dev]` on its own resolves the newest release on
         every pull request, which is the failure this switch removed."""
         installing = {name for name, job in _jobs().items() if _project_installs(job)}
-        assert installing == {*SWITCHED_JOBS, FLOOR_JOB, "core-floor", "typer-vendored"}
+        assert installing == {
+            *SWITCHED_JOBS,
+            FLOOR_JOB,
+            "core-floor",
+            "typer-vendored",
+            MCP_FLOOR_JOB,
+        }
+
+    def test_mcp_floor_pins_exact_versions_and_mcp_extra(self):
+        """Issue #3300: mcp-1-10-floor installs [mcp] and pins the MCP 1.10 SDK floor stack."""
+        job = _jobs()[MCP_FLOOR_JOB]
+        commands = _pip_commands(job)
+        assert len(commands) == 1, commands
+        command = commands[0]
+        names, extras = _requested(command)
+        assert extras == {"mcp"}
+        args = set(shlex.split(command, comments=True))
+        for pin in ("mcp==1.10.0", "pydantic==2.11.10", "pydantic-settings==2.10.1"):
+            assert pin in args, f"{pin} missing from {MCP_FLOOR_JOB} install command: {command}"
 
     def test_no_environment_variable_constrains_a_job_behind_its_command_line(self):
         """`PIP_CONSTRAINT` in an `env:` applies to every pip of that job on every run,
@@ -1157,7 +1192,7 @@ PINNED_ON_PR_AND_PUSH = frozenset(
     }
 )
 
-FLOOR, TOOL, CORE, NEWEST = "floor", "tool", "core", "newest"
+FLOOR, TOOL, CORE, NEWEST, MCP = "floor", "tool", "core", "newest", "mcp"
 #: Every other job that runs ``pip install``, and why it may do so without the pinned
 #: file. ``_why_not`` holds each entry to its reason.
 UNPINNED_ON_PURPOSE = {
@@ -1175,6 +1210,8 @@ UNPINNED_ON_PURPOSE = {
     (CI.name, "core-floor"): CORE,
     # Dedicated core-only lane with exact Typer/Click pins, asserted at runtime.
     (CI.name, "typer-vendored"): CORE,
+    # Dedicated MCP 1.10 SDK floor lane with exact pins, asserted at runtime.
+    (CI.name, MCP_FLOOR_JOB): MCP,
     ("codspeed.yml", "benchmark"): CORE,
     # NEWEST: started by a schedule or by hand, never by a pull request or a push, and
     # there to meet the newest release.
@@ -1301,7 +1338,7 @@ def _contexts(workflow: dict[str, Any]) -> list[dict[str, Any]]:
 
 def _why_not(kind: str, workflow: dict[str, Any], job: dict[str, Any]) -> list[str]:
     """What is wrong with *job* installing unpinned for the reason *kind*; empty if it holds."""
-    assert kind in (FLOOR, TOOL, CORE, NEWEST), kind
+    assert kind in (FLOOR, TOOL, CORE, NEWEST, MCP), kind
     problems = set()
     started_by = _events(workflow) & {*PR_AND_PUSH, "pull_request_target"}
     if kind == NEWEST and started_by:
@@ -1322,6 +1359,20 @@ def _why_not(kind: str, workflow: dict[str, Any], job: dict[str, Any]) -> list[s
                 problems.add(f"installs the extra {sorted(extras)}: {rendered}")
             if kind in (TOOL, CORE) and names & pinned:
                 problems.add(f"asks for {sorted(names & pinned)} by name, unpinned: {rendered}")
+            if kind == MCP:
+                if extras != {"mcp"}:
+                    problems.add(
+                        f"installs extras other than [mcp] ({sorted(extras or ())}): {rendered}"
+                    )
+                if names & pinned:
+                    problems.add(f"asks for {sorted(names & pinned)} by name, unpinned: {rendered}")
+                expected_pins = {"mcp==1.10.0", "pydantic==2.11.10", "pydantic-settings==2.10.1"}
+                args = set(shlex.split(rendered, comments=True))
+                missing = expected_pins - args
+                if missing:
+                    problems.add(
+                        f"missing expected pinned dependencies {sorted(missing)}: {rendered}"
+                    )
     return sorted(problems)
 
 
@@ -1409,6 +1460,30 @@ class TestEveryWorkflow:
             (FLOOR, f'pip install -e ".[dev]" -c {FLOOR_CONSTRAINTS}', ("push",), None),
             (FLOOR, 'pip install -e ".[dev]"', ("push",), "not under its floor file"),
             (FLOOR, f'pip install -e ".[dev]" -c {PINNED_CONSTRAINTS}', ("push",), "not under"),
+            (
+                MCP,
+                (
+                    'pip install -e ".[mcp]" "pytest>=7,<9" "mcp==1.10.0" '
+                    '"pydantic==2.11.10" "pydantic-settings==2.10.1"'
+                ),
+                ("pull_request",),
+                None,
+            ),
+            (
+                MCP,
+                (
+                    'pip install -e ".[dev]" "mcp==1.10.0" "pydantic==2.11.10" '
+                    '"pydantic-settings==2.10.1"'
+                ),
+                ("pull_request",),
+                "other than [mcp]",
+            ),
+            (
+                MCP,
+                'pip install -e ".[mcp]" "mcp==1.10.0"',
+                ("pull_request",),
+                "missing expected pinned dependencies",
+            ),
         ],
     )
     def test_a_reason_is_checked_and_not_trusted(self, kind, run, events, problem):
@@ -1507,8 +1582,10 @@ class TestADraftRunsNothing:
 
     @pytest.mark.parametrize("job", UNGATED_JOBS)
     @pytest.mark.parametrize(("context", "kind"), EVENTS)
-    def test_everything_that_is_not_a_draft_still_starts_them(self, job, context, kind):
-        assert _runs(job, context), kind
+    def test_non_draft_events_other_than_unrelated_labels_start_them(self, job, context, kind):
+        event = context["github"]["event"]
+        unrelated_label = event.get("action") == "labeled" and event["label"]["name"] != LABEL
+        assert _runs(job, context) is not unrelated_label, kind
 
     def test_marking_it_ready_starts_the_first_run(self):
         assert "ready_for_review" in _triggers()["pull_request"].get("types", [])
@@ -1733,9 +1810,189 @@ def _contributing() -> str:
     return " ".join(CONTRIBUTING.read_text(encoding="utf-8").split())
 
 
+MCP_FLOOR_JUNIT = "mcp-floor-junit.xml"
+MCP_FLOOR_TESTS = (
+    "tests/test_issue322_mcp2_compat.py",
+    "tests/test_mcp_engine_describe.py",
+    "tests/test_v07128.py::TestServerRoundTrip",
+)
+
+
+def _mcp_pytest_step_and_index() -> tuple[int, dict[str, Any]]:
+    steps = _jobs()[MCP_FLOOR_JOB].get("steps", [])
+    matches: list[tuple[int, dict[str, Any]]] = []
+    for index, step in enumerate(steps):
+        if "python" in str(step.get("shell", "")):
+            continue
+        for command in _shell_commands(str(step.get("run", ""))):
+            tokens = shlex.split(command, comments=True)
+            if tokens[:1] == ["pytest"] or tokens[:3] == ["python", "-m", "pytest"]:
+                matches.append((index, step))
+                break
+    assert len(matches) == 1, f"{MCP_FLOOR_JOB} must have one pytest step: {matches}"
+    return matches[0]
+
+
+def _mcp_skip_guard_step_and_script() -> tuple[dict[str, Any], str]:
+    pytest_index, _ = _mcp_pytest_step_and_index()
+    steps = _jobs()[MCP_FLOOR_JOB].get("steps", [])
+    matches: list[tuple[dict[str, Any], str]] = []
+    for step in steps[pytest_index + 1 :]:
+        run = str(step.get("run", ""))
+        match = re.search(r"python\s+-\s+<<['\"]?PY['\"]?\n(.*?)\n\s*PY\b", run, re.S)
+        if not match:
+            continue
+        script = textwrap.dedent(match.group(1))
+        if MCP_FLOOR_JUNIT in script and "xml.etree.ElementTree" in script:
+            matches.append((step, script))
+    assert len(matches) == 1, (
+        f"{MCP_FLOOR_JOB} must have one post-pytest JUnit skip-guard step: {matches}"
+    )
+    return matches[0]
+
+
+class TestMcpFloorNoSkips:
+    """PR #3340 review: mcp-1-10-floor must fail if any selected pytest test skips."""
+
+    def test_mcp_floor_pytest_generates_junit_report_for_all_required_tests(self):
+        _, step = _mcp_pytest_step_and_index()
+        assert step.get("continue-on-error") is not True
+        run = str(step.get("run", ""))
+        assert "|| true" not in run
+        tokens = shlex.split(run, comments=True)
+        assert f"--junitxml={MCP_FLOOR_JUNIT}" in tokens, tokens
+        for forbidden in ("-k", "--deselect"):
+            assert forbidden not in tokens, tokens
+        for target in MCP_FLOOR_TESTS:
+            assert target in tokens, (target, tokens)
+
+    def test_mcp_floor_skip_guard_runs_even_after_pytest_failure_and_counts_skips(self):
+        _, pytest_step = _mcp_pytest_step_and_index()
+        pytest_id = pytest_step.get("id")
+        assert pytest_id, f"{MCP_FLOOR_JOB} pytest step must define an id"
+        guard_step, script = _mcp_skip_guard_step_and_script()
+        assert guard_step.get("continue-on-error") is not True
+        condition = str(guard_step.get("if", ""))
+        assert "success()" in condition and "failure()" in condition, condition
+        assert f"steps.{pytest_id}.outcome == 'success'" in condition, condition
+        assert f"steps.{pytest_id}.outcome == 'failure'" in condition, condition
+        assert ".//skipped" in script
+
+    @pytest.mark.parametrize(
+        ("test_body", "expected_rc", "expected_output"),
+        [
+            ("def test_ok():\n    assert True\n", 0, "0 skipped"),
+            (
+                "import pytest\ndef test_skip_me():\n    pytest.skip('sdk mismatch')\n",
+                1,
+                "sdk mismatch",
+            ),
+            (
+                "import pytest\ndef test_import():\n    pytest.importorskip('no_such_pkg_3300')\n",
+                1,
+                "no_such_pkg_3300",
+            ),
+            ("def test_fail():\n    assert False\n", 0, "0 skipped"),
+            (
+                "import pytest\n"
+                "def test_fail():\n    assert False\n"
+                "def test_skip():\n    pytest.skip('still skipped')\n",
+                1,
+                "still skipped",
+            ),
+        ],
+        ids=["pass", "pytest-skip", "importorskip", "failure-no-skip", "failure-with-skip"],
+    )
+    def test_mcp_floor_skip_guard_behavior_with_real_junit_reports(
+        self, tmp_path, test_body, expected_rc, expected_output
+    ):
+        _, script = _mcp_skip_guard_step_and_script()
+        test_file = tmp_path / "test_sample.py"
+        test_file.write_text(test_body, encoding="utf-8")
+        report_file = tmp_path / MCP_FLOOR_JUNIT
+        subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-o",
+                "addopts=",
+                "-q",
+                f"--junitxml={report_file}",
+                str(test_file),
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert report_file.is_file(), "pytest must emit JUnit XML even on failure"
+        guard = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert guard.returncode == expected_rc, (guard.stdout, guard.stderr)
+        combined = f"{guard.stdout}\n{guard.stderr}"
+        assert expected_output in combined, combined
+
+    def test_mcp_floor_skip_guard_fails_if_junit_report_is_missing(self, tmp_path):
+        _, script = _mcp_skip_guard_step_and_script()
+        guard = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert guard.returncode != 0, (guard.stdout, guard.stderr)
+        assert MCP_FLOOR_JUNIT in guard.stderr
+
+
 def test_contributing_tells_contributors_about_the_label():
     assert f"`{LABEL}`" in _contributing()
 
 
 def test_contributing_says_a_draft_runs_no_ci():
     assert "A draft pull request runs no CI" in _contributing()
+
+
+class TestTheWorkflowIsParsedOncePerText:
+    """Parsing ci.yml takes a quarter of a second, and one test file asked for it 831 times."""
+
+    @pytest.fixture(autouse=True)
+    def counted(self, monkeypatch):
+        calls = []
+        real = yaml.safe_load
+        _parsed_workflow.cache_clear()
+        monkeypatch.setattr(yaml, "safe_load", lambda text: calls.append(1) or real(text))
+        yield calls
+        _parsed_workflow.cache_clear()
+
+    def test_the_same_text_is_parsed_once(self, counted):
+        first, second = _workflow(), _workflow()
+        assert first == second and len(counted) == 1
+
+    def test_changing_a_result_does_not_change_the_next_one(self):
+        changed = _workflow()
+        changed["jobs"]["test"]["steps"].clear()
+        changed["jobs"].pop("lint")
+        assert _workflow()["jobs"]["test"]["steps"] and "lint" in _workflow()["jobs"]
+
+    def test_another_text_is_parsed_again(self, counted, monkeypatch, tmp_path):
+        before = _workflow()
+        other = tmp_path / "ci.yml"
+        other.write_text("jobs: {}\n", encoding="utf-8")
+        monkeypatch.setattr(sys.modules[__name__], "CI", other)
+        assert _workflow() == {"jobs": {}} != before and len(counted) == 2
+        other.write_text("jobs: {lint: {}}\n", encoding="utf-8")
+        assert _workflow() == {"jobs": {"lint": {}}} and len(counted) == 3
+
+    def test_a_text_that_is_not_a_mapping_is_refused(self, monkeypatch, tmp_path):
+        other = tmp_path / "ci.yml"
+        other.write_text("- a\n", encoding="utf-8")
+        monkeypatch.setattr(sys.modules[__name__], "CI", other)
+        with pytest.raises(AssertionError, match="did not parse to a mapping"):
+            _workflow()

@@ -15,6 +15,7 @@
 - [Kernel Auto-Composition](#kernel-auto-composition)
 - [Cross-Document Attention Masking](#cross-document-attention-masking)
 - [Quant Menu — 9 Quantization Formats](#quant-menu--9-quantization-formats)
+- [When torch holds more memory than the card (Windows, WSL)](#when-torch-holds-more-memory-than-the-card-windows-wsl)
 - [Activation Offloading (Small-VRAM Large-Batch)](#activation-offloading-small-vram-large-batch)
 - [Layer Streaming (BETA, v0.72.0; NF4 v0.72.2; disk + wider archs v0.72.3)](#layer-streaming-beta-v0720-nf4-v0722-disk--wider-archs-v0723-preference-losses-v0724)
 - [Correctness First (v0.36.0)](#correctness-first-v0360)
@@ -316,6 +317,10 @@ forward this setting to their TRL/HF training arguments: `false` disables it
 and `true` enables it, including unquantized runs (`quantization: none`). These
 wrappers use full checkpointing for any enabled tier.
 
+When LISA uses native Transformers gradient checkpointing in SFT or pretraining,
+Soup enables DDP unused-parameter detection so each reduction can complete
+while inactive decoder layers are frozen.
+
 Distillation (`task: distill`), the classifier wrapper (`classifier`,
 `reranker`, `cross_encoder`) and Whisper ASR (`asr`) forward it to their HF
 training arguments the same way, and unlearning (`task: unlearn`), which trains
@@ -439,6 +444,14 @@ resolves the same card-aware `get_compute_dtype()`, rather than leaving those mo
 whatever `from_pretrained`'s bare default happened to pick.
 
 
+## When torch holds more memory than the card (Windows, WSL)
+
+On Windows and in WSL the driver does not refuse an allocation above the dedicated memory: it moves part of it to system memory and the run gets slower. Soup prints one `GPU memory:` line per run when torch holds more than the whole card. Nothing changes in the run.
+
+One measurement (RTX 5070 Laptop 8 GB, Windows, a 4B model in NF4, batch 4, 144 rows, six seeds): four runs stayed on the card and took 52 to 56 seconds; two had about 4 GB in shared memory and took 99 seconds. The same two seeds took 49 and 51 seconds when torch was limited to 93% of the card. A longer run of 432 rows with the same setup did not spill. A limit is not a fix for a batch that needs more than the card: it fails with out of memory where the paging still works.
+
+What helps: lower `training.batch_size` or `data.max_length`, or close other programs that use the card.
+
 ## Activation Offloading (Small-VRAM Large-Batch)
 
 Offload saved activations to RAM or disk during the backward pass to fit bigger effective batch sizes on smaller GPUs:
@@ -465,7 +478,9 @@ training:
   stream_source: auto          # 'auto' (same-host RAM), 'ram', 'disk' (v0.72.3)
   stream_ngram_source: auto    # Qwen4 PLE only: 'auto', 'ram', or read-only 'disk'
   stream_buffers: 2            # Double-buffering; range [2, 8]
+  # stream_resident_layers: auto  # Keep measured decoder layers in spare VRAM (CUDA SFT, RAM or async SSD source); see below
   stream_read_ahead: 2         # Disk tier only; range [1, 8]. N stages N-1 layers ahead, and each level costs one layer of pinned host RAM
+  # stream_ram_cache_mb: 14336 # Optional SSD-tier RAM hotset allocation ceiling in MiB; 0 disables it
   # stream_pin: false          # Force the pinned RAM store off (escape hatch) or on; unset = automatic. See below
   # stream_vram_override: 4_000_000_000   # Bytes to assume free (v0.73.x); see below
   # stream_vram_probe: true    # Decide the fit by MEASURING one step (sft only); see below
@@ -480,6 +495,8 @@ training:
 soup train --config soup.yaml
 ```
 
+**Single process only, for now.** Under `torchrun`, `accelerate launch` or `deepspeed` (`WORLD_SIZE` above 1), `soup train` refuses a `stream_layers: true` config at startup with "distributed layer streaming is not supported yet" ([#2585](https://github.com/MakazhanAlpamys/Soup/issues/2585)); run it as one process, or set `stream_layers: false` to train resident across the cards.
+
 **Model and tokenizer code.** With `training.stream_layers: true`, Soup uses
 Transformers' own implementation for the model config, the meta skeleton used by
 setup probes, and the streamed model. `--trust-remote-code` still reaches the
@@ -493,6 +510,111 @@ A Kimi K2 base is read the same way, through a guarded rewrite of its `config.js
 (see "Kimi K2" below).
 
 **How it works.** LoRA adapters + their gradients + optimizer state stay resident in VRAM (they are small). The frozen base lives in CPU RAM, page-locked when the machine allows it, and is streamed: each decoder layer is copied into one of two pre-allocated VRAM buffers on a dedicated CUDA stream while the previous layer is still computing, so the load overlaps the compute. Vocabulary-sized `embed_tokens` and an untied `lm_head` use one additional shared slot: the embedding is loaded for the model input, then the same allocation is reused for the output head, whose copy is issued right after the embedding lookup (`StreamPrefetcher.head_prefetch_layer`, default `0`) rather than at the last decoder layer, and the embedding is reloaded into it at the tail of that step's backward pass so the copy overlaps the remaining compute instead of blocking the next step's first lookup. Each decoder layer is read **twice** per step — once in the forward pass and once when the backward pass recomputes it — because `dL/dx = Wᵀ · dL/dy` needs the weights to reach the layers below. That is physics, not an implementation detail, and it is why streaming costs time.
+
+**Persistent decoder weights (opt-in).** `training.stream_resident_layers: auto`
+measures a forward/backward at the configured batch size and maximum context, then keeps a
+centred block of frozen decoder weights in private GPU slots. They are copied once during
+setup and reused across training steps; the other layers use the existing rotating buffers.
+An integer selects that many centred layers; `0` (the default) leaves ordinary streaming.
+The complete host store is retained. Precision does not change and base weights are not updated.
+
+The scope is dense text SFT on CUDA with the RAM tier or the async SSD source, and an AdamW
+optimizer. NF4 slots keep the packed weights and quantization sidecars; dense slots keep the
+stream dtype. On the SSD tier a resident layer is never read from disk again and is excluded
+from the `stream_ram_cache_mb` hotset. `auto` reports a fallback to ordinary streaming on
+CPU/MPS or a source that cannot coordinate; an explicit positive count refuses an unsupported
+or over-budget request. The config refuses it beside
+`activation_offloading` and a non-default `stream_recompute`, because those also spend the spare
+VRAM and their combined budget is not measured.
+
+The measured candidate must fit the smallest of 85% of physical VRAM, currently free plus
+reserved memory, and `stream_vram_override`, after a 64 MiB setup reserve and an estimated
+12 bytes per trainable parameter for future AdamW state. The setup probe runs forward and
+backward but no optimizer step; it preserves Torch RNG, adapter values and module training
+flags and requires pristine gradients. An automatic OOM or failed capacity check keeps the
+ordinary pool; a non-OOM execution error refuses the run. The ready message reports the
+persistent memory separately from the rotating buffers. Setup time is additional to training.
+
+This is a conservative capacity policy, not a speed selector: occupying more VRAM is not a
+promise of a faster step. Check speed and peak memory for the actual model and configuration.
+
+**Partial RAM cache for the SSD tier (opt-in).** If the full base does not fit in
+RAM, `training.stream_ram_cache_mb` can keep a fixed, centred hotset of frozen layers
+in host memory. The remaining layers continue through the existing async NVMe reader.
+Cached layers are read once at setup and skipped by subsequent speculative disk reads;
+they still use the ordinary GPU buffers and host-to-device copies. This is separate
+from `stream_resident_layers`, which keeps weights on the GPU; when both are set, the
+GPU-resident layers are chosen first and excluded from the hotset.
+
+The integer is an **allocation ceiling in MiB**, including power-of-two pinned arenas
+or pageable alignment slack. The layer count fits that ceiling and a conservative
+current-RAM allowance: 70% of available memory minus a 512 MiB future-runtime reserve.
+On Linux, visible cgroup hard limits, `memory.high`, and finite positive v1 soft-limit
+hints also constrain the allowance. Clean file-cache pages may be reclaimed; dirty,
+writeback, shared and unevictable pages and swap capacity are excluded. Limits and
+system settings are never changed. Singleton groups already held by ordinary staging
+are not duplicated. No fitting layer means ordinary disk streaming with a notice.
+
+`0` is the default and does not probe or allocate the hotset. Explicit `stream_source:
+ram` rejects a nonzero cache budget; `auto` uses the complete RAM store when it fits and
+reports that the partial cache is unnecessary. A cache allocation failure refuses with
+advice to lower the budget or disable pinning; SSD read and identity failures are
+propagated. Cached buffers stay alive until their outstanding copy events finish at
+teardown.
+
+The cache preserves original tensor bytes, including packed NF4 weights and sidecars;
+it adds no quantization, arithmetic kernel, activation retention or compilation.
+Setup preload consumes time and additional RAM. A speed benefit requires exposed SSD
+waiting and enough repeated reads to repay the preload; filling memory alone is not a
+speed guarantee.
+
+### Experimental partial RAM residency
+
+`training.stream_partial_ram` keeps a fixed subset of decoder layers in CPU RAM
+and sends only the remaining layers to the existing asynchronous disk reader.
+It is off by default. The supported path is **dense Llama, unquantized
+Transformers SFT, explicit disk tier**. CPU correctness tests pass; CUDA correctness,
+pinned-transfer lifetime and throughput still need hardware validation. It is refused
+beside `stream_ram_cache_mb` and `stream_resident_layers`: each decides which layers sit
+in host RAM or VRAM, and their combined budget is not measured.
+
+```yaml
+training:
+  stream_layers: true
+  stream_source: disk
+  quantization: none
+  batch_size: 1
+  stream_partial_ram:
+    limit_bytes: 8589934592     # example 8 GiB host allocation envelope
+    reserved_bytes: 4294967296  # example 4 GiB for other host users/safety
+    cache_bytes: 2147483648     # at most 2 GiB of resident allocations
+```
+
+These values illustrate the configuration, not a measured safe recipe. Choose
+reservations for the actual workload. The trainer also charges resident extras
+and RAM-backed auxiliary weights. It caps the envelope using free and physical
+RAM headroom, including visible Linux cgroup limits. Setup refuses the envelope
+when it cannot determine available memory. The source checks the envelope **before buffer
+allocation**: caller/trainer reservations + resident allocations + disk staging
+allocations + the largest selected shard's loading map must fit. Pinned arena
+rounding and pageable staging alignment overhead count against the envelope.
+An oversized plan is refused; it does not silently reduce reservations, change
+pinning or restart with another plan.
+
+Selection is stable first-fit in decoder order, retaining complete layers only.
+Embedding/head shards remain on the existing path. Cached layers are removed
+from the disk reader's path list, including speculative lookahead; get/release
+indices are remapped together. Cache loading reads each selected shard once.
+The cache is immutable throughout training and is released on runtime close;
+outstanding recorded transfer events are synchronized before cached storage is
+released. Constructor failures close any already-started disk reader.
+
+The envelope bounds accounted allocations, **not process RSS**. Python overhead,
+allocator retention, the OS page cache and unrelated processes are not controlled.
+There is no dynamic pressure-driven eviction. `resident_tensor_bytes_served` counts
+logical tensor requests served from RAM; it is neither physical SSD bytes saved nor a
+measured speedup. Runtime statistics distinguish resident tensor bytes, staging bytes,
+owned host allocations and the reserved peak including the loading transient.
 
 For streamed NF4 on CUDA, Soup follows bitsandbytes' own 4-bit dispatch. When
 bitsandbytes selects its custom fused GEMM, Soup executes that GEMM through a
@@ -531,6 +653,15 @@ Limits and refusals:
 - **Adapters on routed experts.** `moe_lora` is refused with this layout, because a streamed expert has nowhere to keep an adapter between its visits. Adapt attention or the shared expert instead.
 - **Older Soup versions.** A Soup from before this layout accepts a per-expert cache as reusable and then fails at install ("shard is missing decoder weights"). Delete the cache directory, or re-shard with `fused`, before going back to an older version.
 
+**Python expert prefetch.** In `build_streamed_model()` or `install_streaming()`, set
+`expert_pool=True`, `expert_prefetch=True` and `expert_prefetch_staging=2` on a
+`per_expert` cache to stage up to two upcoming experts from the same layer. One worker handles
+hints in forward visit order and in reverse visit order during backward. Prefetch defaults to
+off and uses one slot when enabled without a depth. Two slots use one additional aligned
+expert read buffer in pageable host memory. The pool's plan includes both the direct-read
+buffer and the prefetch buffers in `host_staging_bytes`. Grouped compute through
+`training.stream_experts` is incompatible with this option.
+
 **FP8 block-quantised bases (DeepSeek-V3 family).** Layer streaming keeps a frozen base off the card and streams it in layer by layer (layer-to-layer streaming, L2L: Pudipeddi et al. 2020). DeepSeek-V3 is published as an FP8 block-quantised checkpoint, and Kimi K2 uses the same format. Soup now shards such a checkpoint by dequantising it as it writes the layer cache, instead of refusing it. There is no config key for this: the format is detected from the checkpoint.
 
 What the format is:
@@ -542,6 +673,7 @@ What the format is:
 What the sharder does:
 - multiplies each FP8 weight by its block scales in fp32, cropping the last block at a ragged edge (DeepSeek's own dequantisation rule), and casts the result to the stream dtype;
 - stores it by the usual rules, so under `quantization: 4bit` the same weights become NF4 that would become NF4 from a bf16 checkpoint;
+- under `quantization: 4bit`, shards the NF4 **without double-quant**: an unset `training.bnb_4bit_use_double_quant` resolves to false for this base, and an explicit `true` loads with a warning. With double-quant on, the NF4 codec exceeds the per-block reconstruction bound (0.17 x the block absmax) on a block-scaled weight whose block scales span a wide range, and stays within it with double-quant off; `tests/test_fp8_nf4_double_quant_bound.py` shows it on integer-built FP8 data. On sampled weights, [a survey](../benchmarks/double-quant-prevalence-m5-2026-10-13.md) found blocks over the bound with double-quant on (at most 32% of one DeepSeek-V3 tensor and 8% of one Kimi K2 tensor, a median near zero) and none with it off; the effect on training quality is not measured. The cost is the un-double-quantised statistics: 0.5 instead of about 0.127 bit per parameter. `stream_nf4_scale_cache` is refused while it is off, because it caches the nested scales that are then not stored. Every other base keeps double-quant on by default;
 - keeps router weights in FP32 when the installed DeepSeek-V3 class declares strict FP32
   for them, including under BF16 and FP16 streaming. The correction-bias buffer stays FP32;
 - dequantises routed experts before they are stacked (`fused`) or written to their experts file (`per_expert`);
@@ -846,6 +978,30 @@ Set while `stream_layers: false` the key is rejected as a footgun, like the othe
 
 ### Sizing a streaming run (v0.72.3)
 
+**Early adapter memory check.** With `training.stream_layers` on CUDA, Soup resolves the
+LoRA targets and ranks on a model skeleton before loading checkpoint weights or preparing
+layer shards. The estimate uses the shapes of the resulting adapters, including per-module
+ranks and expert projections. Soup compares the persistent adapter tensors with free VRAM
+plus PyTorch's unused memory reserve, or with the byte limit set by
+`training.stream_vram_override`. This check also runs when `training.stream_vram_probe`
+is enabled.
+
+If the adapter exceeds the limit, Soup reports the required and available bytes. For a
+supported optimizer profile, the message breaks down the adapter weights, gradients and
+optimizer tensors. The estimate covers ordinary FP32 AdamW, SGD without momentum, Adagrad,
+RMSprop without momentum or centering, Adafactor without a first moment, and standard
+LoRA-FA. The non-paged 8-bit AdamW estimate is specific to bitsandbytes 0.50.2. Optimizer
+step counters stored on the CPU count toward host memory. When the optimizer cost is
+unknown, adapter weights alone can still trigger a refusal.
+
+Soup may suggest an attention-only target pattern or one that also includes shared experts
+if the smaller adapter fits. To use a suggestion, copy its
+`training.lora.target_modules` pattern and set `training.moe_lora: false`. Lowering the
+LoRA rank also reduces the adapter budget.
+
+A fitting adapter proceeds to the usual streaming setup. The later peak VRAM forecast still
+accounts for the memory needed by base buffers and activations.
+
 Streaming bounds the **weights**. It does nothing for activations or for the logits
 tensor, and both scale with `batch × seq`. On a large-vocabulary model that second term
 dominates everything else: measured on Qwen2.5-0.5B (vocab 151 936) at batch 8, S=512,
@@ -919,13 +1075,14 @@ of the logits term alone; the measured peaks are at the end of this section. The
 takes an explicit number of tokens from 16 to 8192; there is no default and no `true`, and
 unset is off.
 
-**What it costs.** Two `[batch, seq, hidden]` tensors in the stream dtype, which the
-pre-flight adds to its estimate: the gradient on the hidden states, filled chunk by chunk in
-the forward and handed to the backward, and its product with the incoming gradient. At
-2048 tokens, hidden 4096 and bf16 that charge is 34 MB for the two. They are not live at the
-same time as a chunk's logits, so charging both beside the logits term errs high. And a loop
-over the head, one matmul per chunk instead of one over the sequence; what that does to speed
+**What it costs.** The pre-flight adds two `[batch, seq, hidden]` tensors in the stream dtype
+to its estimate. The usual path fills the hidden-state gradient in forward and multiplies it
+by the incoming gradient in backward. With FP16 head logits, backward holds the hidden states
+and fills their gradient by recomputing the head one chunk at a time. That extra pass applies
+loss scaling before rounding to FP16 and keeps the live logits bounded by the chunk width.
+Recomputing the head adds backward compute. The end-to-end GPU training throughput impact
 has not been measured.
+At batch size 1, 2048 tokens and hidden size 4096, two 16-bit tensors cost about 34 MB.
 
 **What it gives up.**
 
@@ -983,6 +1140,21 @@ A run whose dense-retaining arm fits keeps it, unchanged, and so does one with `
 on: the measurement stays the authority there and the dense arm is left to it (a probe refusal
 then points at this arm). The choice is made by the pre-flight every streamed trainer shares (SFT,
 DPO, KTO, ORPO, SimPO, BCO and IPO); only `stream_vram_probe` is SFT-only.
+
+**Cut Cross-Entropy under streaming.** `use_cut_ce: true` with `stream_layers: true` (task
+`sft`) replaces the loss by `cut_cross_entropy.linear_cross_entropy` on the hidden states and
+the streamed output head; the logits are never built. It runs through the same hook as
+`stream_loss_chunk`, so it returns no logits and the `entropy` and `mean_token_accuracy`
+columns are not logged, and the rewind log is off for the run (the kernel returns no per-token
+losses; a notice says so). The pre-flight charges one chunk of logits. An output head
+with a bias is refused, because the kernel call reads only the weight. The kernel needs the
+`cut_cross_entropy` package and a card its Triton kernel supports; it is not exercised on CPU.
+Use `stream_loss_chunk` where it does not run.
+
+**With `training.l2l`.** The L2L window's head runs the same chunked loss when
+`stream_loss_chunk` is set. The window does not go through the model's forward; the forward hook
+stays installed for the forwards that do, so evaluation is chunked too. The step equals gradient accumulation with the chunked
+loss, bit for bit on CPU.
 
 **Refused.** At config load, as listed under "Rejected at config load" below: without
 `stream_layers`, for a task other than `sft`, with `data.format: raft`, and beside
@@ -1091,9 +1263,9 @@ establish CPU correctness, not CUDA performance or memory measurements.
 - `lora.use_dora` / `lora.use_vera` / `lora.init_strategy` other than `random` → these initialise from the real base weight, which is on the meta device under streaming
 - `moe_expert_quant` → expert quantization runs only in the resident model-construction path and would otherwise be silently ignored
 - `unfrozen_parameters`, `lisa_enabled`, `packing`, `multipack`, `use_fsdp2_compile`, `train_router_only`, `expand_layers` → each independently rewrites or re-freezes the same layers
-- `use_cut_ce` is refused with `stream_layers` (#1206): streamed setup does not install the resident CCE patch. Disable CCE to stream with the conservative full-logits budget, or disable streaming to use resident CCE. A tiny local streamed Llama was exercised through sharding, forward/loss and backward on CPU; this is no CUDA memory measurement.
-- `use_liger` / `use_flash_attn` → **not reached at all** under streaming (#1692). Both are read by the *resident* setup: Liger patches the MLP forward there, and flash-attn is handed to `from_pretrained` as `attn_implementation`. A streamed model is built by `from_config` with no attention argument and no Liger patch, and `_liger_applied` is never set, so `use_liger_kernel` misses `TrainingArguments` too. These are the switches you reach for when a streamed run will not fit, so they are refused rather than dropped; each is offered again once it is wired and shown to engage on a streamed model. On every task outside `{sft, tts}` they are already refused at config load (#806)
-- `stream_source` / `stream_ngram_source` / `stream_buffers` / `stream_read_ahead` / `stream_vram_override` / `stream_vram_probe` / `stream_nf4_scale_cache` / `stream_recompute` / `stream_expert_layout` / `stream_disk_kind` / `stream_pin` / `stream_loss_chunk` set while `stream_layers: false` → a footgun, refused
+- `use_cut_ce` with `stream_layers` runs Cut Cross-Entropy on the streamed output head instead of the resident patch (see "Cut Cross-Entropy under streaming" above). It is `task: sft` only and refused beside `data.format: raft`, `training.l2l` and `stream_loss_chunk`
+- `use_flash_attn` → **not reached at all** under streaming (#1692): it is handed to `from_pretrained` as `attn_implementation` by the *resident* setup, and a streamed model is built by `from_config` with no attention argument. It is refused rather than dropped. On every task outside `{sft, tts}` it is already refused at config load (#806). `use_liger` is accepted under streaming on Llama text SFT only; see [Liger inside streamed SFT](#liger-inside-streamed-sft-experimental).
+- `stream_source` / `stream_ngram_source` / `stream_buffers` / `stream_read_ahead` / `stream_vram_override` / `stream_vram_probe` / `stream_nf4_scale_cache` / `stream_recompute` / `stream_resident_layers` / `stream_ram_cache_mb` / `stream_partial_ram` / `stream_expert_layout` / `stream_disk_kind` / `stream_pin` / `stream_loss_chunk` set while `stream_layers: false` → a footgun, refused
 - `stream_expert_layout: per_expert` with `moe_lora` → refused: a routed expert streamed one at a time has nowhere to keep an adapter. On a base that is not `model_type: deepseek_v3` → refused at setup, before the weights are resolved
 - an FP8 checkpoint in any format other than DeepSeek-V3's block FP8, or an FP8 base that is not `model_type: deepseek_v3` → refused naming the supported format: at setup when `config.json` gives it away, otherwise before the cache is written. The block format itself is dequantised at shard time (see "FP8 block-quantised bases" above)
 - a pre-quantised bitsandbytes NF4 base (`unsloth/*-bnb-4bit`: `quant_method: bitsandbytes`, `load_in_4bit`, `bnb_4bit_quant_type: nf4`, `bnb_4bit_use_double_quant: true`, `bnb_4bit_compute_dtype: bfloat16`, `uint8` storage) is the one quantised source that streams, and only under `training.quantization: 4bit` on a dense decoder architecture (not `deepseek_v3` or `qwen4_exp`): it is imported into the layer cache byte for byte, with no dequantisation and no requantisation, and the cache is the same on every run device. The run needs a bfloat16 card (a float16 GPU and the CPU are refused), double quantisation left on and an unstriped cache, each refused by name before the weights are resolved. An import killed half way leaves a `.soup-nf4-import.<pid>.*` staging folder in the cache folder; the next run removes it before the disk pre-flight (a folder whose process is still running, another run of the same base, is left alone). The same base under `quantization: none`, and bitsandbytes 8-bit, FP4 or a base that is not double-quantised, stay refused like the other quantised sources
@@ -1109,7 +1281,7 @@ establish CPU correctness, not CUDA performance or memory measurements.
 - more than 8 distinct layer shapes in one shard index → refused. Staging is allocated per shape and a shape with one member takes a full slot at any depth, so an index whose every layer differed would hold most of the model in staging at once — page-locked when the box allows it and `stream_pin` is not false, a loud pageable fallback otherwise, and a refusal only under `stream_pin: true` on a CUDA target — which is what the disk tier exists to avoid. A real model has one to three
 - `stream_vram_probe` on any task other than `sft` → the probe runs a plain causal-LM step, which *is* the SFT step but is not a preference loss. Measured at one matching shape it is conservative there too (6.02 GB against a real DPO step's 5.30 GB, +13.5%), but one shape is not a validation, so it is not offered for `dpo`/`orpo`/`simpo`/`kto` yet
 - `stream_loss_chunk` on any task other than `sft`, or with `data.format: raft` → the chunked step rebuilds the causal-LM cross-entropy and returns no logits. A preference loss reduces the logits to per-token log-probs instead, and RAFT's weighted loss reads all of them (#1693)
-- `stream_loss_chunk` beside `use_cut_ce` → each replaces how the loss over the logits is computed. Refused before the `use_cut_ce` refusal above, with a message that names both fields (#1693)
+- `stream_loss_chunk` beside `use_cut_ce` → each replaces how the loss over the logits is computed. The message names both fields (#1693)
 - an architecture outside the supported list (llama / qwen2 / qwen3, including qwen3_5_moe text aliases / qwen4_exp text / mistral / gemma / gemma2 / gemma3_text / phi / phi3 / deepseek_v3) → named explicitly. `deepseek_v3` is the DeepSeek-V3 family (MLA attention, routed experts plus a shared expert); a Kimi K2 checkpoint uses the same decoder under `model_type: kimi_k2` and is admitted through the guard in "Kimi K2" above. Under `quantization: 4bit` its attention, shared-expert and dense-MLP projections are NF4 while the routed experts stay at the stream dtype: they are 3-D parameters, not `nn.Linear` modules, so a DeepSeek-V3 layer streams most of its bytes unquantised
 - a Kimi K2 config (`model_type: kimi_k2`) that transformers' DeepSeek-V3 class would compute differently from K2's own code → refused before any weight is resolved, naming every such field and its value (Kimi-K2-Thinking: `quantization_config.quant_method='compressed-tensors'`). The fields, and why each matters, are under "Kimi K2" above
 
@@ -1190,6 +1362,188 @@ output: ./output
 - **The prediction is not equally trustworthy at every sequence length.** Measured on a 4 GB RTX 3050 with SmolLM2-135M streamed in bf16 at batch 1, the formula over-predicts by 8% at seq 4352 (safe) and then **under-predicts — 0.934x the real peak at seq 5120 and 0.787x at 6144**. The grid it was fitted on only ever varied batch size, at seq 256 and 512, so long-context streaming is exactly where it has the least evidence behind it. If you are streaming at multi-thousand-token sequences, turn on `stream_vram_probe`. Record: [`benchmarks/gate-v0.73.1-measured-vram-fit.md`](../benchmarks/gate-v0.73.1-measured-vram-fit.md).
 - **The pre-flight reports the whole card on a capped or shared GPU** — `torch.cuda.mem_get_info()` is a device-level driver query and cannot see `set_per_process_memory_fraction`, a MIG slice, or another process on the same card. Set `training.stream_vram_override` to what your process may actually use; the check then refuses configurations that would exceed *that*, which is also how you rehearse a 4 GB card on a 16 GB one.
 - **Slower than you expected** — layer streaming trades time for memory. If the model already fits resident on your card, do not enable it.
+
+### Liger inside streamed SFT (experimental)
+
+On the **Llama text SFT / transformers** path, `use_liger` together with `stream_layers`
+installs instance-local Liger RMSNorm and/or SwiGLU forwards on the streamed model, after the
+streaming wrappers exist and before the measured VRAM probe. It does not use the resident
+model's global Liger patch.
+
+```yaml
+training:
+  stream_layers: true
+  stream_source: ram           # or disk (NVMe)
+  batch_size: 1
+  quantization: none           # or 4bit (NF4)
+  use_liger: true
+  liger_components: [rms_norm] # default when unset; or [swiglu], [rms_norm, swiglu]
+```
+
+Requires CUDA, working Triton/Liger imports and `liger-kernel==0.8.1` (other versions are
+refused until requalified: `pip install "liger-kernel==0.8.1"`). A missing dependency, a
+CPU/MPS device or a non-Llama architecture stops setup before base weights are resolved or
+sharded. `liger_components` is valid only with `use_liger` and `stream_layers`; an empty,
+duplicate or unknown selection is refused. Without `stream_layers`, `use_liger` behaves as
+before and `liger_components` is refused. `use_liger` with `stream_layers` also refuses
+`stream_recompute: off` and `auto`: the streamed RMSNorm saves its weight for autograd and
+relies on the checkpoint recompute to restore it, so keep the default `stream_recompute: on`.
+
+| Streamed operation | Implementation and boundary |
+| --- | --- |
+| RMSNorm | Decoder and final norms; Liger forward (a compatibility forward for width 4096), HF-ordered ATen backward |
+| SwiGLU | Liger fused BF16 forward and HF-ordered ATen backward; PEFT and dense/NF4 projections stay intact |
+| RoPE | HF implementation retained; selecting Liger RoPE is refused |
+| Cross entropy / fused linear cross entropy | HF/TRL loss and streamed head retained; neither Liger loss is enabled |
+
+Refused at config load, naming both fields: `fast_lora`, `use_cut_ce`, `l2l`, a non-SFT task,
+a non-transformers backend, a non-text modality and a non-boolean `gradient_checkpointing`.
+Each decoder always uses Soup's non-reentrant checkpoint under streaming. Parameter identity,
+PEFT names, periodic checkpoints and adapter reloads are preserved. SwiGLU requires a SiLU
+MLP, `pretraining_tp=1`, and no prior global Liger patch in the process. This integration
+keeps explicit rounding boundaries; it makes no speed or memory claim.
+
+### Layer-to-layer execution (`training.l2l`, BETA)
+
+A streamed run with `gradient_accumulation_steps: k` reads every layer once per micro-batch, so k times per optimizer step. `training.l2l: true` runs the step layer-major instead: each streamed layer is loaded once and runs all k micro-batches, the micro-batch activations wait in host memory between layers, and the backward walks the layers in reverse. The loss, the gradients and the random stream are those of gradient accumulation; only the number of weight reads changes. `l2l: false` (the default) leaves a `stream_layers` run exactly as it was.
+
+```yaml
+training:
+  stream_layers: true
+  l2l: true
+  batch_size: 1
+  gradient_accumulation_steps: 8      # k micro-batches per layer load
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| `l2l` | `false` | Layer-major step. Needs `stream_layers: true` and `task: sft` or `task: dpo` on the transformers text path. A bool only (`1` and `yes` are refused). |
+| `l2l_spill_dir` | `null` | Where activations that do not fit the host-RAM budget are spilled. Default: `_l2l_spill` in the run's output directory. |
+| `l2l_activation_codec` | `none` | How activations are stored between layers. Only `none` launches. |
+| `l2l_auto_k` | `false` | Let a memory planner choose k. Refused for now: it plans the window of a MoE model. |
+| `l2l_two_read_experts` | `false` | Experimental. Replay routing during recompute. |
+| `l2l_grouped_expert_routes` | `false` | Experimental. Gather expert routes in one `nonzero`. |
+| `l2l_route_preserving_mbr` | `false` | Experimental micro-batch routing (MBR) for DeepSeek-V3 MoE. Requires `per_expert` streaming and both expert switches above. |
+| `l2l_mbr_group_size` | `null` | Micro-batches per expert group. `null` uses the full accumulation window. An explicit size must be between 1 and `gradient_accumulation_steps`. |
+| `l2l_mbr_split_backward` | `false` | Backpropagate through the grouped experts, then through each micro-batch's attention, router and shared experts in L2L order. Refuses deferred decoder forward hooks. |
+| `l2l_mbr_ordered_backward` | `false` | Recompute in reverse micro-batch order so one backward per MoE layer accumulates adapter gradients in L2L order. Excludes split backward. |
+| `l2l_routing_oracle` | `false` | Replay the forward's expert IDs and scores during MBR backward. Requires a frozen native DeepSeek-V3 router and `l2l_activation_codec: none`. |
+| `stream_expert_gemm` | `native` | Set to `segmented` for native per-micro-batch matmuls and a direct expert backward, or `batch_invariant` for fixed-order Triton matmuls. Both require L2L, per-expert streaming and MBR. |
+
+Both settings require `stream_expert_layout: per_expert` with L2L. Routing replay reads a routed
+expert in the forward pass and again in its backward pass. Grouped routing gathers the hit
+experts and their token rows together. The tiny DeepSeek-V3 CPU tests found bit-equal losses and
+LoRA gradients with FP32 and BF16 autocast for the tested settings. CUDA parity is unverified.
+
+MBR leaves attention, routing and the shared experts per micro-batch. Each group dispatches its
+routed rows together, so each hit expert shares one pool lease per group in the forward and one
+in the backward. A supported deferred decoder hook also needs a lease during recompute.
+The group size and the backward switches require MBR to be enabled. With the native GEMM,
+split and ordered backward preserve the per-micro-batch expert operation shapes and the order of
+LoRA gradient accumulation. With both switches off, native grouping can change floating-point
+results.
+
+With `stream_expert_gemm: segmented`, each hit expert shares a lease across the group and
+runs native matmuls at each micro-batch's routed row count. Backward computes input and routing
+weight gradients directly, segment by segment. It defaults to split backward and honors
+`l2l_mbr_ordered_backward: true`. With `training.stream_experts` enabled, use `grouped` on CPU
+or `sequential` on CPU or CUDA.
+
+With `stream_expert_gemm: batch_invariant`, each expert computes its joined rows in one call
+using a fixed reduction order. The same order applies to input and routing-weight gradients.
+MBR uses split backward by default with this GEMM, and honors an explicit ordered backward
+setting. This mode requires CUDA, with compute capability 8.0+ for BF16. Split backward
+excludes deferred decoder forward hooks.
+
+With deterministic PyTorch kernels, MBR losses and LoRA gradients match per-micro-batch
+L2L using the same GEMM on the same GPU and software stack. Set
+`CUBLAS_WORKSPACE_CONFIG=:4096:8` before starting the process and enable
+`torch.use_deterministic_algorithms(True)` for the rest of the model.
+
+For CPU validation, callers of `L2LStep.run` can opt in with `mbr_decoupled_subwindow=True`.
+This backward mode leases each routed expert once per MBR group and preserves per-micro-batch
+expert math shapes. `mbr_recompute_subwindow` bounds the number of live attention, router and
+shared-expert graphs and defaults to one micro-batch. Detached activations are held for one
+expert group. Before backpropagating through a rebuilt subwindow, the step checks that its expert
+inputs, route IDs and gate weights match those used to compute the expert gradients.
+The mode requires the native pooled expert path and refuses batch-invariant GEMM,
+grouped expert compute, fused expert nodes, split or ordered backward, and deferred decoder
+forward hooks. This experimental mode is exposed through the step API pending GPU review.
+
+The routing oracle stores the selected expert IDs, sigmoid scores and normalization denominators
+in host RAM. MBR recompute uses the saved scores to differentiate the original routing weights.
+The trainer uses the streamed model's native BF16 or FP32 precision with autocast disabled for
+oracle windows. The step API also supports replay in decoupled backward. The checkpoint recipe
+records the setting and refuses resume when it changes.
+
+- **Scope.** Llama, Mistral and Qwen3.5 (`qwen3_5`, `qwen3_5_text`) models, and DeepSeek-V3-family MoE models streamed with `stream_expert_layout: per_expert`, on a single GPU. Dense models train in bf16, fp16 or fp32; a MoE model refuses fp16, which is not validated under the loss scale. A MoE model with the fused expert layout is refused at launch, before any weight is sharded, naming `stream_expert_layout`. On a MoE model every routed expert is read through one bounded buffer pool (the pre-flight charges its arena in place of the single in-flight expert), the backward leases each hit expert again, and a routing guard stops a step whose recompute routed tokens differently from its forward. Only the stateless SiLU activation can be recomputed. `l2l_auto_k` stays refused on a MoE model: its host-RAM window planner is not wired into the launch. `l2l` is refused beside `data.format: raft`, `prefix_tree` and `multipack`, which build their own trainer, and with any task but `sft` and `dpo`; a MoE model takes `sft` only. With `stream_loss_chunk` (task `sft`, dense models only) the window's head computes the same chunked loss, so the logits of one micro-batch never exist in full; a MoE model refuses it at launch. `use_cut_ce` is refused beside `l2l`.
+- **Refusals name the key.** An `l2l_*` key set while `l2l` is false, or `l2l: true` without `stream_layers: true`, is refused at config load with the key named.
+- **Spill directory.** The directory must resolve under `$HOME`, the working directory or the temp directory. The check uses `realpath` and `commonpath`, so a symlink or a Windows short name such as `RUNNER~1` is judged by where it really points. It is also refused at launch on RAM-backed, overlay and network filesystems, on a drive without the file size plus `max(1 GiB, 10%)` free, and where unbuffered I/O fails. When the weights stream from disk, the default directory is refused on the weights' disk; one you set there is allowed with a warning. Leftover spill files of dead runs are removed when training starts.
+- **`fp8_e4m3` is closed.** The activation store has an FP8 codec, but it is lossy and its gradients are not yet checked against the accumulation baseline, so `soup train` refuses it before the model loads: `training.l2l_activation_codec='fp8_e4m3' is not available yet: the launch supports 'none'. Set it to 'none'.`
+- **Recipe and resume.** L2L writes `l2l_recipe.json` with the requested and effective k,
+  activation codec, expert GEMM, expert and MBR settings. In an output directory used for L2L, each new checkpoint records
+  its own recipe or that it was saved with L2L off. Retained checkpoints keep their
+  provenance when a new run updates the output recipe. Resuming an L2L checkpoint
+  requires L2L to be on with the checkpoint's effective k, codec, expert GEMM, expert and MBR settings.
+- **Host RAM.** The expert pool's persistent staging counts against the RAM budget in both
+  tiers. With `stream_source: auto`, staging can push the run to the NVMe disk tier.
+- **k = 1** behaves like plain streaming.
+
+#### Grouped compute for routed experts
+
+Set `training.stream_experts: {}` to opt in on a streamed SFT run with
+`training.l2l: true` and `training.stream_expert_layout: per_expert`. The pool
+leases up to four routed experts at a time, processes both projections, then
+scatters their outputs in expert order. Expert weights stay frozen. The backward
+reloads each hit expert for input and routing-weight gradients.
+
+- `grouped` uses eager GEMMs on CPU and grouped cuBLAS on Linux CUDA BF16.
+  `sequential` uses one expert at a time as a reference.
+- `triton` uses the CUDA grouped GEMM and fuses the SwiGLU activation.
+  CUDA grouped cuBLAS is Linux only and calls the cuBLAS 12 or 13 library that PyTorch
+  itself loaded (no setting names another one). It requires a PyTorch build
+  with BF16 split-K control. Grouped CUDA NF4 restore also requires Triton.
+- `fused_nf4` requires `training.quantization: 4bit`, `native_rows_from: null`,
+  and CUDA BF16. It decodes packed weights inside the GEMM and supports up to
+  512 routed rows per expert per call. The standard OLMoE projection geometry
+  uses WMMA on Linux compute capability 8.6 and native GEMM for at most 128
+  rows. Other supported 32-aligned geometries use Triton.
+
+The weight arena, live activations, and projection calls have separate byte
+ceilings under `training.stream_experts`. The call ceiling is checked against
+every routed group before its layer reads expert weights. OLMoE requires the
+grouped opt-in, and disabled router logits and two-read replay. CUDA arithmetic can differ by backend. The run records the settings in
+`l2l_recipe.json` and checks them against the source checkpoint on resume.
+
+#### L2L for DPO
+
+`training.l2l: true` accepts `task: dpo` next to `sft`. The layer is still loaded once per
+optimizer step. A window loss replaces the cross-entropy head: it reproduces the loss of the
+installed TRL `DPOTrainer`, and the Hugging Face loop divides each micro-batch's loss by
+`len(window)`, the same as gradient accumulation does for DPO. The reference log-probabilities
+come from the frozen `ref` adapter, run without gradients through the same loaded layer, so the
+reference pass adds no layer load.
+
+Only DPO is ready. `orpo`, `simpo` and `kto` have a window loss in the code, but they did not pass
+the readiness rule (their runs are not verified to match gradient accumulation), so the config
+refuses them under `training.l2l`: `training.l2l supports task in ['sft', 'dpo']; got task='kto'.`
+
+Refused when the config is read, besides the SFT refusals above:
+
+- `task: dpo` with `dpo_beta_schedule` or `dpo_beta_end`. The L2L loss keeps beta fixed.
+- `task: dpo` with `neftune_alpha`. The reference forward draws NEFTune noise between the policy
+  forwards, an order the layer-major walk does not reproduce.
+- `task: dpo` with `dpo_ref_regen_epochs`. A regenerated reference would overwrite the `ref`
+  adapter between steps.
+
+`lora.dropout` above 0 is accepted, because TRL zeroes every `nn.Dropout` when it builds the DPO
+trainer.
+
+Refused when the trainer is built: a trainer whose loss is not plain sigmoid DPO against the `ref`
+adapter (`loss_type` other than `sigmoid`, `loss_weights` other than `[1.0]`, a `ref_model`,
+`precompute_ref_log_probs` on, `ld_alpha`, an `f_divergence_type` other than `reverse_kl`,
+`label_smoothing` other than 0, `use_weighting` on). A trainer that lacks one of these attributes
+is refused too, so a TRL that renames it stops the run instead of passing unchecked.
 
 ### Preference losses over streaming (v0.72.4)
 
@@ -1398,6 +1752,12 @@ the next run stops with the same message and leaves the copy in place.
 - `soup prune-layer-cache --model <base>` is a dry run: it lists the stale slots with sizes and exact paths. Only `--yes` removes them. Training never deletes.
 - Kept, never removed: the slot the run resolves to; the newest complete slot of the base (the `index.json` with the latest mtime), so a base with one complete slot never loses it; a slot with `index.json.resharding`; a slot holding a `.soup.*.tmp` file (a write in progress); a slot with no readable `index.json`.
 - Stripe folders sit outside the cache root. They are listed with sizes and are never deleted: remove them by hand.
+- Run pins are not discovered automatically. Pass `--keep <commit>` for each revision to
+  protect, in the dry run and with `--yes`. Repeat up to 64 times (duplicates count toward
+  the limit and are collapsed); commits must be full lowercase 40-hex strings. Protection
+  matches only `<this model's slug>@<commit>`, never a legacy bare-slug slot. A valid commit
+  with no matching slot stops the command with exit 1 before any deletion, so check the
+  model and commit if a pin is refused. Existing automatic protections still apply.
 
 ### Forward-only inference mode (API only, no CLI yet)
 
@@ -1729,7 +2089,7 @@ training:
 
   # Long-context (128k+ tokens)
   rope_scaling_type: dynamic  # RoPE scaling: linear, dynamic, yarn, llama3; sft/tts/pretrain on backend: transformers only
-  # use_ring_attention: true  # Sequence parallelism across GPUs
+  # use_ring_attention: true  # Refused at config load (#2044): no trainer applies ring attention; use rope_scaling_type instead
 
 data:
   max_length: 131072          # Up to 1M tokens supported
@@ -1908,7 +2268,7 @@ Three TrainingConfig bools extend the v0.28.0 FP8 menu. `fp8_attention` and `nvf
 torchao converters as of v0.71.21 (hardware-gated):
 
 - `fp8_attention: true` — requires `quantization_aware: fp8` AND a non-MLX, non-Unsloth backend (incompatible with `stream_layers: true`). Converts the attention projections (q/k/v/o and fused variants) to torchao float8 training on Ada or newer GPUs (the same gate as `quantization_aware: fp8`). A card, OS or torch build the gate refuses stops the run at setup, and so does a missing torchao (#835); a conversion-phase failure raises an honest "model may be PARTIALLY converted" error instead of training on a half-converted model, and a model with no attention projections stops too, instead of training on as a no-op (#1152).
-- `nvfp4: true` — FP4 training, SM 10.0 / 10.3 only, via torchao `NVFP4TrainingConfig` + `quantize_`, which replaces `nn.Linear` with `NVFP4Linear` and quantises the forward **and backward** GEMMs. (Through v0.75.0 Soup asked for `NVFP4Config`, a name torchao has never exported, so the flag degraded to a yellow advisory and a bf16 run — #826.) Gated to supported tasks (rejected on `task: distill` and tasks without v0.28 speed/memory wiring) + non-MLX, non-Unsloth + `modality: text` (incompatible with `stream_layers: true`); the card check fires at trainer construction. NVFP4 training runs on SM 10.0 (B200/GB200) and SM 10.3 (B300/GB300) only: torchao's backward pass rounds the gradients stochastically (`cvt.rs`), which the other Blackwell parts do not have, so on an RTX 50-series, RTX PRO Blackwell or DGX Spark card (SM 12.x) the first backward fails to compile (#2867). Any other capability is refused too: SM 10.1 and 11.0 were not measured, so they are not enabled. On those cards, as on a pre-Blackwell one, the flag prints a yellow `NVFP4:` line naming the card and the run trains in bf16, and `soup doctor` reports `NVFP4: hardware=no`. The fix makes the flag **reach** NVFP4 training — the linears really are replaced by `NVFP4Linear`. A training step on top of that has torchao's own requirements, which Soup does not check for you: the kernels are triton, and `nvfp4_mm_triton` raises `ValueError: requires M, K, N all divisible by 128` for a shape it cannot serve (`torchao/prototype/moe_training/nvfp4_training/nvfp4_linear.py`), so a model whose hidden/intermediate sizes are not multiples of 128 will fail there rather than train slowly.
+- `nvfp4: true` — FP4 training, SM 10.0 / 10.3 only, via torchao `NVFP4TrainingConfig` + `quantize_`, which replaces `nn.Linear` with `NVFP4Linear` and quantises the forward **and backward** GEMMs. (Through v0.75.0 Soup asked for `NVFP4Config`, a name torchao has never exported, so the flag degraded to a yellow advisory and a bf16 run — #826.) Gated to supported tasks (rejected on `task: distill` and tasks without v0.28 speed/memory wiring) + non-MLX, non-Unsloth + `modality: text` (incompatible with `stream_layers: true`); the card check runs at setup, when the trainer converts the model after the LoRA adapter is attached; `soup train --dry-run` does not ask it. NVFP4 training runs on SM 10.0 (B200/GB200) and SM 10.3 (B300/GB300) only: torchao's backward pass rounds the gradients stochastically (`cvt.rs`), which the other Blackwell parts do not have, so on an RTX 50-series, RTX PRO Blackwell or DGX Spark card (SM 12.x) the first backward fails to compile (#2867). Any other capability is refused too: SM 10.1 and 11.0 were not measured, so they are not enabled. On those cards, as on a pre-Blackwell one or a machine with no Blackwell device, **the run stops at setup** with the reason, and `soup doctor` reports `NVFP4: hardware=no`. A missing torchao, or one without `NVFP4TrainingConfig`, stops it the same way, and so does a `quantize_` that leaves the model partly converted: one that raises partway, or one that returns with fewer `NVFP4Linear` modules than it had `nn.Linear` targets (torchao leaves `nn.MultiheadAttention`'s `out_proj` out on purpose, so it is not counted). Every one of these messages ends with the way on: remove `training.nvfp4` to train in bf16, or run on SM 10.0 (B200/GB200) or SM 10.3 (B300/GB300). Until this release the flag printed a yellow `NVFP4:` line and the run trained in bf16 (#3249). The fix makes the flag **reach** NVFP4 training — the linears really are replaced by `NVFP4Linear`. A training step on top of that has torchao's own requirements, which Soup does not check for you: the kernels are triton, and `nvfp4_mm_triton` raises `ValueError: requires M, K, N all divisible by 128` for a shape it cannot serve (`torchao/prototype/moe_training/nvfp4_training/nvfp4_linear.py`), so a model whose hidden/intermediate sizes are not multiples of 128 will fail there rather than train slowly.
 - `unsloth_bnb_4bit: true` — promotes "Unsloth Dynamic 4-bit" from an implicit `backend=unsloth + quantization=4bit` combo to a named flag. Mutual rejection of inconsistent combos at config load.
 
 Cross-validator ordering picks the most actionable error: `quantization_aware='fp8'` prerequisite fires before the MLX rejection on `fp8_attention`, and task compatibility checks fire at config load before runtime trainer construction.
@@ -1966,3 +2326,33 @@ Autopilot also detects pre-quantized bases automatically - `TheBloke/Llama-2-7B-
 The advanced GGUF pipeline uses POSIX `O_NOFOLLOW` to defeat the TOCTOU race between the dispatch-time symlink check and the actual open of the calibration data — a crafted environment cannot race-swap the calibration file between validate and read.
 
 `soup deploy autopilot --measure` caches results at `~/.soup/deploy_autopilot_cache.json` keyed on `(base, profile, eval-tasks)`. Repeat invocations short-circuit; pass `SOUP_DEPLOY_AUTOPILOT_CACHE=<path>` to redirect (constrained to home / cwd / tempdir). The recommended candidate uses soft-fallback: first `OK` by insertion order, else the candidate with the smallest delta (least drop relative to its own baseline).
+
+## Packed-LoRA kernels (`training.packed_lora`)
+
+Triton kernels for the Qwen2 and dense Qwen3 QLoRA SFT step: NF4 decode (bit-identical to bitsandbytes), RMSNorm, RoPE with the q/k/v LoRA epilogue, SwiGLU, an int8 MLP input gradient with a start-up check, and a head and loss that never build the logits. A step drops the padding inside the batch and runs every layer on the remaining tokens. Each layer's saved activations stay on the GPU or go to pinned host memory instead of being recomputed, so a packed step does not use gradient checkpointing (`gradient_checkpointing` still applies to a step that has to run the stock forward). Off by default; the code is `soup_cli.kernels.packed_lora`, built on the Soup Kernel Challenge submission of team Luck, with ideas from teams 21, Null Pointers, DarkDaur and OrbiTeam.
+
+```yaml
+task: sft
+data: {max_length: 512}
+training:
+  quantization: 4bit
+  batch_size: 8                          # a number: the plan is made for batch_size x max_length tokens
+  lora: {r: 16, alpha: 32, dropout: 0}   # dropout must be 0 (Soup's default is 0.05)
+  packed_lora:
+    enabled: true
+    gpu_budget_mib: 7000     # a target for torch's peak allocated memory; unset = whatever fits stays resident
+    activations: auto        # auto | resident | offload
+    int8_backward: auto      # auto | auto_forward | on | stash | off (off = exact mode)
+    int8_rounding: grad      # grad = stochastic rounding of the gradients (default) | stochastic | nearest
+    on_unsupported: error    # error | stock
+```
+
+- **What `soup train` does.** Before it loads anything it checks the machine (Linux or WSL2, Triton, one visible CUDA GPU of compute capability 8.0 or newer with bf16), the model's config and the settings, and prints the memory plan. A run the kernels cannot take stops with every reason and the way out (`on_unsupported: error`, the default), or says why and trains the stock step (`on_unsupported: stock`). Pinned host RAM or GPU memory that is not free right now is refused unless `--allow-oom-attempt`. The generic hardware-fit estimate prices a run that checkpoints its activations and builds its logits, so it is skipped for a run the kernels take: the planner's estimate is the one checked against the card (`soup profile` still prices the stock step). `training.batch_size: auto` is refused, because the plan is made for the batch.
+- **While it trains.** The log carries `[packed_lora]` lines (the model it read, the int8 start-up check, the plan) and, at the end, `steps: N packed, M stock`. A step is stock when the kernels cannot take that batch, for example one that is not right-padded; the reason is counted and printed once. The trainer's `entropy`, `mean_token_accuracy` and `num_tokens` columns and the rewind log are fed as usual. Evaluation, generation, merge and save use the stock forward, with any table that was parked in host memory put back on the GPU first. The hook is on the model only while `trainer.train()` runs.
+- **Numerics.** `int8_backward: auto` runs the three MLP input-gradient GEMMs in int8 when a start-up check on the first layer passes (cosine of `d_x` against the compute-dtype path of at least 0.998 with stochastic rounding, 0.999 with round-to-nearest). `int8_rounding: grad` rounds the two gradient quantisers stochastically, which is unbiased; round-to-nearest zeroes every entry below half a step of its row's largest value, a bias that showed as a training loss drifting above plain Soup's in the challenge runs the kernels come from. `int8_backward: off` is the exact mode. Historical comparisons against the stock step before #2609 / #2683 are in [`benchmarks/packed-lora-gpu-tests-2026-11-08.md`](../benchmarks/packed-lora-gpu-tests-2026-11-08.md) (layers) and [`benchmarks/packed-lora-wired-2026-11-08.md`](../benchmarks/packed-lora-wired-2026-11-08.md) (a whole `soup train` run). Agreement with the current stock step on Qwen3-1.7B (three seeds, 500 steps, held-out loss included) is in [`benchmarks/packed-lora-qwen3-2026-12-01.md`](../benchmarks/packed-lora-qwen3-2026-12-01.md); Qwen2.5 still needs that run.
+- **Int8 forward (`int8_backward: auto_forward`, off by default).** As `auto`, and the forward's gate and up products run in int8 too, with the 64 input columns of largest mean magnitude (chosen on each layer's first batch; chosen again if a run is resumed) multiplied in the compute dtype. The result is approximate. Faster on a wide model: Qwen2.5-7B (hidden size 3584) on an RTX 5070 Laptop trained at 1.117 times the tokens per second of `auto` (one seed on this code; 1.115 to 1.127 with three seeds of its prototype), held-out loss within 0.036 % (bar: 0.1 %), torch peak allocated +0.11 %, reserved not higher. Slower on a narrow one: 0.95 times on Qwen3-0.6B (1024) on an RTX 3050 Laptop (12 steps). Below a hidden size of 1536 a line in the log says so. It is refused by name, not skipped, when the start-up gradient check fails, the start-up comparison with the plain arithmetic fails, the hidden size is under 128 or a step holds 16 tokens or fewer. Record, clocks and the mid-width row: [`benchmarks/packed-lora-int8-forward-2026-12-01.md`](../benchmarks/packed-lora-int8-forward-2026-12-01.md).
+- **Budget.** `gpu_budget_mib` is a target for torch's peak allocated memory, planned from a fit to measurements: an estimate with a margin (2 % of the budget plus 64 MiB) and a per-step guard that lowers the number of resident layers after a step that went over, not a guarantee. The planner keeps every 4-bit weight on the GPU and spends the rest on the saved activations of the last layers, then on the lm_head and the embedding; the others go to pinned host memory, which is the price of a small budget (`soup train` checks it against the free RAM). A budget below the floor of the model and batch is refused with the smallest budget that works.
+- **Scope.** `task: sft`, `backend: transformers`, text, `quantization: 4bit` with double quantisation, `lora.dropout: 0`, one GPU, Linux (WSL2 included), compute capability 8.0 or newer. Qwen2 and dense Qwen3 (`qwen3`; the whole-run record is on Qwen3-1.7B on one card, so other Qwen3 sizes rest on the layer tests). Qwen3 MoE and every other architecture are refused. Refused with the reason beside the other kernel switches: other architectures and tasks, DoRA, VeRA, `use_liger`, `use_cut_ce`, `fast_lora`, `use_flash_attn`, `packing`, `multipack`, `neftune_alpha`, `stream_layers`, `activation_offloading`, GaLore, LoRA-FA, LISA, Spectrum, `quantization_aware: fp8`, RAFT rows. fp16 on a T4 is not validated with the current kernels.
+- **Support is probed, not tabulated.** At start-up the kernels run on tiny inputs against PyTorch, the NF4 decoder is compared with bitsandbytes on the first weight, and the signature of torch's private memory-efficient attention ops is read from the installed torch.
+
+Packed steps use fp32 residuals and normalization. Stock steps retain Soup's k-bit precision policy, including bf16 embeddings and norms when both the loaded weights and the compute dtype are bf16.

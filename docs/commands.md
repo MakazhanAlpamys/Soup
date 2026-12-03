@@ -71,6 +71,7 @@ soup eval human --model-a ./a --model-b ./b --input p.jsonl   Human A/B evaluati
 soup eval gate --suite gate.yaml              Run eval-gate suite standalone
 soup eval quant-check --before X --after Y --tasks t.jsonl  Before/after quantization eval (OK/MINOR/MAJOR verdict)
 soup eval retention --model <m> --label v3 [--adapter <dir>] [--add-task NAME=PATH ...] [--record] [--threshold 0.05] [--ledger retention.json] [--output r.json] [--config soup.yaml] [--chat-template-kwargs JSON] [--require-history]  Accumulated forgetting across a series of versions: every control task vs its best-ever score (exit 0=no regression / 2=regression / 3=usage / 1=runtime)
+soup eval export-check --adapter A --exported M --prompts p.jsonl  Verify a merged HF or GGUF export preserved adapter behavior
 soup eval design <data> --goal "..."          Draft an eval suite from training data + goal
 soup eval discover <data>                       Discover a held-out canary set
 soup eval lock <design>                         Freeze a design as a checksummed suite
@@ -104,7 +105,7 @@ soup sweep --config soup.yaml --sweep-config sweep.yaml  Sweep from a standalone
 soup diff --model-a ./a --model-b ./b         Compare two models
 soup data inspect <path> [--image-dir <dir>]  View dataset stats; optionally override vision image directory
 soup data validate <path>                     Check format (auto-detect)
-soup data doctor <path> --model <id>          Chat-template compat report: 8 checks, OK/MINOR/MAJOR
+soup data doctor <path> --model <id>          Chat-template and answer checks, OK/MINOR/MAJOR
 soup data doctor <path> --model <id> --show-mask N  Per-token trained/masked colouring via the real collator
 soup data lint <path>                         Preference-data linter: length bias, near-dups, chosen==rejected
 soup data clean <path> [-o out]               Sanitize dataset: control chars, zero-width spaces, empty turns
@@ -135,12 +136,13 @@ soup data split <path> --val 10 --test 10    Split into train/val/test
 soup data split <path> --val 500 --absolute  Split with absolute counts
 soup data split <path> --val 10 --stratify category  Stratified by field
 soup data split <path> --val 10 --stratify-semantic --num-clusters 5  Semantic stratified split
+soup data split <path> --test 10 --by-time created_at --embargo-days 7  Oldest rows train, newest rows test
 soup data search "code instructions"         Search HuggingFace Hub for datasets
 soup data search --sort likes --limit 10     Sort and paginate search results
 soup data preview teknium/OpenHermes-2.5     Preview remote dataset metadata
 soup data download user/dataset -o data.jsonl  Download HF dataset as JSONL
 soup data download user/ds --samples 1000    Stream first 1000 samples
-soup data register --name my-ds --path d.jsonl --format alpaca  Register dataset
+soup data register --name my-ds --path d.jsonl --format alpaca  Record dataset in local registry (~/.soup/datasets.json; soup.yaml takes the file path)
 soup data unregister --name my-ds            Remove from registry
 soup data push --input d.jsonl --hf-dataset user/name  Upload local JSONL as HF dataset
 soup data push --input d.jsonl --hf-dataset u/n --hub modelscope|modelers  Upload to an alternative hub
@@ -157,7 +159,7 @@ soup data score --input rows.jsonl            Composite quality scorecard (PII +
 soup data score --input rows.jsonl --benchmark-file benchmark.jsonl --threshold 0.8  Score with real n-gram comparison texts
 soup data score ... -b gsm8k --benchmark-file benchmark.jsonl  Labels are validated only, not corpus selectors; all file texts are compared
 soup data decontaminate --input rows.jsonl --benchmark-file benchmarks.jsonl  Drop rows overlapping the benchmark texts in that file
-soup data leakage --train train.jsonl --eval eval.jsonl [--json] [--samples 5]  Read-only exact input-text overlap (0 clean, 2 overlap, 3 input)
+soup data leakage --train train.jsonl --eval eval.jsonl [--near-duplicates] [--json]  Read-only input-text overlap (0 clean, 2 overlap, 3 input)
 soup data toxicity --input rows.jsonl -o tox.jsonl  Flag abuse-keyword matches (heuristic)
 soup data langdetect --input rows.jsonl -o tagged.jsonl  Tag each row with language code
 soup data pii --input rows.jsonl -o pii.jsonl  Flag rows containing email/phone/SSN/credit-card
@@ -169,6 +171,7 @@ soup profile --config soup.yaml --json       Profile JSON on stdout; diagnostics
 soup profile --model Qwen/Qwen2.5-7B-Instruct --gpu rtx5070 --method qlora  Will a model fit, without a soup.yaml
 soup cost --config soup.yaml                 Estimate training cost in USD across providers
 soup cost --config soup.yaml --gpu H100      Estimate training cost for specific GPU
+soup cost --config soup.yaml --gpu H100 --history  Estimate duration and cost from comparable local single-GPU SFT runs, with an observed range
 soup cost --config soup.yaml --json          Cost JSON on stdout; diagnostics on stderr
 soup prune-layer-cache --model org/base [--yes]   List stale layer-stream cache slots; --yes removes them
 soup adapters list ./output/                 Scan for LoRA adapters
@@ -193,7 +196,7 @@ soup migrate --from llamafactory config.yaml  Import config from LLaMA-Factory
 soup migrate --from axolotl config.yml        Import config from Axolotl
 soup migrate --from unsloth notebook.ipynb    Import config from Unsloth notebook
 soup migrate --from llamafactory c.yaml --dry-run  Preview without writing
-soup recipes list                             List all 184 ready-made recipes
+soup recipes list                             List all 188 ready-made recipes
 soup recipes show llama3.1-8b-sft            Print recipe YAML
 soup recipes show qwen3.5-0.8b-dpo           Print the tiny Qwen3.5 text-preference recipe
 soup recipes use llama3.1-8b-sft             Copy recipe to soup.yaml
@@ -282,7 +285,7 @@ soup bench <model>                            Inference speed + memory (same as 
 soup bench infer <model> --p50 --p95          Bench with tail-latency percentiles (v0.53.9)
 soup bench infer <model> --cuda-graphs         Bench with experimental CUDA graph decode
 soup bench train --config soup.yaml --steps 20 --warmup 3 -o bench-train.json  Timed SFT steps; exits 1 when the model was not training (#836)
-soup bench <model> --backend auto             Auto-detect transformers/mlx backend (v0.53.9)
+soup bench <model> --backend auto             Measures transformers; another backend is refused, an auto-detected one is named (#1811)
 soup serve --model ./output --reasoning-parser deepseek-r1   Strip <think> blocks from responses (v0.53.9)
 soup docs search <query> [-k N] [-f json]  Offline BM25 search over the guides; -f json prints the hits as a JSON array
 soup doctor [--nccl] [--disk] [--config F]    Check environment (optionally check NCCL bandwidth, media type; --disk ~9s cold / ~2.4s warm).
@@ -299,7 +302,7 @@ soup adapters verify <adapter> [--strict] [--public-key <pem>] [--cert-identity 
 soup adapters check <adapter> [--json]        Is the adapter trained? Total/per-layer ||dW||_F, live fraction, all-zero lora_B, leaked .inner. keys; ends in alive or inactive: <reason> (exit 0 / 2; 1 = usage error)
 soup adapters check-safetensors <adapter> [--strict]  Refuse pickle / PyTorch-classic weights
 soup adapters merge ... [--license <id>] [--license-override <reason>] [--allow-unscanned]  License + backdoor-scan gates (auto-detect license; scan FAIL refused)
-soup adapters arithmetic "coder + 0.5*math - toxic" --adapter coder=<p> --adapter math=<p> --adapter toxic=<p> -o <out> [--allow-unscanned --allow-cross-base]  Task-vector algebra over LoRA adapters (add/scale/negate; same-rank; scan + same-base gated) (v0.71.34)
+soup adapters arithmetic "coder + 0.5*math - toxic" --adapter coder=<p> --adapter math=<p> --adapter toxic=<p> -o <out> [--rank <N>] [--allow-unscanned --allow-cross-base]  Task-vector algebra over LoRA adapters (add/scale/negate; same-rank fast path; mixed-rank concat with LoRA/rsLoRA scaling; optional SVD rank cap; scan + same-base gated) (v0.71.34)
 soup attest emit ... [--sign unsigned|ed25519|sigstore] [--key <pem>] [--interactive-oidc] [-o att.json]  in-toto/SLSA-3 attestation; Sigstore requires -o
 soup attest verify <statement> --signature <sig> [--public-key <pem>] [--cert-identity <san> --cert-oidc-issuer <url>]  Verify ed25519/Sigstore attestation signature
 soup airgap-bundle --model <m> --output <out.tar> [--repro-receipt <r.json>]  Signed tarball for data-diode transfer (embeds repro-receipt)
@@ -404,6 +407,55 @@ soup --version                                Show version (prints the same text
 soup --verbose <command>                      Full traceback on errors
 ```
 
+### Documentation search ranking
+
+`soup docs search "<query>"` uses offline BM25 in the base install. It needs no
+model download or optional dependency. `--top-k` / `-k` and `--format` / `-f`
+(`table` or `json`) keep their existing behavior. Search results can change for
+the same query; a successful search still exits with code 0.
+
+The literal query keeps its original BM25 contribution, including repeated
+terms. A small set of query-side rules adds lower-weight terms:
+
+| Prose input | Added term and weight | Inactive example |
+| --- | --- | --- |
+| `Mac` or `Macs` | The other form, at 0.70 | `foo/mac`, `--macs`, `C:\\mac` |
+| `Mac`/`Macs` with `train`, `training` or `fine-tune` | `mlx`, at 0.65 | `Mac address` |
+| `continue training` | `resume`, at 0.65 | `--continue training` |
+| `batch size` | `batch-size`, at 0.65 | `--batch size` |
+
+Each inferred term contributes once and is omitted when already present
+literally. Rules inspect whole input tokens before flag/path decomposition.
+Numbers and units such as `24GB`, dotted keys, paths and version strings are
+not rewritten.
+
+The prose phrases `without a reference model`, `without reference model`,
+`no reference model` and `reference-free` add an 8-point bonus to an already
+matching section whose own heading explicitly says `no reference model`,
+`without [a] reference model`, `reference-free` or `reference free`. The rule
+applies to every matching heading; it does not map generic `preference` to
+ORPO. `--no reference model` does not activate the phrase rule.
+
+The section's own heading receives an additional signal from unique literal
+alphabetic prose terms. The bonus is 0.30 times the sum of their positive
+BM25 IDFs, capped at 25% of the section's score. Ancestor breadcrumbs already
+participate in BM25 and receive no separate boost. Scores are combined before
+the result cutoff, with ties still ordered by ascending document ID. Nonpositive
+results remain excluded.
+
+All rules run at query time. Existing version-1 index caches remain valid and
+are not rewritten by a cache hit. JSON results still have exactly `doc_name`,
+`section`, `heading_prefix`, `text` and `score`.
+
+### Estimating training time from local runs
+
+Pass `soup cost --history --gpu <label>` to use the median seconds per
+optimizer step from at least three comparable single-GPU text SFT runs. The
+reported range comes from the fastest and slowest of those runs. A matching run
+must have recorded that it started without resuming on one CUDA device. If
+there are too few matches or the step count cannot be estimated from rows and a
+fixed batch size, Soup gives its model-based estimate and explains the fallback.
+
 ### Choosing the device for `soup infer`, `soup chat` and `soup diff`
 
 `--device` decides where these commands load the model. Without it, the
@@ -506,8 +558,8 @@ printed to stderr; it is 16-128 urlsafe-base64 characters, the same shape
 }
 ```
 
-The registry is identical across transports — same tools, same schemas, same
-`--allow-mutating` / `--allow-execute` gating. Only the wire changes.
+All transports advertise the same tool descriptors and input schemas.
+`--allow-mutating` enables planning on every transport. `--allow-execute` is stdio-only.
 
 **Security:**
 - **The token is required and there is no opt-out.** A loopback listener is
@@ -528,12 +580,47 @@ The registry is identical across transports — same tools, same schemas, same
 The network transports need `mcp >= 1.10.0` — streamable HTTP landed in 1.8.0
 and rebinding protection in 1.10.0 — which is the floor `soup-cli[mcp]` pins.
 
-The server exposes 14 read-only tools — `advise`, `data_inspect`,
+The server makes 15 ungated tools callable by default — `advise`, `data_inspect`,
 `data_validate`, `data_score`, `data_doctor`, `recipes_search`, `recipes_show`,
 `runs_list`, `runs_show`, `registry_list`, `registry_show`, `profile`,
-`diagnose_evidence`, `ship_evidence` — each returning JSON. Two **plan-only**
+`diagnose_evidence`, `ship_evidence` and `engine_describe` — each returning JSON. Two **plan-only**
 mutating tools (`train_start`, `export`) are gated behind `--allow-mutating`
 (`"args": ["mcp", "serve", "--allow-mutating"]`); when `--allow-mutating` alone is active, they only render the exact command that would run — they never execute training or export.
+
+The `runs_list` and `runs_show` tools return status, metrics, base model
+and artifact information. Local absolute model and artifact paths use
+project-relative or shortened display names. For failure handling, use
+`has_error` and `exit_code`. If you used `config_json` or `error_message`
+from a run response, use `soup runs show RUN_ID` locally to see the recorded
+configuration and full error. Process and execution bookkeeping fields
+(`pid`, `command_digest` and `log_path`) stay in the local tracker.
+
+### Engine tool manifest
+
+Call `engine_describe` with omitted arguments or an empty object. It returns
+one JSON object with `contract_version: 1`, the display `soup_version`, the
+startup `transport` (`stdio`, `sse` or `http`), effective `gates` (`mutating` and
+`execute`), and a name-sorted `tools` array of `{name, level}` objects. Input with
+extra keys returns `soup.engine.invalid_arguments` as an MCP tool error.
+
+There are 15 enabled tools by default, 17 with `--allow-mutating`, and 19 with
+stdio `--allow-execute`. Execution implies mutation permission. The manifest
+reports startup permissions. Enabled tools still enforce their own argument,
+authorization and confirmation checks. `tools/list` advertises all 19
+descriptors, including the stubs that refuse calls when their gate is disabled.
+
+Clients can negotiate capabilities with `contract_version`. Compatible added
+tools and optional fields fit version 1. An incompatible change to the manifest,
+tool level or availability requires a new version.
+
+Every tool in `tools/list` carries MCP hints about **side effects**.
+`readOnlyHint: true` means the tool does not modify its environment.
+The server applies the **gate level** stored on each registry entry and
+reports enabled tools and their levels in `engine_describe`. There are 15
+ungated read-level tools, two plan tools (`--allow-mutating`), and two
+execute tools (`--allow-execute` over stdio).
+
+Nine tools advertise `readOnlyHint: true`: `advise`, `data_inspect`, `data_validate`, `recipes_search`, `recipes_show`, `profile`, `diagnose_evidence`, `ship_evidence` and `engine_describe`. Six read-level tools can write benign state and advertise `readOnlyHint: false, destructiveHint: false` and no `idempotentHint` (a repeat call is not promised to change nothing; for example a registry read re-applies file permissions): `runs_list`, `runs_show`, `registry_list` and `registry_show` (opening the local database creates or migrates it, and reading a run rewrites a stale `running` row whose process is gone), `data_doctor` (it can fill the Hugging Face tokenizer cache) and `data_score` (the optional presidio engine can download a spaCy model); those last two also advertise `openWorldHint: true`, and `profile` advertises `openWorldHint: false` (it never downloads). `train_start` and `export` advertise `readOnlyHint: false, destructiveHint: false` (they run nothing; under `--allow-execute` `train_start` writes a new run directory under `.soup/mcp-runs/` and both issue a one-time token; neither deletes or overwrites a user file or a live plan, and issuing a token only drops expired plan tokens held in memory as housekeeping); `train_execute` and `export_execute` advertise `readOnlyHint: false, destructiveHint: true`.
 
 `--allow-execute` implies `--allow-mutating` and enables full background subprocess execution via two execution tools (`train_execute` and `export_execute`). Execution requires a server-issued one-time confirmation token returned during the planning phase (`train_start` or `export`). The token state is kept in-memory with a 5-minute TTL and is consumed before subprocess invocation.
 

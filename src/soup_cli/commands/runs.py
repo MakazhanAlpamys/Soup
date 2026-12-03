@@ -905,21 +905,29 @@ def curriculum_curve(
 
     rows = []
     max_lines = 100_000
-    with open(real, "r", encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError as exc:
-                console.print(
-                    f"[red]history malformed: line {lineno} is not valid JSON[/]"
-                )
-                raise typer.Exit(2) from exc
-            if len(rows) > max_lines:
-                console.print("[red]history exceeds 100k-row cap[/]")
-                raise typer.Exit(2)
+    try:
+        with open(real, "r", encoding="utf-8-sig") as fh:
+            for lineno, line in enumerate(fh, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    console.print(
+                        f"[red]history malformed: line {lineno} is not valid JSON[/]"
+                    )
+                    raise typer.Exit(2) from exc
+                if len(rows) > max_lines:
+                    console.print("[red]history exceeds 100k-row cap[/]")
+                    raise typer.Exit(2)
+    except UnicodeDecodeError as exc:
+        name = strip_control(os.path.basename(candidate))
+        console.print(Text(
+            f"Cannot read curriculum history {name!r} as UTF-8. Save it as UTF-8 and retry.",
+            style="red",
+        ))
+        raise typer.Exit(1) from exc
     if not rows:
         console.print("[yellow](no curriculum history rows)[/]")
         return

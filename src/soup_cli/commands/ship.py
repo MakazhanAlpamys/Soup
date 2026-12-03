@@ -45,6 +45,7 @@ from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     List,
@@ -343,11 +344,10 @@ def _validate_judge_model_url(url: str) -> None:
     private / link-local / reserved IP literal as a usage error before any
     measurement runs.
     """
-    from urllib.parse import urlparse
-
     from soup_cli.utils.net_guard import LOOPBACK_HOSTS, refuse_private_ip_literal
+    from soup_cli.utils.redaction import parse_url_with_safe_error, url_without_userinfo
 
-    parsed = urlparse(url)
+    parsed = parse_url_with_safe_error(url, label="judge_model")
     if parsed.scheme == "ollama":
         return
     if parsed.scheme == "https":
@@ -359,7 +359,7 @@ def _validate_judge_model_url(url: str) -> None:
     if parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS:
         return
     _fail(
-        f"--judge-model {url!r} uses a disallowed scheme/host; "
+        f"--judge-model {url_without_userinfo(url)!r} uses a disallowed scheme/host; "
         "use ollama://, https://, or http://localhost",
         _EXIT_USAGE,
     )
@@ -579,11 +579,25 @@ def _bind_reward(
     return {**binding, "policy": with_reward, "policy_sha256": policy_hash(with_reward)}
 
 
+def _bind_loop_gate(
+    binding: Dict[str, object], verdict: ShipVerdict,
+) -> Dict[str, object]:
+    """Attach ``loop_gate_sha256`` to ``binding`` when ``verdict`` carries ``loop_gate``."""
+    if verdict.loop_gate is None:
+        return binding
+    from soup_cli.utils.ship_provenance import loop_gate_payload_sha256
+
+    gate_evidence = verdict_to_evidence(verdict)
+    return {**binding, "loop_gate_sha256": loop_gate_payload_sha256(gate_evidence)}
+
+
 def _compute_ship_binding(
     cfg: Optional["SoupConfig"], *, adapter: Optional[str], task_eval: Optional[str],
     suite_names: List[str], task_mode: str, judge_model: Optional[str],
     threshold: float, noise_floor_runs: Optional[int], data_sha256: Optional[str],
     reward: Optional[RewardSpec] = None,
+    gate: Optional[str] = None,
+    loop_gate_sha256: Optional[str] = None,
 ) -> Dict[str, object]:
     """Capture source bytes and the effective verdict policy separately from config_sha.
 
@@ -600,7 +614,7 @@ def _compute_ship_binding(
                 and not data.replay and not data.forget_set and not data.retain_set
                 and data.interleave is None and not data.streaming):
             source_sha = _safe_hash_file(data.train, _MAX_DATA_SHA_BYTES)
-    policy = {
+    policy: Dict[str, object] = {
         "task_mode": task_mode,
         "forgetting_threshold": threshold,
         "general_suite": suite_names,
@@ -610,11 +624,14 @@ def _compute_ship_binding(
     }
     if task_mode == MODE_REWARD and reward is not None:
         policy["reward"] = {"fn": reward.fn, "sha256": reward.sha256}
+    if gate is not None:
+        policy["gate"] = gate
     return make_binding(
         adapter=adapter,
         task_eval_sha256=_safe_hash_file(task_eval, _MAX_EVIDENCE_BYTES) if task_eval else None,
         source_data_sha256=source_sha, data_sha256=data_sha256,
         suites=suite_names, policy=policy,
+        loop_gate_sha256=loop_gate_sha256,
     )
 
 
@@ -640,17 +657,6 @@ def _flag_is_default(ctx: typer.Context, name: str) -> bool:
 # --gate loop-v2 — the corrections and held-out files
 # ---------------------------------------------------------------------------
 
-# What each offline flag cannot do with the gate. The gate asks the two models its own questions, so
-# it is a live run; evidence replays scores, and a replay of a gated run would be the plain verdict.
-_GATE_OFFLINE_FLAGS = {
-    "--evidence": "offline evidence has no models to ask the corrections and held-out questions",
-    "--emit-evidence": (
-        "evidence holds the scores only and replays as the plain verdict, not the gate's"
-    ),
-    "--require-provenance": "it checks offline evidence",
-}
-
-
 def _read_gate_file(path: str, flag: str) -> str:
     """Read a ``--corrections`` / ``--held-out`` file: cwd-contained, not a symlink, size-capped."""
     try:
@@ -672,13 +678,15 @@ def _prepare_loop_gate(
     corrections: Optional[str],
     held_out: Optional[str],
     *,
-    offline_flags: Mapping[str, bool],
+    is_evidence: bool = False,
 ) -> Optional[GateInputs]:
-    """Validate ``--gate`` and read its two files; every refusal is exit 3, before any model loads.
+    """Validate ``--gate`` and read its two live-run files; every refusal is exit 3.
 
     Returns ``None`` without ``--gate`` (a ``--corrections`` / ``--held-out`` file without the gate
-    is refused rather than silently ignored). An absent file is an empty one: no corrections means
-    check 1 is ``not_applicable``, no held-out edits means check 2 is ``not_measured``.
+    is refused rather than silently ignored), or for an offline ``--evidence`` replay (which
+    carries no models and reads its gate inputs from the evidence file). An absent live file is an
+    empty one: no corrections means check 1 is ``not_applicable``, no held-out edits means check 2
+    is ``not_measured``.
     """
     if gate is None:
         for flag, given in (("--corrections", corrections), ("--held-out", held_out)):
@@ -687,9 +695,15 @@ def _prepare_loop_gate(
         return None
     if gate not in GATES:
         _fail(f"--gate must be {', '.join(GATES)}; got {gate!r}", _EXIT_USAGE)
-    for flag, why in _GATE_OFFLINE_FLAGS.items():
-        if offline_flags.get(flag):
-            _fail(f"--gate {gate} cannot be used with {flag}: {why} (live run only)", _EXIT_USAGE)
+    if is_evidence:
+        for flag, given in (("--corrections", corrections), ("--held-out", held_out)):
+            if given is not None:
+                _fail(
+                    f"{flag} applies only to a live run, not --evidence "
+                    "(the evidence carries the gate results)",
+                    _EXIT_USAGE,
+                )
+        return None
     parsed_corrections: tuple = ()
     parsed_held_out: tuple = ()
     try:
@@ -719,11 +733,13 @@ def _load_evidence(path: str) -> dict:
     return payload
 
 
-def _verdict_from_evidence(payload: dict, *, forgetting_threshold: float) -> ShipVerdict:
+def _verdict_from_evidence(
+    payload: dict, *, forgetting_threshold: float, gate: Optional[str] = None,
+) -> ShipVerdict:
     """Build a verdict from an already-loaded evidence payload (no model load)."""
     try:
         verdict = verdict_from_evidence(
-            payload, forgetting_threshold=forgetting_threshold
+            payload, forgetting_threshold=forgetting_threshold, gate=gate,
         )
     except (TypeError, ValueError, OverflowError) as exc:
         _fail(str(exc), _EXIT_USAGE)
@@ -790,6 +806,81 @@ def _expected_numerics_family(soup_config: "SoupConfig") -> str:
     return quant if quant is not None else NUMERICS_FAMILY_FULL
 
 
+@dataclass(frozen=True)
+class _ShipLoad:
+    device: str
+    quantization: Optional[str]
+    numerics: str
+    quantization_config: object = None
+
+    @property
+    def dtype(self) -> Optional[str]:
+        return None if self.quantization else self.numerics
+
+
+def _resolve_ship_load(quantization: Optional[str], device: Optional[str]) -> _ShipLoad:
+    from soup_cli.utils import live_eval
+
+    resolved = live_eval.resolve_device(device)
+    return _ShipLoad(resolved, quantization, _live_eval_numerics(quantization, resolved))
+
+
+def _validate_external_load(
+    load: _ShipLoad, base: str, tuned: Optional[str], adapter: Optional[str],
+) -> _ShipLoad:
+    """Reject unsupported external evaluation before either engine loads a model."""
+    from importlib.metadata import version
+
+    from packaging.version import Version
+
+    _reject_lm_eval_injection(base, "--base")
+    _reject_lm_eval_injection(
+        adapter if adapter else str(tuned), "--adapter" if adapter else "--tuned",
+    )
+    try:
+        if Version(version("lm-eval")) < Version("0.4.1"):
+            raise ValueError("external ship benchmarks need lm-eval>=0.4.1; upgrade soup-cli[eval]")
+        from lm_eval.models.huggingface import HFLM  # noqa: F401
+
+        from soup_cli.utils.run_provenance import recorded_adapter_base
+
+        if adapter or recorded_adapter_base(base) or (tuned and recorded_adapter_base(tuned)):
+            from peft import PeftModel  # noqa: F401
+    except ImportError as exc:
+        raise ValueError(
+            "external ship dependencies unavailable; install soup-cli[train,eval] (lm-eval/PEFT)"
+        ) from exc
+    import torch
+
+    selected = torch.device(load.device)
+    if selected.type not in {"cpu", "cuda", "mps"}:
+        raise ValueError("external ship --device must select cpu, cuda or mps")
+    if selected.type == "cuda" and (
+        not torch.cuda.is_available()
+        or (selected.index is not None and selected.index >= torch.cuda.device_count())
+    ):
+        raise ValueError("external ship --device selects an unavailable CUDA device")
+    if selected.type == "mps":
+        if not torch.backends.mps.is_available() or selected.index not in (None, 0):
+            raise ValueError("external ship --device selects unavailable MPS")
+        if load.quantization:
+            raise ValueError("external ship quantization on MPS is unsupported; use cpu or cuda")
+    quantization_config = None
+    if load.quantization:
+        try:
+            import bitsandbytes  # noqa: F401
+        except (ImportError, OSError) as exc:
+            raise ValueError(
+                "external ship quantization needs bitsandbytes; install soup-cli[train]"
+            ) from exc
+        from soup_cli.utils import live_eval
+
+        quantization_config = live_eval._build_quantization_config(
+            load.quantization, device=load.device,
+        )
+    return replace(load, quantization_config=quantization_config)
+
+
 def _check_evidence_numerics(payload: dict, expected_family: str) -> None:
     """Refuse evidence whose numerics *family* does not match ``--config``.
 
@@ -827,6 +918,8 @@ def _resolve_generators(
     quantization: Optional[str] = None,
     chat_template_kwargs: Optional[dict] = None,
     base_adapter: Optional[str] = None,
+    *,
+    load: Optional[_ShipLoad] = None,
 ) -> Tuple[Callable[[str], str], Callable[[str], str]]:
     """Build ``(base_gen, tuned_gen)`` from live_eval (greedy decode).
 
@@ -844,7 +937,8 @@ def _resolve_generators(
     from soup_cli.eval.gate_suites import BEHAVIOURAL_MAX_NEW_TOKENS
     from soup_cli.utils import live_eval
 
-    numerics = _live_eval_numerics(quantization, device)
+    load = load or _resolve_ship_load(quantization, device)
+    device, quantization, numerics = load.device, load.quantization, load.numerics
     if quantization:
         console.print(
             f"[dim]Live eval: loading base/tuned at {numerics} "
@@ -865,6 +959,10 @@ def _resolve_generators(
     # Passed only when set, so a run without --base-adapter builds the base side
     # exactly as before (no ``adapter`` keyword at all).
     base_adapter_options = {"adapter": base_adapter} if base_adapter is not None else {}
+    quantization_options: Dict[str, Any] = (
+        {"quantization_config": load.quantization_config}
+        if load.quantization_config is not None else {}
+    )
     if base_adapter is not None:
         console.print(
             f"[dim]Live eval: base side = base + --base-adapter "
@@ -876,6 +974,7 @@ def _resolve_generators(
             dtype=dtype, quantization=quantization,
             **base_adapter_options,
             **template_options,
+            **quantization_options,
         )
     if adapter:
         with group("load", side="tuned"):
@@ -884,6 +983,7 @@ def _resolve_generators(
                 max_new_tokens=BEHAVIOURAL_MAX_NEW_TOKENS,
                 dtype=dtype, quantization=quantization,
                 **template_options,
+                **quantization_options,
             )
     elif tuned:
         with group("load", side="tuned"):
@@ -891,6 +991,7 @@ def _resolve_generators(
                 tuned, device=device, max_new_tokens=BEHAVIOURAL_MAX_NEW_TOKENS,
                 dtype=dtype, quantization=quantization,
                 **template_options,
+                **quantization_options,
             )
     else:  # pragma: no cover — _verdict_live guarantees one of tuned/adapter
         raise ValueError("need --tuned or --adapter")
@@ -1122,7 +1223,7 @@ def _build_judge_scorer(
     from soup_cli.eval.gate import _parse_judge_url
     from soup_cli.eval.judge import JudgeEvaluator
 
-    tasks = load_eval_tasks(task_eval)
+    tasks = load_eval_tasks(task_eval, require_expected=False)  # prompt-only is valid (#3240)
     if not tasks:
         raise ValueError(f"task-eval file {task_eval!r} has no tasks")
     references = _aligned_references(task_eval, len(tasks), judge_reference)
@@ -1486,7 +1587,7 @@ def _build_reward_scorer(
     """
     from soup_cli.eval.custom import load_eval_tasks
 
-    tasks = load_eval_tasks(task_eval)
+    tasks = load_eval_tasks(task_eval, require_expected=False)  # prompt-only is valid (#3240)
     if not tasks:
         raise ValueError(f"task-eval file {task_eval!r} has no tasks")
 
@@ -1561,7 +1662,7 @@ def _build_pairwise_scorer(
     from soup_cli.eval.gate import _parse_judge_url
     from soup_cli.eval.judge import JudgeEvaluator, pairwise_winrate
 
-    tasks = load_eval_tasks(task_eval)
+    tasks = load_eval_tasks(task_eval, require_expected=False)  # prompt-only is valid (#3240)
     if not tasks:
         raise ValueError(f"task-eval file {task_eval!r} has no tasks")
     references = _aligned_references(task_eval, len(tasks), judge_reference)
@@ -1653,11 +1754,14 @@ def _lm_eval_leg2(
     adapter: Optional[str],
     baseline_scores: Mapping[str, float],
     device: Optional[str],
+    *,
+    load: Optional[_ShipLoad] = None,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     """Score non-mini benchmarks via the existing lm-eval harness runner."""
     from soup_cli.commands import eval as eval_cmd
+    from soup_cli.utils import live_eval
 
-    dev = device or "cpu"
+    load = load or _resolve_ship_load(None, device)
     _reject_lm_eval_injection(base_id, "--base")
     base_arg = f"pretrained={base_id}"
     if adapter:
@@ -1671,9 +1775,15 @@ def _lm_eval_leg2(
     tuned_map: Dict[str, object] = {}
 
     with group("suite_eval", side="tuned", suite=",".join(names)):
-        tuned_results = eval_cmd._run_lm_eval(
-            tuned_arg, names, None, _LM_EVAL_BATCH_SIZE, dev
+        tuned_loaded = live_eval.load_model_and_tokenizer(
+            base_id if adapter else str(tuned_id), adapter=adapter, device=load.device,
+            dtype=load.dtype, quantization=load.quantization,
+            quantization_config=load.quantization_config,
         )
+        tuned_results = eval_cmd._run_lm_eval(
+            tuned_arg, names, None, _LM_EVAL_BATCH_SIZE, load.device, loaded=tuned_loaded,
+        )
+        del tuned_loaded
     tuned_blocks = tuned_results.get("results", {})
     for name in names:
         score = _extract_lm_score(tuned_blocks.get(name, {}))
@@ -1688,9 +1798,14 @@ def _lm_eval_leg2(
             base_to_run.append(name)
     if base_to_run:
         with group("suite_eval", side="base", suite=",".join(base_to_run)):
-            base_results = eval_cmd._run_lm_eval(
-                base_arg, base_to_run, None, _LM_EVAL_BATCH_SIZE, dev
+            base_loaded = live_eval.load_model_and_tokenizer(
+                base_id, device=load.device, dtype=load.dtype, quantization=load.quantization,
+                quantization_config=load.quantization_config,
             )
+            base_results = eval_cmd._run_lm_eval(
+                base_arg, base_to_run, None, _LM_EVAL_BATCH_SIZE, load.device, loaded=base_loaded,
+            )
+            del base_loaded
         base_blocks = base_results.get("results", {})
         for name in base_to_run:
             score = _extract_lm_score(base_blocks.get(name, {}))
@@ -1710,6 +1825,7 @@ def _leg2_scores(
     adapter: Optional[str],
     baseline_scores: Mapping[str, float],
     device: Optional[str],
+    load: Optional[_ShipLoad] = None,
 ) -> Tuple[Dict[str, object], Dict[str, object]]:
     """Compute leg-2 ``(base_scores, tuned_scores)`` maps over the general suite.
 
@@ -1741,7 +1857,7 @@ def _leg2_scores(
 
     if other_names:
         lm_base, lm_tuned = _lm_eval_leg2(
-            other_names, base_id, tuned_id, adapter, baseline_scores, device
+            other_names, base_id, tuned_id, adapter, baseline_scores, device, load=load,
         )
         base_map.update(lm_base)
         tuned_map.update(lm_tuned)
@@ -2247,6 +2363,15 @@ def _verdict_live(
             loop_gate=unmeasured_loop_gate(gate_inputs) if gate_inputs is not None else None,
         )
 
+    try:
+        load = _resolve_ship_load(quantization, device)
+        from soup_cli.eval.gate_suites import is_bundled_suite
+
+        if any(not is_bundled_suite(name) for name in suite_names):
+            load = _validate_external_load(load, base, tuned, adapter)
+    except (ValueError, RuntimeError, ImportError, OSError) as exc:
+        _fail(f"live ship load settings: {exc}", _EXIT_USAGE)
+
     if before_models is not None:
         before_models()
     # the file is run HERE: after the run is known to evaluate, before any model loads
@@ -2255,13 +2380,9 @@ def _verdict_live(
     # Passed on only when set: the helpers' call shape is unchanged without it.
     reference_option = {"judge_reference": True} if judge_reference else {}
     try:
-        template_options = (
-            {"chat_template_kwargs": chat_template_kwargs}
-            if chat_template_kwargs is not None else {}
-        )
         base_gen, tuned_gen = _resolve_generators(
-            base, tuned, adapter, device, quantization, **template_options,
-            **({"base_adapter": base_adapter} if base_adapter is not None else {}),
+            base, tuned, adapter, device, quantization, load=load,
+            chat_template_kwargs=chat_template_kwargs, base_adapter=base_adapter,
         )
 
         measured_floor: Optional[NoiseFloor] = None
@@ -2301,6 +2422,7 @@ def _verdict_live(
             adapter=adapter,
             baseline_scores=baseline_scores,
             device=device,
+            load=load,
         )
         deltas = compute_benchmark_deltas(
             base_scores,
@@ -2331,7 +2453,7 @@ def _verdict_live(
             )
         return replace(
             verdict,
-            numerics=_live_eval_numerics(quantization, device),
+            numerics=load.numerics,
             adapter_change=adapter_change,
             judged=judged,
             base_adapter=base_adapter,
@@ -2525,12 +2647,12 @@ def _emit_and_exit(
     push: Optional[str] = None,
 ) -> None:
     console.print(render_ship_panel(verdict))
-    # The per-row file goes first so the verdict can name it only when it exists. A failure to
-    # write it is reported after the verdict, the evidence and the PR comment are out (exit 1):
-    # it is part of the evidence, and nothing here claims a file that was not written.
+    # The per-row file goes first so the verdict can name it only when it exists. Each requested
+    # output is attempted independently: one failed path must not hide another useful artifact or
+    # suppress the explicitly requested best-effort PR comment.
     records = verdict.task_win.detail.records if verdict.task_win.detail is not None else None
     rows_pointer: Optional[str] = None
-    rows_error: Optional[Exception] = None
+    write_errors: list[str] = []
     if output and records:
         try:
             rows_path = write_task_rows(records, output)
@@ -2540,7 +2662,9 @@ def _emit_and_exit(
                 f"({len(records)} rows; it holds your prompts and the answers)"
             )
         except (OSError, ValueError, TypeError) as exc:
-            rows_error = exc
+            write_errors.append(
+                f"cannot write the task rows next to --output: {type(exc).__name__}: {exc}"
+            )
     if output:
         try:
             atomic_write_text(
@@ -2549,7 +2673,7 @@ def _emit_and_exit(
             )
             console.print(f"[green]Wrote[/] {escape(output)}")
         except (OSError, ValueError, TypeError) as exc:
-            _fail(f"cannot write --output: {type(exc).__name__}: {exc}", _EXIT_RUNTIME)
+            write_errors.append(f"cannot write --output: {type(exc).__name__}: {exc}")
     if emit_evidence and verdict.failed_rule == FAILED_ADAPTER_NOOP:
         # Nothing was measured; 0.0 placeholder scores must not replay as evidence.
         console.print("[yellow]Warning:[/] no scores were measured; evidence not written")
@@ -2571,24 +2695,18 @@ def _emit_and_exit(
             )
             console.print(f"[green]Wrote evidence[/] {escape(emit_evidence)}")
         except (OSError, ValueError, TypeError) as exc:
-            _fail(
-                f"cannot write --emit-evidence: {type(exc).__name__}: {exc}",
-                _EXIT_RUNTIME,
+            write_errors.append(
+                f"cannot write --emit-evidence: {type(exc).__name__}: {exc}"
             )
+    # Reported before the push: a transport error escaping _push_pr_comment must not swallow them.
+    for message in write_errors:
+        console.print(f"[red]Error:[/] {escape(for_terminal(message))}")
     # Post the PR comment BEFORE the DON'T-SHIP exit so a regression is still
     # announced on the PR (the gate then blocks with exit 2).
     if push:
         _push_pr_comment(verdict, push)
-    if rows_error is not None:
-        message = (
-            f"cannot write the task rows next to --output: {type(rows_error).__name__}: "
-            f"{rows_error}"
-        )
-        if verdict.decision == DECISION_SHIP:
-            _fail(message, _EXIT_RUNTIME)
-        # a DON'T SHIP keeps its own exit code (2): a pipeline that retries on exit 1 must not
-        # run a finished verdict again; the error is printed all the same
-        console.print(f"[red]Error:[/] {escape(for_terminal(message))}")
+    if write_errors and verdict.decision == DECISION_SHIP:
+        raise typer.Exit(code=_EXIT_RUNTIME)
     if verdict.decision != DECISION_SHIP:
         raise typer.Exit(code=_EXIT_DONT_SHIP)
 
@@ -2721,9 +2839,9 @@ def ship(
     gate: Optional[str] = typer.Option(
         None,
         "--gate",
-        help="Decision gate: loop-v2 = SHIP needs the --corrections learned, the --held-out edits "
-        "not significantly worse and the suites holding; the task win is information only. "
-        "Live run only.",
+        help="Decision gate: loop-v2 = SHIP needs --corrections learned, --held-out edits not "
+        "significantly worse and the suites holding (live runs check inputs; --evidence replays "
+        "stored gate results; task win is information only).",
     ),
     corrections: Optional[str] = typer.Option(
         None,
@@ -2761,16 +2879,15 @@ def ship(
             },
         )
     gate_inputs = _prepare_loop_gate(
-        gate, corrections, held_out,
-        offline_flags={
-            "--evidence": bool(evidence),
-            "--emit-evidence": bool(emit_evidence),
-            "--require-provenance": require_provenance,
-        },
+        gate, corrections, held_out, is_evidence=bool(evidence),
     )
     soup_config = None
     from soup_cli.utils.run_provenance import warn_stopped_inputs
-    from soup_cli.utils.ship_provenance import check_binding, validate_data_identity
+    from soup_cli.utils.ship_provenance import (
+        check_binding,
+        loop_gate_payload_sha256,
+        validate_data_identity,
+    )
 
     try:
         validate_data_identity(data_sha256)
@@ -2877,11 +2994,13 @@ def ship(
     def capture_binding(
         mode: str, names: List[str], floor_runs: Optional[int],
         reward: Optional[RewardSpec] = None,
+        loop_gate_sha256: Optional[str] = None,
     ) -> Dict[str, object]:
         return _compute_ship_binding(
             soup_config, adapter=adapter, task_eval=task_eval, suite_names=names,
             task_mode=mode, judge_model=judge_model, threshold=threshold,
             noise_floor_runs=floor_runs, data_sha256=data_sha256, reward=reward,
+            gate=gate, loop_gate_sha256=loop_gate_sha256,
         )
 
     if evidence:
@@ -2914,8 +3033,13 @@ def ship(
             )
         # Decode/validate the complete evidence before its floor enters the
         # canonical policy encoder. Raw JSON may contain non-finite numbers.
-        verdict = _verdict_from_evidence(payload, forgetting_threshold=threshold)
+        verdict = _verdict_from_evidence(payload, forgetting_threshold=threshold, gate=gate)
         recorded_runs = verdict.noise_floor.runs if verdict.noise_floor is not None else None
+        gate_sha = (
+            loop_gate_payload_sha256(verdict_to_evidence(verdict))
+            if verdict.loop_gate is not None
+            else None
+        )
         if require_provenance:
             if task_mode == MODE_REWARD and reward_fn is None:
                 _fail(
@@ -2925,6 +3049,7 @@ def ship(
                 )
             binding = capture_binding(
                 task_mode, _parse_suite(general_suite), recorded_runs, current_reward(),
+                loop_gate_sha256=gate_sha,
             )
             try:
                 check_binding(payload, binding)
@@ -2937,6 +3062,7 @@ def ship(
             binding = capture_binding(
                 verdict.task_win.mode, [item.name for item in verdict.benchmark_deltas],
                 recorded_runs, verdict.task_win.reward,
+                loop_gate_sha256=gate_sha,
             )
         recorded = payload.get("provenance")
         stopped_input = warn_stopped_inputs(
@@ -2984,6 +3110,7 @@ def ship(
                 )
             # the function the verdict records is the one the binding names (one source of truth)
             binding = _bind_reward(binding, verdict.task_win.reward)
+            binding = _bind_loop_gate(binding, verdict)
     else:
         _fail(
             "provide --evidence <json> for an offline verdict, or "

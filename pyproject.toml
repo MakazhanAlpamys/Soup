@@ -156,7 +156,7 @@ train = [
 ]
 # v0.71.0 — convenience meta-extra pulling the main optional stacks.
 all = ["soup-cli[train,serve,ui,data,mcp]"]
-eval = ["lm-eval>=0.4.0"]
+eval = ["lm-eval>=0.4.1"]
 # Aider's normal CLI. Its Polyglot harness is source-only, so `soup eval aider`
 # additionally requires the upstream benchmark Docker image documented in
 # docs/evaluation.md; the wheel alone cannot supply benchmark/benchmark.py.
@@ -193,6 +193,32 @@ mlx = [
     # mlx-lm imports transformers at runtime; keep the standalone contract from
     # depending on that transitive requirement remaining undeclared here.
     "transformers>=5.16.1,<6.0.0",
+]
+# #1982 - optional MLX-VLM vision runtime, kept separate from `[mlx]` so text
+# installs keep their existing floors and dependency footprint. Pinned to
+# `mlx-vlm==0.7.12` with `mlx>=0.32.4` and its full declared dependency set,
+# aligned with Soup's supported `transformers>=5.16.1,<6.0.0` range.
+mlx-vision = [
+    "mlx>=0.32.4",
+    "mlx-vlm==0.7.12",
+    "transformers>=5.16.1,<6.0.0",
+    "datasets>=4.0.0",
+    "jinja2>=3.1.0",
+    "sentencepiece>=0.2.0",
+    "miniaudio>=1.59",
+    "tqdm>=4.66.2",
+    "Pillow>=10.3.0",
+    "requests>=2.31.0",
+    "llguidance>=1.7.0",
+    "mlx-audio>=0.6.2",
+    "opencv-python>=4.12.0.88",
+    "fastapi>=0.95.1",
+    "python-multipart>=0.0.9",
+    "starlette>=1.0.1",
+    "uvicorn",
+    "websockets>=14.0",
+    "numpy",
+    "cryptography>=43.0.0",
 ]
 cce = ["cut-cross-entropy>=24.10.0"]
 tui = ["textual>=0.50.0"]

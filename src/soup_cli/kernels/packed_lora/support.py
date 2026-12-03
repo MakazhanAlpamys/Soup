@@ -13,9 +13,11 @@ capability, never by a version table: the private ``aten`` attention signature i
 the installed torch, and the kernels' own start-up checks (``int8check.py``, ``selftest.py``)
 run on the first use.
 
-Qwen3: gate closed. Its layers are ported (per-head q/k norms in the rotary kernel) and match the
-stock forward on a tiny random model and on Qwen3-1.7B, but no training run on a real Qwen3 has
-matched plain Soup's loss curve, so :data:`OPEN_ARCHITECTURES` lists Qwen2 only.
+Qwen3 (dense, ``model_type`` ``qwen3``): gate open. Its layers are ported (per-head q/k norms in
+the rotary kernel), match the stock forward on a tiny random model and on Qwen3-1.7B, and three
+500-step runs on Qwen3-1.7B were set beside plain Soup's
+(``benchmarks/packed-lora-qwen3-2026-12-01.md``).
+Qwen3 MoE (``qwen3_moe``) and every other ``model_type`` are refused.
 """
 
 from __future__ import annotations
@@ -25,10 +27,9 @@ from typing import Any, Optional
 #: The decoder-only architectures the kernels were written and tested for, by ``model_type``.
 PORTED_ARCHITECTURES = {"qwen2": "Qwen2ForCausalLM", "qwen3": "Qwen3ForCausalLM"}
 
-#: The ones a run may use. Qwen3 is ported (per-head q/k norms in the rotary kernel) and its
-#: layers match the stock forward on a tiny random model and on Qwen3-1.7B, but no training
-#: curve on a real Qwen3 has matched plain Soup's yet, so the gate stays closed.
-OPEN_ARCHITECTURES = ("Qwen2ForCausalLM",)
+#: The ones a run may use: Qwen2 and dense Qwen3 (per-head q/k norms in the rotary kernel), each
+#: with a whole-run record against plain Soup in ``benchmarks/``.
+OPEN_ARCHITECTURES = ("Qwen2ForCausalLM", "Qwen3ForCausalLM")
 
 #: Compute capability (major) from which bf16 and the int8 tensor-core GEMMs are available.
 MIN_COMPUTE_MAJOR = 8
@@ -36,9 +37,12 @@ MIN_COMPUTE_MAJOR = 8
 
 def environment_problems(*, system: str, has_triton: bool,
                          compute_capability: Optional[tuple[int, int]],
-                         bf16_supported: bool, world_size: int = 1) -> list[str]:
+                         bf16_supported: bool, world_size: int = 1,
+                         sharding: Optional[str] = None,
+                         visible_cuda_devices: int = 1) -> list[str]:
     """Reasons the machine cannot run the kernels. ``system`` is ``platform.system()``;
-    ``compute_capability`` is ``None`` without a CUDA device."""
+    ``compute_capability`` is ``None`` without a CUDA device; ``sharding`` names the FSDP or
+    DeepSpeed setting of a single-process run, if it has one."""
     problems: list[str] = []
     if system != "Linux":
         problems.append(
@@ -62,10 +66,20 @@ def environment_problems(*, system: str, has_triton: bool,
             )
         elif not bf16_supported:
             problems.append("needs bf16 support on the GPU; torch reports none.")
+    if visible_cuda_devices > 1:
+        problems.append(
+            f"supports one GPU only; {visible_cuda_devices} CUDA devices are visible. "
+            "Set CUDA_VISIBLE_DEVICES to expose one device."
+        )
     if world_size != 1:
         problems.append(
             f"supports one GPU only; WORLD_SIZE is {world_size}. FSDP, DeepSpeed and DDP are "
             f"not supported."
+        )
+    if sharding:
+        problems.append(
+            f"supports one GPU only; {sharding} is set. FSDP, DeepSpeed and DDP are not "
+            f"supported."
         )
     return problems
 
@@ -73,8 +87,7 @@ def environment_problems(*, system: str, has_triton: bool,
 def model_config_problems(config: Any, architectures: tuple[str, ...] = OPEN_ARCHITECTURES
                           ) -> list[str]:
     """Reasons a model, known only by its ``transformers`` config, cannot run. Checked before
-    anything is downloaded. ``architectures``: the classes to accept (the tests of the Qwen3
-    layers pass ``tuple(PORTED_ARCHITECTURES.values())``)."""
+    anything is downloaded. ``architectures``: the classes to accept."""
     problems: list[str] = []
     model_type = getattr(config, "model_type", None)
     cls_name = PORTED_ARCHITECTURES.get(model_type)
@@ -83,13 +96,7 @@ def model_config_problems(config: Any, architectures: tuple[str, ...] = OPEN_ARC
         problems.append(f"supports {listed} only; this model has model_type={model_type!r}.")
         return problems
     if cls_name not in architectures:
-        if cls_name == "Qwen3ForCausalLM":
-            problems.append(
-                "Qwen3 is ported but not enabled: its layers match the stock forward, but no "
-                "training run on a real Qwen3 has matched plain Soup's loss curve yet."
-            )
-        else:
-            problems.append(f"{cls_name} is not enabled for this run.")
+        problems.append(f"{cls_name} is not enabled for this run.")
         return problems
     if getattr(config, "use_sliding_window", False) or "sliding_attention" in (
             getattr(config, "layer_types", None) or ()):

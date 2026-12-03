@@ -102,6 +102,12 @@ end-to-end CLI speedups. All arms use the same realized tokens and labels.
 | 4096 | on | 0.959x | 1.213x | 1.149x | 43.226 / 23.812 |
 | 8192 | on | 0.929x | 1.197x | 1.096x | 70.962 / 32.132 |
 
+The checkpoint-off OOM rows describe the original card state. The
+[November 14 supplement](../benchmarks/flash-liger-h200-2026-11-10.md#2026-11-14-supplement-shared-h200-gpu1)
+measures the S4096 Liger and FA2+Liger cells on a second shared H200 with more
+headroom; the other six cells still OOM there. Those are a separate source/card
+series, with no same-shape SDPA ratio because its probe still OOMs.
+
 Read exact peaks, run ranges, SM clocks and the full recipe in the record.
 The native SDPA baseline already executed cuDNN flash attention. On this stack
 (torch 2.14.1/CUDA 13.0, FA2 2.8.3.post2, Liger 0.8.5), standalone FA2 was slower;
@@ -112,9 +118,10 @@ held-out quality equivalence or a universal preference for either library.
 The H200 was shared with an idle process holding 49850 MiB, leaving about
 90 GiB headroom. Checkpoint-off long-sequence probes exhausted that headroom;
 those cells have no timing ratio. This is not a dedicated-card capacity limit.
-The record retains all eight probe OOMs and their 40 unrun timing slots, all
+The original record retains all eight probe OOMs and their 40 unrun timing slots, all
 120 successful timings and every activation probe. No model/config defaults
-were changed to obtain the curve.
+were changed to obtain the curve. The later supplement retains its own probes
+and all 40 planned timing slots, including ten successful timing processes.
 
 ---
 
@@ -141,7 +148,14 @@ LoRA.
 
 ## Multipack — FFD Bin-Packing Sampler
 
-Soup's largest single throughput win on chat fine-tuning over uneven-length data. Instead of padding every sample to `max_length`, Multipack uses **First-Fit-Decreasing bin packing** to group variable-length samples into bins approaching `batch_size × max_seq_length` — eliminating padding waste.
+Multipack uses **First-Fit-Decreasing bin packing** to group variable-length samples.
+For ordinary padded text SFT and pretraining, Soup splits those bins until each
+collated rectangle fits `batch_size × data.max_length` input positions. The cost is
+the number of rows times the longest prepared row, rounded up using the selected
+TRL language-modeling collator's `pad_to_multiple_of` setting. Soup derives lengths
+from the trainer's `train_dataset`, which the DataLoader reads after TRL prepares
+and truncates rows, rather than from the original cache. Short rows can therefore
+share a batch with more rows than `batch_size`, provided their padded rectangle fits.
 
 ```yaml
 training:
@@ -150,12 +164,35 @@ training:
 ```
 
 **How it composes:**
-- **Multipack** picks WHICH samples go together (FFD packing).
-- Packed-document isolation is TRL's default `bfd` strategy when FlashAttention is the `attn_implementation`. `packing_cross_doc_attn_mask` is rejected at config load (it never mapped to a valid TRL `packing_strategy`).
+- **Multipack** picks which rows go together; the ordinary text collator still pads
+  them as separate sequences. This path does not flatten documents together.
+- TRL sample packing is a separate, mutually exclusive option. Its default `bfd`
+  strategy provides document isolation with FlashAttention. `packing_cross_doc_attn_mask`
+  is rejected at config load (it never mapped to a valid TRL `packing_strategy`).
 
 **Architecture allowlist** — 18 supported (Llama 3.x, Qwen 2/3, Mistral, Gemma 2/3, Phi 3/4, DeepSeek V2/V3, Mixtral, Falcon, StableLM, SmolLM2). Unknown architectures **fail loudly at config-load** instead of silently no-opping (critical fix vs Axolotl's silent-miss footgun).
 
-**Live wiring** — landed. SFT and Pretrain trainer wrappers actually instantiate the multipack subclass when `multipack: true` is set. The factory's `get_train_dataloader` override installs `MultipackBatchSampler(real_batches=False)` (yields a flat `list[int]` per packed sequence — DataLoader-compatible) as the DataLoader's `batch_sampler=`, forwarding `dataloader_drop_last`/`num_workers`/`pin_memory` from `TrainingArguments`. The `_get_train_sampler` override stays as a defensive no-op fallback that always delegates to super, so any HF eval / prediction loop bypassing `get_train_dataloader` still gets the correct `Sampler[int]` shape (no nested-list shape mismatch). Multipack is **sft / pretrain only** on the `transformers` backend; preference / RLHF trainers and MLX backend get distinct error messages naming the actual reason. Datasets must expose `input_ids` (preferred) or `length` per row; raw text triggers an all-zeros warning.
+**Live wiring** — SFT and pretrain instantiate a trainer subclass whose
+`get_train_dataloader` installs `MultipackBatchSampler(real_batches=False)` as the
+DataLoader's `batch_sampler`. It yields a flat index list per batch. Bounded batches
+are cached before seeded shuffling, and iteration and `len(loader)` use those same
+batches. Existing configs can produce different batch membership, loader lengths
+and optimizer-step counts per epoch after the padded-cost correction. The generic
+sum-based FFD helper retains its previous behavior.
+
+The correction covers TRL's padded `DataCollatorForLanguageModeling` on the two
+ordinary text routes. RAFT (including epoch shuffle), vision and other custom
+collators retain their existing behavior and are outside this padded-budget
+guarantee. Padding-free execution is also unchanged. The position budget is not a
+peak-VRAM guarantee; GPU peak memory and throughput have not been measured for
+this correction.
+
+The loader forwards the existing worker, pin-memory and drop-last settings. Its
+`_get_train_sampler` fallback still delegates to the base trainer. Multipack is
+**sft / pretrain only** on the `transformers` backend; preference / RLHF trainers
+and MLX receive distinct errors naming the unsupported combination. Datasets must
+expose `input_ids` (preferred) or `length` per row; raw text triggers an all-zeros
+warning.
 
 **Multi-GPU sharding (v0.71.19).** Under FSDP / DeepSpeed ZeRO / DDP (`num_processes > 1`) the `get_train_dataloader` override routes the multipack DataLoader through `accelerator.prepare`, so accelerate's `BatchSamplerShard` round-robins whole FFD-packed bins to each rank (preserving the packing; the bin seed is identical across ranks so every rank agrees on the global order before sharding). The single-GPU path returns the raw DataLoader unchanged. Multi-GPU correctness is mocked-tested — a real 2+-GPU validation run is tracked QA.
 
@@ -187,7 +224,10 @@ ancestors in the tree) and `position_ids` equal to the depth in the tree, so eve
 exactly the context it had in its own example. The loss and its gradient are those of the
 ordinary batch holding the same examples, to rounding: logits equal to float64 rounding on CPU for Llama,
 Mistral, Qwen2 and GPT-2 (exact with one thread; 1.7e-16 with 24, which is also what the
-ordinary batch differs by from the same examples run one at a time). This holds for a
+ordinary batch differs by from the same examples run one at a time), 1e-5 of the logit range
+in fp32 on a GPU. In bf16 the two layouts agree as closely as two ordinary layouts of the same
+examples agree with each other, which on some models is a few percent of the loss
+([`benchmarks/gate-prefix-tree.md`](../benchmarks/gate-prefix-tree.md), section 5). This holds for a
 forward without dropout: an ordinary batch draws a dropout mask per example over a shared
 beginning, a prefix-tree row one for all the examples that share it. So a non-zero
 `training.lora.dropout` (0.05 by default) is refused, and so is a model that applies dropout
@@ -219,6 +259,11 @@ token.
   isolated by the mask), so the option never runs more tokens than before.
 - Evaluation is untouched.
 
+Resuming a prefix-tree run requires a Transformers trainer with the
+`Trainer._run_epoch(model, epoch, ...)` hook so Soup can restore the sampler's epoch before
+skipping completed batches. If Soup reports an incompatible hook, use a compatible
+Transformers build to resume that checkpoint.
+
 **Checked before the first step.** The trainer runs two or three of your training examples
 through the model as an ordinary batch and as one prefix-tree row and compares the logits,
 against the model's own layout noise and against two deliberately wrong rows (a plain causal
@@ -229,7 +274,30 @@ The console prints what the check measured and how many tokens an epoch now runs
 **Works with layer streaming.** A step stays within `batch_size` x `max_length` tokens, so the
 streaming VRAM pre-flight holds and `prefix_tree` is allowed beside `stream_layers` (where
 `packing` and `multipack` are refused). A streamed step also pays a cost per sweep of the
-model, which a row of several examples pays once instead of once per example.
+model, which a row of several examples pays once instead of once per example, so the gain is
+larger than the token count alone. Measured on an RTX 3050 Laptop 4 GB, streamed NF4, LoRA
+dropout 0, examples per second, one example per step against prefix-tree rows:
+
+| | tool calling, one 4-function schema | tool calling as published | plain instructions (dolly) |
+|---|---|---|---|
+| Mistral-7B, 512-token rows | 0.400 -> 1.404 (3.5x) | 0.479 -> 1.130 (2.4x) | 0.563 -> 1.235 (2.2x) |
+| Mistral-7B, 1024-token rows | 0.392 -> 3.109 (7.9x) | | |
+| Mistral-7B, 2048-token rows | 0.375 -> 3.768 (10.0x) | | |
+| Qwen2.5-0.5B, 512-token rows | 2.42 -> 10.72 (4.4x) | 2.63 -> 5.03 (1.9x) | 2.69 -> 7.34 (2.7x) |
+
+Peak VRAM stays near batch 1's (1.19 GB against 1.14 GB on the 7B model at 512 tokens), which
+is what leaves room for the longer rows. Loss on 100 held-out rows after about the same
+training time, ordinary against prefix tree: 0.1488 against 0.1340, 0.1329 and 0.1361
+(Mistral-7B with 512-, 1024- and 2048-token rows, in 66 %, 92 % and 90 % of the training time;
+the evaluation after each epoch excluded, which end to end makes 0.85x, 1.60x and 1.80x), 0.2556
+against 0.2126 and 0.2078 against 0.1950 (Qwen2.5-0.5B, tool calling), 1.4806 against 1.4848
+(Qwen2.5-0.5B, dolly: no gain). One epoch of 512-token prefix-tree rows is 1.7x to 4.3x shorter
+and ends 0.02 to 0.10 higher in held-out loss at the same learning rate; with longer rows an
+epoch is only a few optimizer steps, so train for more epochs. One card, one seed, loss only;
+most of it measured before review changed the code, the longer-row training runs and one
+repeat on the merged code (section 7 of the record); see
+[`benchmarks/gate-prefix-tree.md`](../benchmarks/gate-prefix-tree.md), including what is not
+explained.
 
 **Limits.** `task: sft`, `modality: text`, single process, `backend: transformers` (refused
 on `mlx` and `unsloth`). Refused beside
@@ -786,6 +854,111 @@ Known limitation: a `target_modules` entry spelled as a full module path, such a
 accepts an exact module name before it reads `layers_to_transform`. Use module-name suffixes such
 as `q_proj` with `freeze_layers` / `freeze_ratio`.
 
+### Select trainable LoRA layers
+
+In single-device Transformers text SFT, `training.lora_layers` selects which numbered
+decoder layers train. Soup attaches and saves all matched LoRA adapters. Trainable
+targets outside the numbered decoder layers, such as an adapter on the head, keep
+their existing behavior. Layer streaming and `training.l2l` support this policy.
+
+```yaml
+training:
+  lora_layers:
+    method: fixed
+    layers: [16, 20, 23]  # Zero-based decoder indices
+```
+
+- `fixed` uses the specified `layers`.
+- `random` draws `k` adapted layers once, using an optional `seed` (default 0).
+- `grad` and `angular` select the top `k` by mean squared adapter gradient or by the
+  angular distance between a block's input and output. They use the first
+  `probe_rows` prepared training rows (default 64) and preserve the training RNG
+  on CPU, CUDA, and MPS.
+- `lisa` draws `k` adapted layers every `interval_steps` optimizer steps (default 20),
+  using an optional `seed` (default 0). It clears optimizer state for adapters that freeze.
+- `progressive` starts with all matched adapters trainable and freezes the bottom up.
+  Set `freeze_step` and `freeze_below` to freeze adapted layer indices below the cutoff
+  after that step. With both omitted, Soup compares the sums of adapter gradient norms
+  over `interval_steps` optimizer steps (default 20). The rule freezes consecutive
+  bottom layers while their relative norm change is below `freeze_threshold` (default
+  0.10), up to `max_freeze_below` (default half the decoder depth inferred from adapted
+  indices). It leaves at least one adapted layer trainable.
+
+For the progressive rule, `freeze_smoothing` sets an optional exponential moving average
+decay. The smoothed comparison starts at the third valid window. Set `freeze_deadline`
+and `min_freeze_below` together to enforce a minimum cutoff at that step. The minimum
+can exceed the default cap. If you set an explicit cap, it must cover the minimum.
+Windows without adapter gradient observations, with non-finite norms, or with skipped
+optimizer updates are recorded in `skipped_windows`. Completed valid windows are written
+to `norms` in `lora_layers.json`, including when the cutoff never changes. Frozen adapters
+retain their weights and drop their optimizer state.
+
+The policy needs `lora.r > 0`. Use one of `lora_layers`, `freeze_layers`,
+`freeze_ratio`, `unfrozen_parameters`, or full-fine-tuning `lisa_enabled` at a time.
+Selections, probe scores, and sampling history are written to `lora_layers.json` in
+the output directory and in each Trainer checkpoint. Resume with the policy recorded
+in the source checkpoint. For checkpoints without selection metadata, leave
+`training.lora_layers` unset.
+
+Backward stops at the lowest trainable decoder layer when the input embedding is
+frozen. Resident reentrant checkpointing keeps input gradients. L2L also skips
+activation writes and reverse reads below the cutoff.
+
+### Frozen-prefix activation cache
+
+With `freeze_layers` / `freeze_ratio` and LoRA, the embeddings and the frozen bottom layers give the
+same output for the same batch in every epoch. `training.frozen_prefix_cache: true` stores that
+output on disk during the first epoch and reads it back in later ones, so the frozen layers run
+once per distinct batch instead of once per epoch. Off by default.
+
+```yaml
+training:
+  freeze_ratio: 0.75
+  frozen_prefix_cache: true
+  lora:
+    r: 16
+```
+
+The cache requires static RoPE. It refuses rotary modes that can update during a forward pass,
+including dynamic NTK and LongRoPE, and names the unsupported mode in the error.
+
+An entry is reused only when the frozen weights, the model configuration (RoPE settings
+included), the input ids, the attention mask, the position ids, the activation dtype, the autocast
+state, the device type and the attention implementation are all identical; any difference is a miss
+and the layers run as usual. If a frozen weight changes during the run the run stops with an error
+instead of serving stale entries. The same goes for a forward hook on the embeddings or on a frozen
+layer, which could change the activation: the run stops with an error naming it.
+
+Hits happen per batch. The cache is keyed by the exact batch, so a batch hits only when the same
+rows come together again in a later epoch. That needs a fixed data order: `training.batch_size: 1`
+(every row repeats whatever the order), or a larger batch with `training.curriculum: true` and
+`training.curriculum_metric: length`, which reads the rows in a fixed order. Config loading refuses a
+batch size above 1 (or `auto`) without one of them, because with a shuffled order no batch repeats
+and the cache would only write. A pre-tokenized dataset keeps the shuffled order even with a
+curriculum, so that combination stops when training starts.
+
+Where it lives: `<output>/_frozen_prefix_cache/`, one file per distinct batch. The folder is kept
+after the run, so a later run with the same weights, configuration and data reuses it; delete it
+when you no longer need it. `soup push` leaves it out of the upload, and the other hubs refuse a
+folder that still holds it.
+
+How big it gets: one hidden-state tensor per distinct batch, so up to rows x `data.max_length` x the
+model's hidden size x the bytes of its dtype for the whole training set (a 7B model with a 4096
+hidden size in bf16 at 2048 tokens is 16 MB per row; batches are padded only to their longest row,
+so the real figure is smaller). At start the run prints the directory, this upper bound and the free
+space on that volume. Writing stops, with one notice, when a write would leave less free space than
+the larger of 2 GiB and 5 % of the volume, and when a write fails (for example the disk is full):
+entries already stored are still read, new batches are computed as usual, and the run carries on.
+
+Config loading refuses it outside `task: sft` and without a freeze plan, and where a freeze plan is not applied (`backend` other than
+`transformers`, a non-text model, `stream_layers`), with `training.lora.r: 0` (full fine-tuning),
+`packing`, `multipack`, `gradient_checkpointing`, `training.neftune_alpha` (it adds new noise to the
+embeddings on every step), `training.lora.use_vera` or `training.lora.target_parameters`. It
+supports Mistral and OLMoE decoders on a single device; any other decoder, a run on more than one
+visible GPU through `torch.nn.DataParallel`, `output_router_logits` and `output_attentions` refuse
+when training starts. For an OLMoE model set `training.moe_aux_loss_coeff: 0`, because the cached
+prefix has no router logits.
+
 ## LISA — Layerwise Importance Sampling (v0.71.34)
 
 LISA (Layerwise Importance Sampled AdamW, [arXiv:2403.17919](https://arxiv.org/abs/2403.17919)) targets full-fine-tuning quality at LoRA-like memory. **Measured at 7B+, it delivers the first half and not the second** — see [what it actually costs](#what-lisa-actually-costs-measured-at-3b-and-8b) below before choosing it over LoRA. Instead of picking layers once (that's Spectrum's static `unfrozen_parameters`), LISA re-samples a small random set of decoder layers **every N steps** and freezes the rest; the input embeddings, the LM head, and the final norm stay trainable throughout by default (set `lisa_train_embeddings: false` to freeze that group too — see [the memory trade-off](#reclaiming-the-always-on-overhead-lisa_train_embeddings) below).
@@ -880,6 +1053,15 @@ see capability regressions a task benchmark would. Full measurement record:
 
 Implementation note: the model is left fully trainable at trainer-setup time so HF's optimizer (built before the first callback fires) contains every decoder parameter; the LISA callback then toggles `requires_grad` per interval — frozen parameters produce no gradient and the optimizer skips them.
 
+LISA checkpoints for Transformers SFT and pretrain store the active decoder
+parameters and sampling state in `trainer_state.json`. Resume restores the
+saved selection before the first forward. The checkpoint must match the
+current LISA settings and model parameter names, shapes, and order.
+
+Older checkpoints without LISA state, including v0.78.0 checkpoints, could
+resume with a restarted layer schedule. They now raise a LISA resume error.
+Use the checkpoint's model weights as `base` and start a fresh run in a new
+output directory to restart the optimizer and layer schedule.
 
 ## Loss Watchdog
 
@@ -972,6 +1154,15 @@ Only `task: sft` reads the field (and `task: tts`, which trains through the SFT 
 The experimental QuEST route (`quantization_aware: quest`) refuses this flag at
 config load because its evidence covers BF16, not FP16; see the
 [QuEST evidence boundary](performance-and-quantization.md#evidence-boundary).
+
+### fp16 loss-scale start (`training.fp16_init_scale`)
+
+```yaml
+training:
+  fp16_init_scale: 256    # power of two, 1..65536; unset = torch's 65536
+```
+
+The fp16 GradScaler starts at 65536 and halves on every step whose gradients overflow, skipping that step. A model that overflows far below the start therefore skips its first optimizer steps before it trains. A lower start (a power of two) lets such a run train from the first step; the scaler still grows and backs off as usual. Transformers SFT only (`task: sft`, `backend: transformers`); a note is printed when the run has no plain fp16 GradScaler, such as a bf16 run.
 
 ### Loss Spike Auto-Recovery
 
