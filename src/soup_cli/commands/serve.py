@@ -1397,39 +1397,37 @@ def _serve_vllm(
         _report_serve_base_revision(base_revision)
 
     if vllm_cache_dtype in {"bfloat16", "float16"}:
-        try:
-            from transformers import AutoConfig
+        from transformers import AutoConfig
 
-            config_model = base_model if is_adapter and base_model else str(model_path)
-            config_kwargs = {"trust_remote_code": trust_remote_code}
-            if base_revision is not None:
-                config_kwargs["revision"] = base_revision
+        config_model = base_model if is_adapter and base_model else str(model_path)
+        config_kwargs = {"trust_remote_code": trust_remote_code}
+        if base_revision is not None:
+            config_kwargs["revision"] = base_revision
 
-            model_config = AutoConfig.from_pretrained(config_model, **config_kwargs)
+        model_config = AutoConfig.from_pretrained(config_model, **config_kwargs)
 
-            raw_model_dtype = getattr(model_config, "torch_dtype", None)
+        raw_model_dtype = getattr(model_config, "torch_dtype", None)
 
-            if raw_model_dtype is None:
-                raise VllmCacheDtypeError(
-                    "Cannot determine model dtype; "
-                    f"cannot safely use vLLM KV-cache dtype {vllm_cache_dtype!r}."
-                )
+        if raw_model_dtype is None:
+            raise VllmCacheDtypeError(
+                "Cannot determine model dtype; "
+                f"cannot safely use vLLM KV-cache dtype {vllm_cache_dtype!r}."
+            )
 
-            model_dtype = str(raw_model_dtype).replace("torch.", "")
+        model_dtype = str(raw_model_dtype).replace("torch.", "")
 
-            if model_dtype == "float32":
-                raise VllmCacheDtypeError(
-                    "The checkpoint uses float32 weights. "
-                    "vLLM KV-cache dtype bf16/f16 requires a bf16 or f16 checkpoint."
-                )
+        if model_dtype == "float32":
+            raise VllmCacheDtypeError(
+                "The checkpoint uses float32 weights. "
+                "vLLM KV-cache dtype bf16/f16 requires a bf16 or f16 checkpoint."
+            )
 
-            if model_dtype != vllm_cache_dtype:
-                raise VllmCacheDtypeError(
-                    f"vLLM KV-cache dtype {vllm_cache_dtype!r} must match "
-                    f"model dtype {model_dtype!r}."
-                )
-        except VllmCacheDtypeError:
-            raise
+        if model_dtype != vllm_cache_dtype:
+            raise VllmCacheDtypeError(
+                f"vLLM KV-cache dtype {vllm_cache_dtype!r} must match "
+                f"model dtype {model_dtype!r}."
+            )
+
 
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(

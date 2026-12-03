@@ -6,6 +6,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from soup_cli.utils.terminal import terminal_text
+
 _ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
 
 
@@ -257,6 +259,72 @@ class TestServeBackendFlag:
         assert backend_param is not None
         # Just check the param exists and has help text mentioning vllm
         assert "vllm" in backend_param.default.help.lower()
+
+    def test_vllm_cli_reports_dtype_mismatch_cleanly(self, tmp_path):
+        from types import SimpleNamespace
+
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+        from soup_cli.commands.serve import VllmCacheDtypeError
+
+        model_dir = tmp_path / "model"
+        model_dir.mkdir()
+
+        resolved_runtime = SimpleNamespace(
+            vllm_cache_dtype="bfloat16",
+            requires_quant_backend=False,
+        )
+
+        with (
+            patch("importlib.util.find_spec", return_value=MagicMock()),
+            patch(
+                "soup_cli.utils.kv_cache.apply_kv_cache_type",
+                return_value=resolved_runtime,
+            ),
+            patch(
+                "soup_cli.commands.serve._serve_vllm",
+                side_effect=VllmCacheDtypeError(
+                    "vLLM KV-cache dtype 'bfloat16' must match model dtype 'float16'."
+                ),
+            ),
+            patch(
+                "soup_cli.utils.trust_remote.model_requires_trust_remote_code",
+                return_value=False,
+            ),
+            patch(
+                "soup_cli.utils.trust_remote.resolve_trust_remote_code",
+                return_value=False,
+            ),
+            patch("uvicorn.run"),
+            patch(
+                "soup_cli.utils.vllm.is_vllm_available",
+                return_value=True,
+            ),
+            patch(
+                "soup_cli.commands.serve.terminal_text",
+                wraps=terminal_text,
+            ) as mock_terminal_text,
+        ):
+            result = CliRunner().invoke(
+                app,
+                [
+                    "serve",
+                    "--model",
+                    str(model_dir),
+                    "--backend",
+                    "vllm",
+                    "--kv-cache-type",
+                    "bf16",
+                ],
+            )
+
+        assert result.exit_code == 1
+        assert "must match model dtype 'float16'" in result.output
+        mock_terminal_text.assert_called_once_with(
+            "vLLM KV-cache dtype 'bfloat16' must match model dtype 'float16'.",
+            "red",
+        )
 
     def test_vllm_cli_does_not_swallow_engine_runtime_error_without_kv_cache_option(
         self, tmp_path
