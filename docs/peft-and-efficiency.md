@@ -1051,12 +1051,22 @@ accuracy on an Alpaca validation split, not a downstream benchmark, so it cannot
 see capability regressions a task benchmark would. Full measurement record:
 [`benchmarks/gate-h100-validation.md`](../benchmarks/gate-h100-validation.md).
 
+On BLOOM, `lisa_train_embeddings` controls the tied input embedding and output head.
+On GPT-NeoX, it controls the input embedding, output head and outer final norm.
+On OPT, it controls the outer `model.decoder.final_layer_norm`. Each decoder block's
+own `final_layer_norm` trains only when LISA selects that block.
+
 Implementation note: the model is left fully trainable at trainer-setup time so HF's optimizer (built before the first callback fires) contains every decoder parameter; the LISA callback then toggles `requires_grad` per interval — frozen parameters produce no gradient and the optimizer skips them.
 
 LISA checkpoints for Transformers SFT and pretrain store the active decoder
 parameters and sampling state in `trainer_state.json`. Resume restores the
 saved selection before the first forward. The checkpoint must match the
 current LISA settings and model parameter names, shapes, and order.
+
+If an older checkpoint omitted a selected decoder parameter because its name
+contained a substring such as `lm_head` (for example, `layers.0.shadow_lm_head.weight`),
+resume reports `invalid active decoder parameter names`. Use its model weights as
+`base` for a fresh run in a new output directory.
 
 Older checkpoints without LISA state, including v0.78.0 checkpoints, could
 resume with a restarted layer schedule. They now raise a LISA resume error.
