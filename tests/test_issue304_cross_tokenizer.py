@@ -606,6 +606,134 @@ class TestUniversalAssistedDecodingPlumbing:
 # PART 6: Serve integration tests
 # ---------------------------------------------------------------------------
 class TestServeIntegrationCrossTokenizer:
+    @pytest.mark.parametrize("cross_tokenizer", [False, True])
+    def test_serve_classifies_pair_once_across_chat_requests(self, monkeypatch, cross_tokenizer):
+        import json
+
+        import torch
+
+        from soup_cli.commands.serve import _create_app
+
+        testclient = pytest.importorskip("fastapi.testclient")
+        target = _FakeTok(8)
+        draft = _FakeTok(8, decode_map={6: "<tok_7>", 7: "<tok_6>"} if cross_tokenizer else {})
+        for tok in (target, draft):
+            monkeypatch.setattr(tok, "get_vocab", MagicMock(wraps=tok.get_vocab))
+        monkeypatch.setattr(
+            "soup_cli.utils.draft.supports_universal_assisted_decoding", lambda: True
+        )
+        model = MagicMock(device="cpu", generation_config=None)
+        model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        assistant = object()
+        app = _create_app(
+            model, target, "cpu", "tiny", 1, draft_model=assistant, draft_tokenizer=draft
+        )
+        startup_reads = (target.get_vocab.call_count, draft.get_vocab.call_count)
+        target.get_vocab.reset_mock()
+        draft.get_vocab.reset_mock()
+        with testclient.TestClient(app, base_url="http://localhost") as client:
+            for streaming in (False, True, False):
+                reply = client.post("/v1/chat/completions", json={
+                    "model": "tiny",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 1,
+                    "temperature": 0,
+                    "stream": streaming,
+                })
+                assert reply.status_code == 200, reply.text
+                if streaming:
+                    frames = [s[6:] for s in reply.text.splitlines() if s.startswith("data: ")]
+                    assert frames[-1] == "[DONE]"
+                    content = "".join(
+                        json.loads(s)["choices"][0]["delta"].get("content", "")
+                        for s in frames[:-1]
+                    )
+                else:
+                    content = reply.json()["choices"][0]["message"]["content"]
+                assert content == "<tok_4>"
+                kwargs = model.generate.call_args.kwargs
+                assert kwargs["assistant_model"] is assistant
+                if cross_tokenizer:
+                    assert kwargs["tokenizer"] is target
+                    assert kwargs["assistant_tokenizer"] is draft
+                else:
+                    assert "tokenizer" not in kwargs
+                    assert "assistant_tokenizer" not in kwargs
+        assert model.generate.call_count == 3
+        assert (target.get_vocab.call_count, draft.get_vocab.call_count) == (0, 0)
+        assert startup_reads == (1, 1)
+
+    def test_create_app_refuses_unsupported_cross_tokenizer_at_startup(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        from soup_cli.commands.serve import _create_app
+
+        monkeypatch.setattr(
+            "soup_cli.utils.draft.supports_universal_assisted_decoding", lambda: False
+        )
+        with pytest.raises(RuntimeError, match="Universal Assisted Decoding"):
+            _create_app(
+                MagicMock(), _FakeTok(8), "cpu", "tiny", 1,
+                draft_model=object(), draft_tokenizer=_FakeTok(9),
+            )
+
+    def test_serve_cli_reclassifies_the_pair_once_on_each_startup(self, tmp_path, monkeypatch):
+        import torch
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+        from soup_cli.commands import serve
+
+        testclient = pytest.importorskip("fastapi.testclient")
+        uvicorn = pytest.importorskip("uvicorn")
+        run = MagicMock()
+        monkeypatch.setattr(uvicorn, "run", run)
+        target, draft = _FakeTok(8), _FakeTok(8)
+        for tok in (target, draft):
+            monkeypatch.setattr(tok, "get_vocab", MagicMock(wraps=tok.get_vocab))
+        model = MagicMock(device="cpu", generation_config=None)
+        model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        assistant = object()
+        monkeypatch.setattr(serve, "_load_model", lambda **kwargs: (model, target))
+        monkeypatch.setattr(serve, "_load_draft_model", lambda *args: assistant)
+        monkeypatch.setattr(serve, "_load_draft_tokenizer", lambda *args, **kwargs: draft)
+        monkeypatch.setattr(
+            "soup_cli.utils.draft.supports_universal_assisted_decoding", lambda: True
+        )
+        args = [
+            "serve", "--model", str(tmp_path), "--device", "cpu", "--speculative-decoding",
+            "tiny-draft",
+        ]
+        for cross_tokenizer in (False, True):
+            if cross_tokenizer:
+                draft._decode_map.update({6: "<tok_7>", 7: "<tok_6>"})
+            target.get_vocab.reset_mock()
+            draft.get_vocab.reset_mock()
+            result = CliRunner().invoke(app, args)
+            assert result.exit_code == 0, (result.output, result.exception)
+            announced_uad = "Cross-tokenizer speculative decoding enabled" in result.output
+            assert announced_uad is cross_tokenizer
+            served_app = run.call_args.args[0]
+            with testclient.TestClient(served_app, base_url="http://localhost") as client:
+                reply = client.post("/v1/chat/completions", json={
+                    "model": tmp_path.name,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 1,
+                    "temperature": 0,
+                })
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["choices"][0]["message"]["content"] == "<tok_4>"
+            kwargs = model.generate.call_args.kwargs
+            assert kwargs["assistant_model"] is assistant
+            if cross_tokenizer:
+                assert kwargs["tokenizer"] is target
+                assert kwargs["assistant_tokenizer"] is draft
+            else:
+                assert "tokenizer" not in kwargs
+                assert "assistant_tokenizer" not in kwargs
+            target.get_vocab.assert_called_once_with()
+            draft.get_vocab.assert_called_once_with()
+        assert run.call_count == 2
+
     def test_load_draft_tokenizer_success(self):
         from soup_cli.commands.serve import _load_draft_tokenizer
 
