@@ -2124,7 +2124,18 @@ def audit(
         raise typer.Exit(1)
 
     try:
-        record = _json.loads(record_file.read_text())
+        record = _json.loads(record_file.read_text(encoding="utf-8"))
+    except UnicodeDecodeError as exc:
+        # UnicodeDecodeError subclasses ValueError, so it needs its own branch
+        # before the JSON one: a valid UTF-8 file must never be reported as
+        # bad JSON, and a file that is not UTF-8 at all is a decode failure,
+        # not a syntax error. The sibling trainer_state.json read below
+        # already passes encoding="utf-8" for the same reason.
+        console.print(f"[red]adapter_config.json is not valid UTF-8: {exc}[/]")
+        raise typer.Exit(1) from exc
+    except OSError as exc:
+        console.print(f"[red]Could not read adapter_config.json: {exc}[/]")
+        raise typer.Exit(1) from exc
     except ValueError as exc:
         console.print(f"[red]adapter_config.json is not valid JSON: {exc}[/]")
         raise typer.Exit(1) from exc
