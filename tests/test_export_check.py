@@ -674,6 +674,29 @@ class TestExportCheckCLI:
         assert "Cannot detect base model. Supply --base" in _clean_output(result.output)
         loader.assert_not_called()
 
+    def test_cli_detects_base_from_bom_config_before_loading(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        adapter_dir, exported_dir = self._setup_dirs(tmp_path)
+        (adapter_dir / "adapter_config.json").write_bytes(
+            b"\xef\xbb\xbf"
+            + json.dumps({"base_model_name_or_path": "models/München-7B"}).encode("utf-8")
+        )
+        prompts = tmp_path / "prompts.txt"
+        prompts.write_text("prompt 1\n", encoding="utf-8")
+
+        with patch("soup_cli.eval.export_check.make_hf_evaluator") as loader:
+            loader.side_effect = OSError("model unavailable")
+            result = runner.invoke(app, [
+                "eval", "export-check",
+                "--adapter", str(adapter_dir),
+                "--exported", str(exported_dir),
+                "--prompts", str(prompts),
+            ])
+
+        assert "Cannot detect base model" not in _clean_output(result.output)
+        loader.assert_called_once()
+        assert result.exit_code == EXIT_RUNTIME_ERROR, result.output
+
     @pytest.mark.parametrize(
         "row",
         [
