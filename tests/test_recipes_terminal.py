@@ -12,6 +12,17 @@ from tests.conftest import make_cli_runner, strip_ansi
 runner = make_cli_runner()
 
 
+def test_verify_missing_config_keeps_the_filename_literal(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    filename = "missing-[bold]-:rocket:.yaml"
+
+    result = runner.invoke(app, ["recipes", "verify", "--config", filename])
+
+    assert result.exit_code == 3
+    assert strip_ansi(result.stderr).splitlines() == [f"Config not found: {filename}"]
+    assert result.stdout == ""
+
+
 @pytest.mark.parametrize("command", ["show", "use"])
 @pytest.mark.parametrize(
     "name", ["missing[/]recipe", "missing[bold]recipe", "bad\x1b]0;title\x07", "missing:warning:"],
