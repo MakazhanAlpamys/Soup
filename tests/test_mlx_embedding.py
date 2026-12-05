@@ -752,6 +752,55 @@ def test_real_native_training_updates_saves_and_evaluates_every_row(
     assert not np.allclose(np.array(encode_texts(loaded, ["a", "b c"])), initial, atol=1e-6)
 
 
+def test_logged_learning_rate_matches_the_rate_applied_by_the_optimizer(
+    native, local_base, tmp_path, monkeypatch,
+):
+    """The logged per-update LR is the one MLX applied, not the previous
+    update's scheduled value (#3691)."""
+    from soup_cli.trainer import mlx_optim
+    from soup_cli.trainer.mlx_embedding import MLXEmbeddingTrainerWrapper
+
+    monkeypatch.chdir(tmp_path)
+    rows = [{"anchor": a, "positive": b}
+            for a, b in [("a", "d e"), ("b c", "f"), ("c", "g h"), ("d e", "a"),
+                         ("e", "i j"), ("f g", "k"), ("g", "l m"), ("h i", "n")]]
+    val = [{"anchor": "a", "positive": "f"}, {"anchor": "b", "positive": "g h"}]
+    cfg = training_config(local_base, tmp_path / "output", scheduler="constant",
+                          warmup_ratio=.5, logging_steps=1)
+    applied = []
+    real_build = mlx_optim.build_optimizer
+
+    class RecordingOptimizer:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def update(self, model, gradients):
+            self._inner.update(model, gradients)
+            # MLX has already advanced the schedule when update() returns, so
+            # this is the rate that was just applied to the parameters.
+            applied.append(float(self._inner.learning_rate))
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    def build_recording(plan):
+        return RecordingOptimizer(real_build(plan))
+
+    monkeypatch.setattr(mlx_optim, "build_optimizer", build_recording)
+    trainer = MLXEmbeddingTrainerWrapper(cfg)
+    trainer.setup({"train": rows, "val": val})
+    logged = []
+    tracker = SimpleNamespace(log_metrics=lambda **metrics: logged.append(metrics))
+    result = trainer.train(tracker=tracker, run_id="embedding-lr")
+    assert result["total_steps"] == len(applied) == len(logged)
+    # Warmup over four updates gives 0, lr/2, lr, lr: the schedule must move
+    # for this comparison to mean anything.
+    assert len(set(applied)) > 1
+    for record, lr in zip(logged, applied):
+        assert math.isclose(record["lr"], lr, rel_tol=1e-6, abs_tol=1e-9), (
+            logged, applied)
+
+
 @pytest.mark.parametrize("args,expected", [
     (["--resume", "missing"], "--resume is not supported for task 'embedding' on backend 'mlx'"),
     (["--hf-resume"], "--hf-resume is not supported for task 'embedding' on backend 'mlx'"),

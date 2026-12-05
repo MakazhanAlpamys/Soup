@@ -237,8 +237,11 @@ class MLXEmbeddingTrainerWrapper:
             chunks = [[self.train_rows[index] for index in indices] for indices in window["chunks"]]
             loss, gradients = accumulated_gradients(self.model, chunks, self.tokenizer.pad_token_id,
                                                     tcfg, self.kind)
-            applied_lr = float(self.optimizer.learning_rate)
             self.optimizer.update(self.model, gradients)
+            # MLX advances the schedule during update(), before applying the
+            # gradients, so the rate used for this update is only visible
+            # afterwards (#3691).
+            applied_lr = float(self.optimizer.learning_rate)
             mx.eval(self.model.parameters(), self.optimizer.state)
             seen_rows += sum(map(len, chunks))
             history.append({"loss": loss})
