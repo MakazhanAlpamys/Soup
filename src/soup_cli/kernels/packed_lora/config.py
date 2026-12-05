@@ -17,7 +17,7 @@ mode the default is the one ``int8_backward`` default line below.
 
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 #: ``gpu_budget_mib`` is a target for torch's peak allocated memory, planned from a fit to
 #: measurements: an estimate with a margin (2 % of the budget plus 64 MiB) and a per-step guard,
@@ -36,6 +36,8 @@ class PackedLoraConfig(BaseModel):
     or in pinned host memory instead of recomputing them. :func:`packed_lora_problem` says which
     settings of a run the kernels cannot honour.
     """
+
+    model_config = ConfigDict(extra="forbid")
 
     enabled: bool = Field(
         default=False,
