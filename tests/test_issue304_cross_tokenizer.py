@@ -18,6 +18,8 @@ from unittest.mock import patch as mock_patch
 
 import pytest
 
+from tests.conftest import strip_ansi
+
 
 # ---------------------------------------------------------------------------
 # Test helpers
@@ -618,9 +620,10 @@ def test_unreadable_draft_stops_before_app_creation(draft_server, tmp_path, auto
     with mock_patch("soup_cli.utils.spec_pairing.pick_draft_model", return_value=folder.name):
         result = invoke(*args)
     assert result.exit_code == 1, (result.output, result.exception)
-    assert "Could not load the tokenizer for draft 'broken-draft'" in result.output
-    assert "--speculative-decoding" in result.output
-    assert "tokenizer files" in result.output
+    message = " ".join(strip_ansi(result.output).split())
+    assert "Could not load the tokenizer for draft 'broken-draft'" in message
+    assert "--speculative-decoding" in message
+    assert "tokenizer files" in message
     create_app.assert_not_called()
     run.assert_not_called()
 
@@ -638,8 +641,9 @@ def test_draft_vocab_file_startup_boundary(draft_server, tmp_path, family, vocab
     result = invoke("--speculative-decoding", folder.name)
     if not vocab:
         assert result.exit_code == 1, (result.output, result.exception)
-        assert "Could not load the tokenizer for draft 'draft'" in result.output
-        assert "no base vocabulary" in result.output
+        message = " ".join(strip_ansi(result.output).split())
+        assert "Could not load the tokenizer for draft 'draft'" in message
+        assert "no base vocabulary" in message
         create_app.assert_not_called()
         run.assert_not_called()
     else:
@@ -893,7 +897,7 @@ class TestServeIntegrationCrossTokenizer:
                 _load_draft_tokenizer("org/draft")
         assert raised.value.__cause__ is error
         output = capsys.readouterr().out
-        assert "[bold]bad file[/bold]" in output
+        assert "[bold]bad file[/bold]" in " ".join(strip_ansi(output).split())
         assert "\x1b]" not in output
         assert "\x07" not in output
 
