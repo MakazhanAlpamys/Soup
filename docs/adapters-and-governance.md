@@ -70,17 +70,17 @@ soup adapters pr "merge: 3-domain blend" \
   --eval evals/deltas.json --push your-org/your-repo#42
 
 # 3. Lock a reproducible run state. Closure = sha(base + dataset + env).
-soup env lock                                     # v0.64 — capture env hash
+soup env lock                                     # v0.64 — writes soup-env.lock
 soup lock write \
   --base-model meta-llama/Llama-3.1-8B \
   --base-sha $BASE_SHA \
   --dataset-sha $DATA_SHA \
-  --env-hash $(jq -r .closure soup-env.lock) \
-  -o soup.lock
-# Teammates re-check the lock; exit 2 on drift.
+  -o soup.lock                                    # env hash derived from soup-env.lock
+# Teammates re-check the lock on their machine; exit 2 on drift.
+soup env lock                                     # their current environment
 soup lock check soup.lock \
   --base-model meta-llama/Llama-3.1-8B \
-  --base-sha $BASE_SHA --dataset-sha $DATA_SHA --env-hash $ENV_HASH
+  --base-sha $BASE_SHA --dataset-sha $DATA_SHA    # env hash derived from soup-env.lock
 
 # 4. Bisect a training history to find the step that broke an eval.
 soup adapters bisect \
@@ -90,7 +90,7 @@ soup adapters bisect \
 # Exits 2 on BROKEN_AT — pipe into `soup adapters blame` for attribution.
 ```
 
-CMA-ES is pure-Python (no `cma` dependency); the eval is operator-supplied via a closure so any scoring code works. PR rendering escapes Markdown table cells, so crafted metric names cannot inject table rows or links. The lockfile composes with v0.64 `soup env lock` — drift in any of `{base_model, base_model_sha, dataset_sha, env_hash, closure_sha}` exits 3 (`soup_version` and `created_at` are advisory-only). Bisect splits its command template with native platform quoting before replacing
+CMA-ES is pure-Python (no `cma` dependency); the eval is operator-supplied via a closure so any scoring code works. PR rendering escapes Markdown table cells, so crafted metric names cannot inject table rows or links. The lockfile composes with v0.64 `soup env lock` — drift in any of `{base_model, base_model_sha, dataset_sha, env_hash, closure_sha}` exits 2 (`soup_version` and `created_at` are advisory-only). Both `soup lock write` and `soup lock check` derive the env hash from `--env-lock` (default `soup-env.lock`) when `--env-hash` is omitted, so `check` compares the lock with the environment `soup env lock` just captured; a missing env lock exits 2 for `write` and 3 for `check`, naming the file and `soup env lock`. Bisect splits its command template with native platform quoting before replacing
 `{ckpt}` inside each argument, and runs an argv list without a shell. A fixed program is
 checked before the first probe, including a program given with its path; bare names use
 only absolute `PATH` directories. An unstartable program exits 2 without a verdict or
