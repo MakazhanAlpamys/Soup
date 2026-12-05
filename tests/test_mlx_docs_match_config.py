@@ -12,7 +12,7 @@ from soup_cli.config.schema import MLX_TASKS, SoupConfig
 
 DOCS = Path(__file__).parents[1] / "docs"
 NON_SFT_MLX_TASKS = MLX_TASKS - {"sft"}
-EVAL_STEPS_REFUSAL_TASKS = MLX_TASKS - {"sft", "distill"}
+EVAL_STEPS_REFUSAL_TASKS = MLX_TASKS - {"sft", "embedding", "distill"}
 
 
 def _mlx_section(markdown: str, task: str) -> str:
@@ -35,7 +35,7 @@ def _mlx_distill_section(training: str) -> str:
 
 
 @pytest.mark.parametrize("task", sorted(EVAL_STEPS_REFUSAL_TASKS))
-def test_mlx_eval_steps_is_refused_for_each_non_sft_task(task: str) -> None:
+def test_mlx_eval_steps_is_refused_for_unsupported_tasks(task: str) -> None:
     with pytest.raises(
         ValidationError,
         match=r"training\.eval_steps is not (?:supported|applied)",
@@ -81,28 +81,35 @@ def test_mlx_eval_steps_docs_cover_supported_tasks() -> None:
     )
     assert preference_passage is not None, "Missing MLX eval_steps preference-task passage"
     documented_preferences = set(re.findall(r"`([a-z_]+)`", preference_passage.group(1)))
-    # GRPO refuses eval_steps in its own section; distillation supports update-based checks.
-    expected_preferences = MLX_TASKS - {"sft", "grpo", "distill"}
+    # GRPO and reward_model document their own loops; embedding honors eval_steps.
+    expected_preferences = MLX_TASKS - {"sft", "grpo", "embedding", "reward_model", "distill"}
     assert documented_preferences == expected_preferences
     grpo_section = _mlx_section(backends, "grpo")
     assert re.search(r"MLX GRPO refuses\s+`training\.eval_steps`", grpo_section)
+    reward_section = _mlx_section(backends, "reward_model")
+    assert re.search(r"MLX reward_model refuses\s+`training\.eval_steps`", reward_section)
     distill_section = _mlx_distill_section(training)
     assert re.search(
         r"`eval_steps`\s+counts optimizer updates; validation also runs at the final update",
         distill_section,
     )
-    assert documented_preferences | {"grpo", "distill"} == MLX_TASKS - {"sft"}
+    assert documented_preferences | {"grpo", "reward_model"} == EVAL_STEPS_REFUSAL_TASKS
+    assert "Native `task: embedding` also honours that update cadence" in training
 
 
 @pytest.mark.parametrize("task", sorted(NON_SFT_MLX_TASKS))
 def test_mlx_dora_is_refused_for_each_non_sft_task(task: str) -> None:
-    with pytest.raises(ValidationError, match="MLX DoRA requires task='sft'"):
+    data_format = "embedding" if task == "embedding" else "chatml"
+    diagnostic = (
+        r"training\.lora\.use_dora" if task == "embedding" else "MLX DoRA requires task='sft'"
+    )
+    with pytest.raises(ValidationError, match=diagnostic):
         SoupConfig(
             base="test/model",
             task=task,
             backend="mlx",
-            data={"train": "train.jsonl", "format": "chatml"},
-            training={"quantization": "none", "lora": {"use_dora": True}},
+            data={"train": "train.jsonl", "format": data_format},
+            training={"quantization": "none", "rewind_log": False, "lora": {"use_dora": True}},
         )
 
 
@@ -128,8 +135,7 @@ def test_mlx_extra_lists_the_tasks_from_config() -> None:
     models = (DOCS / "models.md").read_text(encoding="utf-8")
     row = next(line for line in models.splitlines() if line.startswith("| `mlx` |"))
     documented = set(re.findall(
-        r"\bSFT\b|\bDPO\b|\bORPO\b|\bSimPO\b|\bKTO\b|\bGRPO\b|\bdistill\b",
-        row,
+        r"\b(SFT|DPO|ORPO|SimPO|KTO|GRPO|embedding|reward_model|distill)\b", row,
     ))
     assert {task.lower() for task in documented} == MLX_TASKS
     assert "`[train]` is not required" in row

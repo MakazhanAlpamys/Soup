@@ -27,6 +27,37 @@ _MAX_ARGS = 64
 _MAX_ARG_LEN = 1024
 
 
+# Env vars that the llama.cpp binaries legitimately consume. We deliberately
+# DROP everything else (HF_TOKEN / OPENAI_API_KEY / ANTHROPIC_API_KEY / etc)
+# so the wrapped binary can't exfiltrate Soup-issued credentials.
+# Lives here (not in commands/llama.py) so the GGUF export-check evaluator
+# can run llama-cli under the same filter.
+LLAMA_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "HOME",
+        "USER",
+        "USERPROFILE",
+        "TMP",
+        "TEMP",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "TERM",
+        "COLORTERM",
+        # Windows needs these to start a program, and to find the ones it starts.
+        "SYSTEMROOT",
+        "PATHEXT",
+        "NoDefaultCurrentDirectoryInExePath",
+        # llama.cpp-recognised toggles.
+        "LLAMA_CPP_HOME",
+        "GGML_CUDA",
+        "GGML_METAL",
+        "OMP_NUM_THREADS",
+    }
+)
+
+
 @dataclass(frozen=True)
 class LlamaInvocation:
     """Resolved llama.cpp invocation."""

@@ -757,7 +757,9 @@ class TestConfig:
         from soup_cli.config.loader import load_config_from_string
 
         with pytest.raises(
-            Exception, match="only ships SFT, DPO, ORPO, SimPO, KTO, GRPO and token distillation"
+            Exception,
+            match="only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding, reward_model "
+                  "and token distillation",
         ):
             load_config_from_string(_SIMPO_YAML.replace("task: simpo", "task: ipo"))
 

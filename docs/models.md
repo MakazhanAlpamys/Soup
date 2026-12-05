@@ -35,6 +35,13 @@ Soup works with **any** of the **340,000+** text-generation models on [HuggingFa
 | **InternLM 3** | InternLM3-8B-Instruct | 8B | Chinese + English |
 | **Falcon** | Falcon-11B, Falcon-40B-Instruct | 7B–180B | Open-weight |
 
+Use `soup recipes use glm-5-dpo` for text preference training on the original
+`zai-org/GLM-5`. On Transformers 5.16.1, bitsandbytes quantizes eligible linear
+layers and leaves the fused routed-expert weights in floating point. At BF16,
+those expert weights alone occupy about 1.32 TiB across devices, before
+adapters, activations, and optimizer state. To train on the reviewed revision, set
+`base` to a local snapshot of [that revision](https://huggingface.co/zai-org/GLM-5/tree/c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2).
+
 **Mistral-Large-3 is not shipped as a recipe.** `mistralai` publishes it in Mistral's native layout (`params.json` + `consolidated-*.safetensors`), with no `config.json`, which `AutoConfig` cannot read, and no flag changes that. A Hugging Face-format conversion exists on the Hub as `FriendliAI/Mistral-Large-3-675B-Instruct-2512-BF16`; it is a third party's re-upload, so Soup does not point a recipe at it (#1145).
 
 **Resident Kimi K2 trains natively for `sft` and `grpo` on Kimi-K2-Base and
@@ -181,6 +188,17 @@ The pinned public configuration's full text architecture and LoRA attachment
 have been checked on meta, and a tiny random hybrid decoder passes a CPU LoRA
 forward/backward check. This does not validate full 27B weights, GRPO rollouts,
 NF4 execution, GPU memory fit or training quality.
+
+`soup recipes use qwen3.8-27b-dpo` selects the `Qwen/Qwen3.8-27B` language decoder
+for text preference rows with `prompt`, `chosen` and `rejected` in
+`./data/preference_train.jsonl`. It inherits the `qwen3.5-27b-dpo` starting settings,
+including the 4096-token limit, 4-bit base quantization and LoRA rank 16 / alpha 32.
+
+`soup recipes use qwen3.8-27b-grpo` selects the same language decoder for
+`./data/reasoning_train.jsonl`, where the `accuracy` reward reads the reference
+answer from an `answer` column or the final assistant message. It inherits the
+`qwen3.5-27b-grpo` starting settings, including four generations per prompt,
+a 4096-token limit and gradient checkpointing.
 
 `soup recipes use qwen3.5-122b-a10b-dpo` selects the 122B-A10B language decoder
 for `prompt`, `chosen` and `rejected` text preferences in
@@ -348,7 +366,8 @@ spelling is unchanged. See [the README's install section](../README.md#1-install
 | `fast` | `pip install "soup-cli[fast]"` | Unsloth backend (2-5x faster, lower VRAM) |
 | `vision` | `pip install "soup-cli[vision]"` | Vision / multimodal fine-tuning (Pillow) |
 | `audio` | `pip install "soup-cli[audio]"` | Audio / speech fine-tuning (librosa, soundfile) |
-| `mlx` | `pip install "soup-cli[mlx]"` | Standalone Apple Silicon SFT, DPO, ORPO, SimPO, KTO, GRPO and `distill` (token distillation) backend for local data; `[train]` is not required |
+| `mlx` | `pip install "soup-cli[mlx]"` | Standalone Apple Silicon backend for SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding (dense BERT), reward_model and `distill` (token distillation) with local data; `[train]` is not required |
+| `mlx-vision` | `pip install "soup-cli[mlx-vision]"` | Optional MLX-VLM vision runtime (`mlx-vlm==0.7.12`, `mlx>=0.32.4`, `transformers`, `datasets`, `opencv-python`, `fastapi`, `uvicorn`, `mlx-audio`, `cryptography`, and declared peers), kept separate from `[mlx]`; `backend: mlx` with `task: sft` and `modality: vision` stays refused until native MLX vision training lands (use `backend: transformers` for image training) |
 | `qat` | `pip install "soup-cli[qat]"` | torchao: FP8 training (`quantization_aware: fp8`), FP8 attention, NVFP4, the `ao_adamw_*` optimizers and `soup export --format torchao` |
 | `serve` | `pip install "soup-cli[serve]"` | Inference server (FastAPI + uvicorn) |
 | `serve-fast` | `pip install "soup-cli[serve-fast]"` | vLLM inference backend (2-4x throughput) |

@@ -156,9 +156,15 @@ def train_full(
             started = time.perf_counter()
             (value, tokens), current_gradients = gradient(model, *batch)
             mx.eval(value, tokens, current_gradients)
-            if tokens.item() <= 0 or not mx.isfinite(value).item():
+            if tokens.item() <= 0:
                 raise FloatingPointError(
-                    "MLX full fine-tuning: empty or non-finite supervised loss"
+                    f"MLX full fine-tuning: micro-batch {iteration} has no supervised tokens "
+                    f"at data.max_length={args.max_seq_length}. "
+                    "Raise data.max_length if the supervised response was truncated."
+                )
+            if not mx.isfinite(value).item():
+                raise FloatingPointError(
+                    f"MLX full fine-tuning: non-finite supervised loss at micro-batch {iteration}."
                 )
             gradients = current_gradients if gradients is None else tree_map(
                 lambda previous, current: previous + current, gradients, current_gradients,

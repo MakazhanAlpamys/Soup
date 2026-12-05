@@ -1,0 +1,240 @@
+{
+  "diagnostic_sha256": "306adbc613c8ad7ba192be61705ebcf506bb36e1e6e39e1bb58deaee8c959cac",
+  "environment": {
+    "utc": "2026-10-12T17:08:45.754302+00:00",
+    "python": "3.12.3 (main, Jul 15 2026, 23:46:41) [GCC 13.3.0]",
+    "python_executable": "/workspace/d2-env/bin/python",
+    "python_optimization": 0,
+    "platform": "Linux-6.8.0-124-generic-x86_64-with-glibc2.39",
+    "packages": {
+      "torch": "2.11.0+cu126",
+      "peft": "0.20.0",
+      "transformers": "5.17.0",
+      "bitsandbytes": "0.50.1"
+    },
+    "harness_file": "/workspace/d2-source-v6/benchmarks/harness/fast_lora_probe.py",
+    "harness_sha256": "5e7db29093471a4704e323ac1028ed4b43882dad0e5d9befbef983ad0a937ddc",
+    "decision_rule_sha256": "751a27042fbb3d8c7424c3213a3ca6130fe40570c39dfd02556e84b9177e0c56",
+    "git_head": null,
+    "git_status": null,
+    "kernel_sha256": {
+      "fast_lora.py": "de251c6eca4039d4828770fc72f60a42e73c3f71af98bc2ecaf2856a3995e3eb",
+      "fast_lora_qkv.py": "f3344841a19a2cfba0a387f46c7a6f2758aae691e85c2f0aa49d062e80f5384f",
+      "fast_lora_mlp.py": "a713642c57adf1812ed11d49e78d6913e5dab5232803cc569931739f0f05c73e"
+    },
+    "cpu_threads_during_probe": 1,
+    "collection_errors": {
+      "git rev-parse HEAD": "RuntimeError: fatal: not a git repository (or any of the parent directories): .git",
+      "git status --short": "RuntimeError: fatal: not a git repository (or any of the parent directories): .git"
+    },
+    "soup_cli_file": "/workspace/d2-source-v6/src/soup_cli/__init__.py",
+    "checkout_matches": true,
+    "torch_cuda_build": "12.6",
+    "cuda_available": true,
+    "cuda_device": "NVIDIA GeForce RTX 3090",
+    "cuda_capability": [
+      8,
+      6
+    ],
+    "cuda_total_memory_bytes": 25296044032
+  },
+  "experiments": [
+    {
+      "variant": "baseline",
+      "dtype": "bf16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "qkv",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.006063061471677789 exceeds named PROPOSED bound 0.004331125948558395"
+        }
+      ]
+    },
+    {
+      "variant": "baseline",
+      "dtype": "bf16",
+      "shapes": "nf4-aligned",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.040900621330662634 exceeds named PROPOSED bound 0.03822086839440437"
+        }
+      ]
+    },
+    {
+      "variant": "baseline",
+      "dtype": "fp16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.0017261622890735184 exceeds named PROPOSED bound 0.001351986105551822"
+        }
+      ]
+    },
+    {
+      "variant": "baseline",
+      "dtype": "fp16",
+      "shapes": "nf4-aligned",
+      "passed": true,
+      "failed_cases": []
+    },
+    {
+      "variant": "contiguous",
+      "dtype": "bf16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "qkv",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.006063061471677789 exceeds named PROPOSED bound 0.004331125948558395"
+        }
+      ]
+    },
+    {
+      "variant": "contiguous",
+      "dtype": "bf16",
+      "shapes": "nf4-aligned",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.040900621330662634 exceeds named PROPOSED bound 0.03822086839440437"
+        }
+      ]
+    },
+    {
+      "variant": "contiguous",
+      "dtype": "fp16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.0017261622890735184 exceeds named PROPOSED bound 0.001351986105551822"
+        }
+      ]
+    },
+    {
+      "variant": "contiguous",
+      "dtype": "fp16",
+      "shapes": "nf4-aligned",
+      "passed": true,
+      "failed_cases": []
+    },
+    {
+      "variant": "linear",
+      "dtype": "bf16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "qkv",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.006063061471677789 exceeds named PROPOSED bound 0.004331125948558395"
+        }
+      ]
+    },
+    {
+      "variant": "linear",
+      "dtype": "bf16",
+      "shapes": "nf4-aligned",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.040900621330662634 exceeds named PROPOSED bound 0.03822086839440437"
+        }
+      ]
+    },
+    {
+      "variant": "linear",
+      "dtype": "fp16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.0017261622890735184 exceeds named PROPOSED bound 0.001351986105551822"
+        }
+      ]
+    },
+    {
+      "variant": "linear",
+      "dtype": "fp16",
+      "shapes": "nf4-aligned",
+      "passed": true,
+      "failed_cases": []
+    },
+    {
+      "variant": "linear-contiguous",
+      "dtype": "bf16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "qkv",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.006063061471677789 exceeds named PROPOSED bound 0.004331125948558395"
+        }
+      ]
+    },
+    {
+      "variant": "linear-contiguous",
+      "dtype": "bf16",
+      "shapes": "nf4-aligned",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.040900621330662634 exceeds named PROPOSED bound 0.03822086839440437"
+        }
+      ]
+    },
+    {
+      "variant": "linear-contiguous",
+      "dtype": "fp16",
+      "shapes": "tiny",
+      "passed": false,
+      "failed_cases": [
+        {
+          "path": "mlp",
+          "request_dX": true,
+          "checkpoint": false,
+          "error": "AssertionError: float64 max error 0.0017261622890735184 exceeds named PROPOSED bound 0.001351986105551822"
+        }
+      ]
+    },
+    {
+      "variant": "linear-contiguous",
+      "dtype": "fp16",
+      "shapes": "nf4-aligned",
+      "passed": true,
+      "failed_cases": []
+    }
+  ],
+  "D2": "INCOMPLETE: runtime prototypes, not permanent-source acceptance"
+}

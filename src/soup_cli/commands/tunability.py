@@ -21,6 +21,8 @@ from soup_cli.utils.tunability import (
     DEFAULT_CANDIDATES,
     CandidateBase,
     run_tunability,
+    validate_holdout_size,
+    validate_probe_steps,
     write_report,
 )
 
@@ -138,6 +140,13 @@ def tunability_cmd(
         raise typer.Exit(2) from exc
 
     if plan_only:
+        try:
+            validate_probe_steps(probe_steps)
+            validate_holdout_size(holdout_size)
+        except (TypeError, ValueError) as exc:
+            console.print(Text(strip_control(str(exc)), style="red"))
+            raise typer.Exit(2) from exc
+
         table = Table(title="Planned tunability sweep")
         table.add_column("Name")
         table.add_column("Params (B)", justify="right")

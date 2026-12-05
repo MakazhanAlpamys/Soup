@@ -40,16 +40,26 @@ class _MLXRegistry(dict):
             from soup_cli.trainer.mlx_distill import MLXDistillTrainerWrapper
 
             return MLXDistillTrainerWrapper
+        if task == "embedding":
+            from soup_cli.trainer.mlx_embedding import MLXEmbeddingTrainerWrapper
+
+            return MLXEmbeddingTrainerWrapper
+        if task == "reward_model":
+            from soup_cli.trainer.mlx_reward_model import MLXRewardModelTrainerWrapper
+
+            return MLXRewardModelTrainerWrapper
         raise KeyError(task)
 
     def __contains__(self, key: object) -> bool:
-        return key in ("sft", "dpo", "orpo", "simpo", "kto", "grpo", "distill")
+        return key in self.keys()
 
     def __getitem__(self, key: str):
         return self._resolve(key)
 
     def keys(self):  # noqa: D401
-        return ("sft", "dpo", "orpo", "simpo", "kto", "grpo", "distill")
+        return (
+            "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model", "distill",
+        )
 
 
 MLX_TRAINER_REGISTRY: _MLXRegistry = _MLXRegistry()
@@ -78,9 +88,13 @@ def resolve_trainer(cfg, trainer_kwargs: dict | None = None):
     """
     kwargs = dict(trainer_kwargs or {})
     if getattr(cfg, "backend", None) == "mlx":
-        from soup_cli.config.schema import resolve_mlx_task
+        from soup_cli.config.schema import (
+            refuse_mlx_sft_vision_modality,
+            resolve_mlx_task,
+        )
 
         loss = getattr(getattr(cfg, "training", None), "preference_loss", None)
         task = resolve_mlx_task(cfg.task, loss)
+        refuse_mlx_sft_vision_modality("mlx", task, getattr(cfg, "modality", None))
         return get_mlx_trainer(task), kwargs
     return None, kwargs

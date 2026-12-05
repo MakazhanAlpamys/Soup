@@ -266,13 +266,19 @@ _TRANSFORMERS_TEXT_SFT: tuple[SupportEntry, ...] = (
 #: An empty table is reviewed and has no known gaps. A missing key may use the text fallback.
 REGISTRY: dict[tuple[str, str, str], tuple[SupportEntry, ...]] = {
     ("sft", "mlx", "text"): _MLX_SFT,
-    ("sft", "mlx", "vision"): _MLX_NON_TEXT_SFT,
+    # #1982: ("sft", "mlx", "vision") is refused at config load until native
+    # MLX vision training lands, so no config can reach doctor.
     ("sft", "mlx", "audio"): _MLX_NON_TEXT_SFT,
     ("dpo", "mlx", "text"): _MLX_DPO,
     ("orpo", "mlx", "text"): _MLX_ORPO,
     ("simpo", "mlx", "text"): _MLX_SIMPO,
     ("kto", "mlx", "text"): _MLX_KTO,
     ("grpo", "mlx", "text"): _MLX_GRPO,
+    # The encoder's changed, unapplied fields are refused at config load; no
+    # ignored settings can reach doctor. Its field audit lives in config/mlx_embedding.py.
+    ("embedding", "mlx", "text"): (),
+    # #2003: changed unread fields are refused at config load, not gap warnings.
+    ("reward_model", "mlx", "text"): (),
     ("distill", "mlx", "text"): (),
     ("sft", "unsloth", "text"): _UNSLOTH_SFT,
     ("sft", "transformers", "text"): _TRANSFORMERS_TEXT_SFT,
@@ -309,6 +315,25 @@ TRAINER_MODULES: dict[tuple[str, str, str], tuple[str, ...]] = {
         "soup_cli/utils/mlx.py",
         "soup_cli/utils/mlx_distill.py",
         "soup_cli/utils/distill.py",
+    ),
+    ("embedding", "mlx", "text"): (
+        "soup_cli/trainer/mlx_embedding.py", "soup_cli/config/mlx_embedding.py",
+        "soup_cli/utils/mlx_bert.py", "soup_cli/utils/mlx_embedding_native.py",
+        "soup_cli/utils/mlx_embedding_data.py", "soup_cli/utils/mlx_embedding_io.py",
+        "soup_cli/trainer/mlx_optim.py", "soup_cli/trainer/mlx_sft.py",
+        "soup_cli/trainer/loss_summary.py",
+    ),
+    ("reward_model", "mlx", "text"): (
+        "soup_cli/trainer/mlx_reward_model.py",
+        "soup_cli/trainer/mlx_sft.py",
+        "soup_cli/trainer/mlx_optim.py",
+        "soup_cli/trainer/loss_summary.py",
+        "soup_cli/utils/mlx.py",
+        "soup_cli/utils/mlx_reward.py",
+        "soup_cli/utils/mlx_reward_bundle.py",
+        "soup_cli/utils/mlx_reward_data.py",
+        "soup_cli/utils/mlx_reward_native.py",
+        "soup_cli/utils/seeding.py",
     ),
     ("sft", "mlx", "text"): (
         "soup_cli/trainer/mlx_sft.py",
@@ -370,8 +395,7 @@ TRAINER_MODULES: dict[tuple[str, str, str], tuple[str, ...]] = {
     ("sft", "transformers", "vision"): _TRANSFORMERS_SFT_MODULES,
     ("sft", "transformers", "audio"): _TRANSFORMERS_SFT_MODULES,
 }
-for _modality in ("vision", "audio"):
-    TRAINER_MODULES[("sft", "mlx", _modality)] = TRAINER_MODULES[("sft", "mlx", "text")]
+TRAINER_MODULES[("sft", "mlx", "audio")] = TRAINER_MODULES[("sft", "mlx", "text")]
 
 
 def _registry_key(task: str, backend: str, modality: str) -> tuple[str, str, str] | None:

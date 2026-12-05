@@ -332,7 +332,7 @@ jobs:
   # read from the pull request's own file list (`gh api .../pulls/N/files`, a rename
   # counted by both names) and false on any API error, an empty list, or a list shorter
   # than the pull request's `changed_files` (the endpoint stops at 3000 files). README*.md
-  # and benchmarks/ are NOT in the set: tests read them. When it is true the suite runs
+  # is NOT in the set: tests read it. When it is true the suite runs
   # ONCE: `test (ubuntu-latest, 3.12)` is exactly what it was, and every step of the
   # other test cells and of the three smoke jobs is skipped by its own `if:`. The jobs are
   # not skipped, their steps are: a job skipped by its `if:` reads "skipped", while a job
@@ -345,6 +345,14 @@ jobs:
   # nightly run, a manual dispatch and a release branch are not affected: `docs_only` is
   # false for them. Never filter `pull_request` by `paths` for this: a filtered workflow
   # reports nothing and every required context would stay "Expected".
+  #
+  # 2026-12-01: benchmark records count too: a file under benchmarks/ whose name ends in
+  # .md, .json, .jsonl, .csv, .txt, .log, .out or .xml, or is .gitattributes or SHA256SUMS in
+  # a subdirectory, and .pre-commit-config.yaml, which a record edits to keep the hooks off its
+  # raw files. Python and every other file under benchmarks/ still runs the full set. The tests
+  # that read benchmark text run on ubuntu / 3.12 as before. Measured 2026-12-01: the other
+  # test cells of one full run take 130 to 150 job-minutes, and 20 job slots were full. What it
+  # gives up is what the paragraph above says for docs.
   #
   # `timeout-minutes: 5` is not a measurement: one shell step, no checkout, no
   # install.
@@ -470,7 +478,10 @@ jobs:
           docs_only=false
           is_docs() {
             case "$1" in
-              docs/*|changelog.d/*|CONTRIBUTORS.md|CONTRIBUTING.md) return 0 ;;
+              docs/*|changelog.d/*|CONTRIBUTORS.md|CONTRIBUTING.md|.pre-commit-config.yaml) return 0 ;;
+              benchmarks/*.md|benchmarks/*.json|benchmarks/*.jsonl|benchmarks/*.csv) return 0 ;;
+              benchmarks/*.txt|benchmarks/*.log|benchmarks/*.out|benchmarks/*.xml) return 0 ;;
+              benchmarks/*/.gitattributes|benchmarks/*/SHA256SUMS) return 0 ;;
               *) return 1 ;;
             esac
           }
@@ -613,7 +624,7 @@ jobs:
         # neither listed here nor exempted there. The four non-test_mlx files it
         # found (#2308) are the three below and the exempt upstream tripwire in
         # tests/test_issue23_mlx_val_loss_producer.py.
-        run: pytest -o addopts= -q tests/test_rewind_mlx.py tests/test_mlx_dora_native.py tests/test_mlx_dpo.py tests/test_mlx_orpo.py tests/test_mlx_eval_steps.py tests/test_mlx_simpo.py tests/test_mlx_sft_seed.py tests/test_mlx_kto.py tests/test_mlx_grpo.py tests/test_mlx_grpo_4bit.py tests/test_issue683_mlx_response_masking.py tests/test_issue686_mlx_optimizer_schedule.py tests/test_rewind_wiring.py tests/test_mlx_prompt_cap_bos.py tests/test_mlx_preference_prompt_budget.py tests/test_mlx_cache_native.py tests/test_mlx_vocab_expansion.py tests/test_mlx_rope_scaling.py tests/test_mlx_full_finetune_native.py tests/test_mlx_serve_native.py tests/test_mlx_distill.py tests/test_mlx_distill_compat.py tests/test_mlx_distill_loss_native.py tests/test_mlx_distill_runtime_native.py
+        run: pytest -o addopts= -q tests/test_rewind_mlx.py tests/test_mlx_dora_native.py tests/test_mlx_dpo.py tests/test_mlx_orpo.py tests/test_mlx_eval_steps.py tests/test_mlx_simpo.py tests/test_mlx_sft_seed.py tests/test_mlx_kto.py tests/test_mlx_grpo.py tests/test_mlx_grpo_4bit.py tests/test_issue683_mlx_response_masking.py tests/test_issue686_mlx_optimizer_schedule.py tests/test_rewind_wiring.py tests/test_mlx_prompt_cap_bos.py tests/test_mlx_preference_prompt_budget.py tests/test_mlx_cache_native.py tests/test_mlx_vocab_expansion.py tests/test_mlx_rope_scaling.py tests/test_mlx_full_finetune_native.py tests/test_mlx_serve_native.py tests/test_mlx_lora_target_names.py tests/test_mlx_reward_model.py tests/test_mlx_embedding.py tests/test_mlx_distill.py tests/test_mlx_distill_compat.py tests/test_mlx_distill_loss_native.py tests/test_mlx_distill_runtime_native.py
   torchao-contract:
     needs: plan
     # Not on a pull request, approval run included: it is not a required check.
@@ -957,6 +968,105 @@ jobs:
                             "parameter_source": ParameterSource.__module__}, sort_keys=True))
           PY
           python -m pytest -o addopts= tests/test_typer_click_compat.py -q
+
+  mcp-1-10-floor:
+    needs: plan
+    if: needs.plan.outputs.full == 'true'
+    # #3300: exercise the declared MCP 1.10 SDK floor and pinned pydantic compatibility stack.
+    # Runs on full CI runs (ci:full approval, nightly, release) as an optional check.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install MCP 1.10 floor compatibility stack
+        run: pip install -e ".[mcp]" "pytest>=7,<9" "mcp==1.10.0" "pydantic==2.11.10" "pydantic-settings==2.10.1"
+      - name: Verify constrained dependency graph
+        run: python -m pip check
+      - name: Assert exact package versions, MCP import, and SDK 1.x selection
+        run: |
+          python - <<'PY'
+          import importlib.metadata as md
+          from packaging.version import Version
+
+          expected = {
+              "mcp": "1.10.0",
+              "pydantic": "2.11.10",
+              "pydantic-settings": "2.10.1",
+          }
+          for name, want in expected.items():
+              got = md.version(name)
+              assert Version(got) == Version(want), f"{name} expected {want}, got {got}"
+              print(f"{name}={got} (matches floor)")
+
+          import mcp
+          print(f"mcp {getattr(mcp, '__version__', '')} imported successfully")
+
+          from soup_cli.mcp_server.server import _uses_callback_handlers
+          assert _uses_callback_handlers() is False, (
+              "expected _uses_callback_handlers() to be False for SDK 1.x"
+          )
+          print("SDK 1.x confirmed (_uses_callback_handlers() is False)")
+          PY
+      - name: Run MCP floor compatibility tests
+        id: mcp-tests
+        run: >
+          pytest -o addopts= -q -rs --junitxml=mcp-floor-junit.xml
+          tests/test_issue322_mcp2_compat.py
+          tests/test_mcp_engine_describe.py
+          tests/test_v07128.py::TestServerRoundTrip
+      - name: Fail if any MCP floor compatibility test was skipped
+        if: (success() || failure()) && (steps.mcp-tests.outcome == 'success' || steps.mcp-tests.outcome == 'failure')
+        run: |
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+
+          report = Path("mcp-floor-junit.xml")
+          if not report.is_file():
+              print(f"ERROR: expected JUnit report {report} was not generated", file=sys.stderr)
+              sys.exit(1)
+
+          root = ET.parse(report).getroot()
+          skipped_cases = []
+          for testcase in root.findall(".//testcase"):
+              skipped = testcase.find("skipped")
+              if skipped is not None:
+                  classname = testcase.attrib.get("classname", "")
+                  name = testcase.attrib.get("name", "<unknown>")
+                  node = f"{classname}.{name}" if classname else name
+                  reason = (
+                      skipped.attrib.get("message")
+                      or (skipped.text or "").strip()
+                      or "no reason given"
+                  )
+                  skipped_cases.append(f"{node}: {reason}")
+
+          skipped_elements = root.findall(".//skipped")
+          count = len(skipped_elements)
+          if count > 0:
+              print(
+                  f"ERROR: {count} test(s) skipped in mcp-1-10-floor (skips are forbidden):",
+                  file=sys.stderr,
+              )
+              for detail in skipped_cases:
+                  print(f"  - {detail}", file=sys.stderr)
+              if len(skipped_cases) < count:
+                  extra = count - len(skipped_cases)
+                  print(
+                      f"  ({extra} additional <skipped> element(s) outside <testcase>)",
+                      file=sys.stderr,
+                  )
+              sys.exit(1)
+
+          print("Verified 0 skipped tests in mcp-floor-junit.xml")
+          PY
 
   test:
     needs: plan
