@@ -1162,6 +1162,13 @@ def _extract_completion(stdout: str, prompt: str) -> str:
     included: the comparison strips them under one rule for both sides
     (see :func:`_normalize_completion`), so the parser must not strip
     them first.
+
+    The stats line is stripped from the *end*, not the first match: the
+    model can generate a line starting with ``[ Prompt:`` (for example
+    when it quotes the REPL footer), and that text is part of the
+    completion. The binary writes one generation followed by one footer,
+    so the last ``\n[ Prompt:`` line is the binary's footer and everything
+    before it, generated stats lines included, is the completion.
     """
     marker = f"> {_echo_prompt(prompt)}\n"
     start = stdout.find(marker)
@@ -1171,9 +1178,9 @@ def _extract_completion(stdout: str, prompt: str) -> str:
             "the binary's output format may have changed."
         )
     rest = stdout[start + len(marker):]
-    end = rest.find("\n[ Prompt:")
+    end = rest.rfind("\n[ Prompt:")
     if end < 0:
-        end = rest.find("\n> \n")
+        end = rest.rfind("\n> \n")
     if end >= 0:
         rest = rest[:end]
     return rest

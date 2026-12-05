@@ -341,6 +341,28 @@ def test_extract_completion_multiline_prompt():
     assert _extract_completion(stdout, "line one\nline two") == "completion here\n"
 
 
+def test_extract_completion_keeps_generated_stats_line():
+    """A generated line starting with ``[ Prompt:`` is completion, not footer.
+
+    The model can quote the REPL footer in its output (for example as an
+    example of the llama.cpp timings line). The binary's real footer is the
+    last stats line, so the parser must strip from the end, not the first
+    match, or the tail of the completion is dropped.
+    """
+    stdout = (
+        "> quote the footer\n"
+        "before the example\n"
+        "[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
+        "after the example\n"
+        "\n[ Prompt: 10.0 t/s | Generation: 10.0 t/s ]\n\n> \n\nExiting...\n"
+    )
+    assert _extract_completion(stdout, "quote the footer") == (
+        "before the example\n"
+        "[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
+        "after the example\n"
+    )
+
+
 def test_extract_completion_crlf_prompt_matches():
     """The echo marker is built from the prompt the way stdout is built.
 
