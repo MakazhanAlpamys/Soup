@@ -98,6 +98,8 @@ def run_quant_check(
         tasks = load_eval_tasks(tasks_file)
     if not tasks:
         raise ValueError("No eval tasks to score")
+    # Keep both sides on the initial task order even if a callback edits the caller's list.
+    tasks = list(tasks)
     before = _score_eval_tasks(tasks, before_gen)
     after = _score_eval_tasks(tasks, after_gen)
     return _quality_result(before, after, task_name=task_name, stub=stub)
@@ -127,6 +129,7 @@ def run_performance_quant_check(
     validate_budgets(warmup, repeats)
     if not tasks:
         raise ValueError("No eval tasks to score")
+    tasks = list(tasks)
     before_score, before = measure_model(
         before_factory, tasks, device=device, warmup=warmup, repeats=repeats,
     )

@@ -94,6 +94,28 @@ class TestRunQuantCheck:
         assert row.delta == 0.0
         assert row.verdict == "OK"
 
+    def test_generator_cannot_remove_tasks_from_the_comparison(self):
+        from soup_cli.eval.custom import EvalTask
+        from soup_cli.eval.quant_check import run_quant_check
+
+        tasks = [EvalTask(prompt="first", expected="ok"), EvalTask(prompt="second", expected="ok")]
+        seen = []
+
+        def before_gen(prompt):
+            if prompt == "first":
+                tasks.pop()
+            return "ok"
+
+        def after_gen(prompt):
+            seen.append(prompt)
+            return "wrong" if prompt == "second" else "ok"
+
+        result = run_quant_check(before_gen=before_gen, after_gen=after_gen, tasks=tasks)
+
+        assert result.rows[0].verdict == "MAJOR"
+        assert result.rows[0].after == 0.5
+        assert seen == ["first", "second"]
+
 
 # ---------------------------------------------------------------------------
 # CLI
