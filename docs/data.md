@@ -463,7 +463,7 @@ Production LLM apps often pin a multi-paragraph system prompt to every request. 
 soup prune-prompt --input traces.jsonl --output pruned.jsonl --min-frequency 0.95
 ```
 
-Binary-search over up-to-32 candidate templates finds the longest qualifying prefix (a longer threshold-meeting prefix may exist beyond the universal one — Soup does not early-exit on the 100% match). Two-pass file read with a 100 000-row DoS cap.
+Binary-search over up-to-32 candidate templates finds the longest qualifying prefix (a longer threshold-meeting prefix may exist beyond the universal one — Soup does not early-exit on the 100% match). Two-pass file read: the prefix is detected on the first 100 000 prompts (a DoS cap), then the second pass strips it from every row of the file, and the `rows/total` count covers every row.
 
 **Tokenizer-aware mode (v0.71.5).** Pass `--tokenizer <id-or-path>` (a HuggingFace repo id, a local path, or anything `AutoTokenizer.from_pretrained` accepts) to detect the shared prefix in *token* space and decode only the remaining ids:
 
