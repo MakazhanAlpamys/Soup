@@ -283,6 +283,65 @@ def test_bad_input_cli_returns_three(tmp_path, monkeypatch, broken, reason):
     assert _plain(result.output) == f"Leakage input error: {reason}"
 
 
+def test_exact_index_stores_fixed_size_digests_instead_of_full_train_texts():
+    from soup_cli.utils.data_leakage import _build_exact_index
+
+    first_text = "x" * 65_536
+    second_text = "y" * 65_536
+    train = [{"prompt": first_text}, {"prompt": first_text}, {"prompt": second_text}]
+    index, near_index = _build_exact_index(train)
+    assert near_index is None
+    assert len(index) == 2
+    assert all(isinstance(key, bytes) and len(key) == 32 for key in index)
+    assert sorted(index.values()) == [(1, 2), (3, 1)]
+
+    report = _check(train, [{"prompt": first_text}, {"prompt": first_text[:-1] + "z"}])
+    assert report["overlap_eval_rows"] == 1
+    assert report["samples"] == [
+        {
+            "train_row": 1,
+            "eval_row": 1,
+            "train_matches": 2,
+            "prompt_preview": "x" * 160,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "target,error,expected,extra",
+    [
+        (
+            "soup_cli.utils.data_leakage.check_leakage",
+            MemoryError(),
+            "out of memory while checking leakage; use a smaller split",
+            ("--json",),
+        ),
+        (
+            "soup_cli.utils.data_score.load_jsonl_rows",
+            MemoryError("index allocation failed"),
+            "index allocation failed",
+            ("--json",),
+        ),
+        (
+            "soup_cli.utils.data_leakage.load_near_rows",
+            MemoryError(),
+            "out of memory while checking leakage; use a smaller split",
+            ("--near-duplicates", "--json"),
+        ),
+    ],
+)
+def test_memory_error_cli_returns_three_with_named_refusal(
+    tmp_path, monkeypatch, target, error, expected, extra
+):
+    def _boom(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(target, _boom)
+    result = _cli(tmp_path, monkeypatch, [{"text": "q"}], [{"text": "q"}], *extra)
+    assert result.exit_code == 3, result.output
+    assert _plain(result.output) == f"Leakage input error: {expected}"
+
+
 def test_sample_option_misuse_uses_gate_exit_three(tmp_path, monkeypatch):
     result = _cli(tmp_path, monkeypatch, [{"text": "a"}], [{"text": "b"}], "--samples", "-1")
     assert result.exit_code == 3, result.output
