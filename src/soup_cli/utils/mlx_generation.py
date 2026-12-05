@@ -244,16 +244,33 @@ def _read_native_adapter_details(
     return config, vocab_info
 
 
+def is_native_adapter(model: str | Path) -> bool:
+    """Whether ``model`` is a directory holding an unmistakable native MLX adapter."""
+    path = Path(model) / "adapter_config.json"
+    if not path.is_file():
+        return False
+    try:
+        config = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(config, dict) and ("model" in config or "lora_parameters" in config)
+
+
 def reject_native_adapter(model: str) -> None:
     """Avoid sending an unmistakable native artifact through PEFT by accident."""
-    path = Path(model) / "adapter_config.json"
-    if path.is_file():
-        try:
-            config = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, RecursionError):
-            return
-        if isinstance(config, dict) and ("model" in config or "lora_parameters" in config):
-            raise ValueError("Native MLX adapter detected; select --backend mlx")
+    if is_native_adapter(model):
+        raise ValueError("Native MLX adapter detected; select --backend mlx")
+
+
+def native_adapter_refusal(command: str) -> str:
+    """#3572: what ``soup push`` / ``soup export`` print for a native MLX adapter.
+
+    It names only the merge: ``soup {command}`` on the merged output is not verified.
+    """
+    return (
+        f"Native MLX adapter detected; soup {command} cannot read it. "
+        "Next step: soup merge --backend mlx --adapter <dir>"
+    )
 
 
 def load_native_model(
