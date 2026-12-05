@@ -2721,8 +2721,9 @@ Usage: `soup lock check [OPTIONS] [PATH]`
 | `PATH` | text | `soup.lock` |  | Path to tracked soup.lock |
 | `--base-sha` | text |  | yes | 64-hex current base-model SHA |
 | `--dataset-sha` | text |  | yes | 64-hex current dataset SHA |
-| `--env-hash` | text |  | yes | 64-hex current env hash |
+| `--env-hash` | text |  |  | 64-hex current env hash. If omitted, derived from --env-lock (soup-env.lock) the same way `soup lock write` derives it. |
 | `--base-model` | text |  | yes | Current base model id |
+| `--env-lock` | text | `soup-env.lock` |  | Path to the current soup-env.lock to derive --env-hash from (used only when --env-hash is omitted). |
 
 ### `soup lock show`
 

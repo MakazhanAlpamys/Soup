@@ -524,3 +524,152 @@ class TestSourceWiring:
             encoding="utf-8"
         )
         assert "atomic_write_text" in src
+
+
+class TestLockCheckEnvLock:
+    """#3653: `soup lock check` derives the env hash from soup-env.lock, as write does.
+
+    `check` used to require --env-hash and could not read soup-env.lock, and the
+    documented `jq -r .closure soup-env.lock` read a key the env lock never has.
+    """
+
+    _ARGS = ["--base-model", "test-model", "--base-sha", "a" * 64, "--dataset-sha", "b" * 64]
+
+    @staticmethod
+    def _env(version: str = "1.0.0"):
+        import dataclasses
+
+        from soup_cli.utils.env_lock import EnvEntry, snapshot_env
+
+        env = snapshot_env()
+        probe = EnvEntry(name="soup-3653-probe", version=version, source="pip")
+        return dataclasses.replace(env, entries=tuple(env.entries) + (probe,))
+
+    def _invoke(self, *args: str):
+        from typer.testing import CliRunner
+
+        from soup_cli.commands.lock import app
+
+        return CliRunner().invoke(app, list(args))
+
+    def _write_without_env_hash(self, env_lock: str = "soup-env.lock") -> None:
+        result = self._invoke("write", *self._ARGS, "--env-lock", env_lock, "-o", "soup.lock")
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+
+    def test_write_then_check_without_env_hash_is_ok(self, tmp_path, monkeypatch) -> None:
+        from soup_cli.utils.env_lock import write_lock
+
+        monkeypatch.chdir(tmp_path)
+        write_lock(self._env(), "soup-env.lock")
+        self._write_without_env_hash()
+
+        result = self._invoke("check", "soup.lock", *self._ARGS)
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        assert "OK" in result.output
+
+    def test_a_changed_package_version_drifts_without_env_hash(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        from soup_cli.utils.env_lock import write_lock
+
+        monkeypatch.chdir(tmp_path)
+        write_lock(self._env("1.0.0"), "soup-env.lock")
+        self._write_without_env_hash()
+        write_lock(self._env("2.0.0"), "soup-env.lock")
+
+        result = self._invoke("check", "soup.lock", *self._ARGS)
+        assert result.exit_code == 2, (result.output, repr(result.exception))
+        assert "DRIFT" in result.output
+        assert "env_hash drifted" in result.output
+        assert "closure_sha drifted" in result.output
+
+    def test_the_derived_hash_is_the_one_write_stored(self, tmp_path, monkeypatch) -> None:
+        import json
+
+        from soup_cli.utils.env_lock import compute_env_hash, write_lock
+
+        monkeypatch.chdir(tmp_path)
+        env = self._env()
+        write_lock(env, "soup-env.lock")
+        self._write_without_env_hash()
+        stored = json.loads((tmp_path / "soup.lock").read_text(encoding="utf-8"))["env_hash"]
+        assert stored == compute_env_hash(env)
+
+        result = self._invoke("check", "soup.lock", *self._ARGS, "--env-hash", stored)
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+
+    def test_missing_env_lock_without_env_hash_exits_3_with_the_hint(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        from soup_cli.utils.env_lock import write_lock
+
+        monkeypatch.chdir(tmp_path)
+        write_lock(self._env(), "soup-env.lock")
+        self._write_without_env_hash()
+        (tmp_path / "soup-env.lock").unlink()
+
+        result = self._invoke("check", "soup.lock", *self._ARGS)
+        assert result.exit_code == 3, (result.output, repr(result.exception))
+        assert "soup-env.lock not found" in result.output
+        assert "soup env lock" in result.output
+        assert "Traceback" not in result.output
+        assert "OK" not in result.output
+        assert "DRIFT" not in result.output
+
+    def test_an_env_lock_outside_cwd_exits_3(self, tmp_path, monkeypatch) -> None:
+        from soup_cli.utils.env_lock import write_lock
+
+        monkeypatch.chdir(tmp_path)
+        write_lock(self._env(), "soup-env.lock")
+        self._write_without_env_hash()
+        result = self._invoke("check", "soup.lock", *self._ARGS, "--env-lock", "../env.lock")
+        assert result.exit_code == 3, (result.output, repr(result.exception))
+        assert "outside cwd" in result.output
+
+    def test_a_missing_tracked_lock_keeps_its_message(self, tmp_path, monkeypatch) -> None:
+        monkeypatch.chdir(tmp_path)
+        result = self._invoke("check", "nonexistent.lock", *self._ARGS)
+        assert result.exit_code == 3
+        assert "nonexistent.lock" in result.output
+        assert "soup env lock" not in result.output
+
+    def test_a_custom_env_lock_is_read(self, tmp_path, monkeypatch) -> None:
+        from soup_cli.utils.env_lock import write_lock
+
+        monkeypatch.chdir(tmp_path)
+        write_lock(self._env("1.0.0"), "custom-env.lock")
+        write_lock(self._env("2.0.0"), "soup-env.lock")
+        self._write_without_env_hash("custom-env.lock")
+
+        result = self._invoke("check", "soup.lock", *self._ARGS, "--env-lock", "custom-env.lock")
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        result = self._invoke("check", "soup.lock", *self._ARGS)
+        assert result.exit_code == 2, (result.output, repr(result.exception))
+
+    def test_an_explicit_env_hash_wins_over_a_present_env_lock(
+        self, tmp_path, monkeypatch,
+    ) -> None:
+        from soup_cli.utils.env_lock import write_lock
+
+        monkeypatch.chdir(tmp_path)
+        write_lock(self._env(), "soup-env.lock")
+        result = self._invoke("write", *self._ARGS, "--env-hash", "c" * 64, "-o", "soup.lock")
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+
+        result = self._invoke("check", "soup.lock", *self._ARGS, "--env-hash", "c" * 64)
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        result = self._invoke("check", "soup.lock", *self._ARGS)
+        assert result.exit_code == 2, (result.output, repr(result.exception))
+        assert "env_hash drifted" in result.output
+
+
+def test_the_governance_docs_lock_flow_does_not_read_a_closure_key() -> None:
+    from pathlib import Path
+
+    text = (Path(__file__).resolve().parents[1] / "docs" / "adapters-and-governance.md").read_text(
+        encoding="utf-8"
+    )
+    assert ".closure soup-env.lock" not in text
+    assert "$ENV_HASH" not in text
+    assert "closure_sha}` exits 2" in text
+    assert "closure_sha}` exits 3" not in text
