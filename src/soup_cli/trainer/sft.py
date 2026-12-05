@@ -1301,6 +1301,9 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
 
         self._output_dir = str(output_dir)
         self._batch_size = batch_size
+        cache_profile_callback = getattr(self, "_stream_cache_profile_callback", None)
+        if cache_profile_callback is not None:
+            self.trainer.add_callback(cache_profile_callback)
         self._layer_select_callback = None
         if getattr(tcfg, "lora_layers", None) is not None:
             from soup_cli.utils.layer_select import attach_layer_select_callback
