@@ -1227,7 +1227,8 @@ class TestConfig:
 
         with pytest.raises(
             Exception,
-            match="only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model",
+            match="only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding, reward_model "
+                  "and token distillation",
         ):
             load_config_from_string(_KTO_YAML.replace("task: kto", "task: ipo"))
 
