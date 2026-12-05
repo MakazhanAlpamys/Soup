@@ -1051,7 +1051,8 @@ accuracy on an Alpaca validation split, not a downstream benchmark, so it cannot
 see capability regressions a task benchmark would. Full measurement record:
 [`benchmarks/gate-h100-validation.md`](../benchmarks/gate-h100-validation.md).
 
-On BLOOM, `lisa_train_embeddings` controls the tied input embedding and output head.
+On BLOOM, `lisa_train_embeddings` controls the tied input embedding and output head,
+as well as the weight and bias of `transformer.word_embeddings_layernorm`.
 On GPT-NeoX, it controls the input embedding, output head and outer final norm.
 On OPT, it controls the outer `model.decoder.final_layer_norm`. Each decoder block's
 own `final_layer_norm` trains only when LISA selects that block.

@@ -98,11 +98,15 @@ def test_gradients_follow_embedding_policy_across_layer_switch(
     embedding = model.get_input_embeddings().weight
     head = model.get_output_embeddings().weight
     assert (embedding is head) is tied
+    embedding_group = [embedding, head, model.get_submodule(outer_norm).weight]
+    if model_type == "bloom":
+        embedding_norm = model.transformer.word_embeddings_layernorm
+        embedding_group.extend((embedding_norm.weight, embedding_norm.bias))
     tokens = torch.tensor([[1, 3, 7, 9, 2]])
     for selected in _selected_layers(model, train_embeddings):
         model.zero_grad(set_to_none=True)
         model(tokens, labels=tokens, use_cache=False).loss.backward()
-        for weight in (embedding, head, model.get_submodule(outer_norm).weight):
+        for weight in embedding_group:
             assert weight.requires_grad is train_embeddings
             assert (weight.grad is not None) is train_embeddings
         for layer in range(2):
@@ -148,6 +152,7 @@ def test_decoder_lookalikes_follow_the_selected_layer(train_embeddings, stack_na
         ("transformer.h.0.lm_head.weight", False),
         ("model.layers.0.final_layer_norm.bias", False),
         ("model.word_embeddings_backup.weight", False),
+        ("transformer.word_embeddings_layernorm_backup.weight", False),
         ("model.lm_head", False),
         ("", False),
     ],

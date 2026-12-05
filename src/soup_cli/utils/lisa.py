@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 
 # Match module paths, excluding the final parameter name (e.g. weight or bias).
 _ALWAYS_ON = re.compile(
-    r"(?:^|\.)(?:embed_tokens|word_embeddings|embed_in|embed_out|wte|wpe|"
+    r"(?:^|\.)(?:embed_tokens|word_embeddings|word_embeddings_layernorm|embed_in|embed_out|wte|wpe|"
     r"lm_head|model\.norm|ln_f|final_layernorm|final_layer_norm)\."
 )
 # Preserve layer discovery for existing models, including custom stacks such as decoder_layers.
