@@ -900,11 +900,17 @@ def run_gate(
         finite_threshold = False
     if not finite_threshold:
         raise ValueError("regression_threshold must be finite")
+    # Snapshot the validated suite before the first generator call, so a
+    # callback editing the caller's task list, thresholds or baseline
+    # cannot change the in-flight verdict (#3666). A later invocation
+    # reads the edited suite again.
+    tasks = [task.model_copy(deep=True) for task in suite.tasks]
+    baseline = dict(baseline)
     task_results: list[GateTaskResult] = []
     any_regressed = False
     any_failed_threshold = False
 
-    for task in suite.tasks:
+    for task in tasks:
         score: Optional[float]
         error: Optional[str] = None
         try:
