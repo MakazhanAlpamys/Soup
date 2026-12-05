@@ -1238,12 +1238,16 @@ class LlamaCppGGUFBackendEvaluator:
         gguf_path: str,
         *,
         llama_cli: Optional[str] = None,
+        max_new_tokens: int = 128,
         timeout_seconds: int = _DEFAULT_LLAMA_CLI_TIMEOUT_SECONDS,
     ) -> None:
         if timeout_seconds < 1:
             raise ValueError("timeout_seconds must be at least 1")
+        if max_new_tokens < 1 or max_new_tokens > 4096:
+            raise ValueError("max_new_tokens must be in [1, 4096]")
         self._gguf_path = gguf_path
         self._llama_cli = find_llama_cli(explicit=llama_cli)
+        self._max_new_tokens = max_new_tokens
         self._timeout_seconds = timeout_seconds
         from soup_cli.utils.llama_proxy import LLAMA_ENV_ALLOWLIST
         from soup_cli.utils.tool_paths import filtered_environment
@@ -1255,9 +1259,13 @@ class LlamaCppGGUFBackendEvaluator:
         """Absolute path of the llama-cli binary this evaluator runs."""
         return self._llama_cli
 
-    def generate(self, prompt: str, max_new_tokens: int = 128) -> GenerationOutput:
+    def generate(self, prompt: str, max_new_tokens: Optional[int] = None) -> GenerationOutput:
         if not prompt:
             return GenerationOutput(text="", token_ids=[])
+        # Omitted means the budget configured on this evaluator (128 when
+        # neither the factory nor direct construction set one); an explicit
+        # per-call value still wins.
+        budget = self._max_new_tokens if max_new_tokens is None else max_new_tokens
         # The prompt goes through a temp file (see the class docstring):
         # it must never appear in argv, where a leading ``-`` or ``@file``
         # would be read as an option. The file holds the exact prompt and
@@ -1275,7 +1283,7 @@ class LlamaCppGGUFBackendEvaluator:
                 self._llama_cli,
                 "-m", self._gguf_path,
                 "-f", prompt_file.name,
-                "-n", str(max_new_tokens),
+                "-n", str(budget),
                 "--temp", "0",
                 "--no-display-prompt",
                 "--log-disable",
@@ -1375,6 +1383,7 @@ def make_gguf_evaluator(
     return LlamaCppGGUFBackendEvaluator(
         gguf_path,
         llama_cli=llama_cli,
+        max_new_tokens=max_new_tokens,
         timeout_seconds=timeout_seconds,
     )
 
