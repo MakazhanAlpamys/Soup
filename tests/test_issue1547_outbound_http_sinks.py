@@ -247,6 +247,14 @@ DECLARED_SINKS: dict[tuple[str, str], DeclaredSink] = {
             "calls net_guard.refuse_private_ip_literal before initiating stream"
         ),
     ),
+    ("ui/app.py", "create_app.export_and_deploy_ollama"): DeclaredSink(
+        calls=("httpx.Client",),
+        gate=("export_and_deploy_ollama", "refuse_private_ip_literal"),
+        reason=(
+            "export_and_deploy_ollama validates OLLAMA_HOST and calls "
+            "net_guard.refuse_private_ip_literal before verification request"
+        ),
+    ),
     ("utils/data_forge.py", "make_judge_provider_fn._anthropic_judge"): DeclaredSink(
         calls=("httpx.post",),
         gate=None,
