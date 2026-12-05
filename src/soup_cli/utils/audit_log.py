@@ -155,11 +155,31 @@ def _check_symlink_at(path: str) -> bool:
     return stat.S_ISLNK(st.st_mode)
 
 
-def rotate_if_needed(path: str, *, cap_bytes: int = _DEFAULT_CAP_BYTES) -> bool:
+class RotateError(OSError):
+    """A log over the cap that could not be rotated (#3689).
+
+    ``size`` is the log's size in bytes, or ``None`` when the size itself could
+    not be read. The message is the reason, naming the path involved.
+    """
+
+    def __init__(self, reason: str, *, size: Optional[int]) -> None:
+        super().__init__(reason)
+        self.size = size
+
+
+def _os_reason(exc: OSError) -> str:
+    return exc.strerror or str(exc)
+
+
+def _rotate(path: str, *, cap_bytes: int = _DEFAULT_CAP_BYTES) -> bool:
     """Rotate ``<path>`` -> ``<path>.1`` when file size exceeds ``cap_bytes``.
 
+    Returns True when it rotated, False when the file is missing or at or under
+    the cap. Raises :class:`RotateError` when the rotation was due but failed,
+    so a caller that reports to a user can tell the two apart (#3689).
+
     Symlink at the backup path is rejected via direct ``os.lstat`` (no lexists
-    race — security review HIGH fix). Returns True when rotation happened.
+    race — security review HIGH fix).
     """
     if isinstance(cap_bytes, bool) or not isinstance(cap_bytes, int):
         raise ValueError("cap_bytes must be int")
@@ -172,31 +192,47 @@ def rotate_if_needed(path: str, *, cap_bytes: int = _DEFAULT_CAP_BYTES) -> bool:
     except FileNotFoundError:
         return False
     except OSError as exc:
-        _LOG.warning("rotate_if_needed: getsize(%s) failed: %s", path, exc)
-        return False
+        raise RotateError(
+            f"the size of {path} could not be read: {_os_reason(exc)}", size=None
+        ) from exc
     if size <= cap_bytes:
         return False
     backup = path + ".1"
     if _check_symlink_at(backup):
         # Refuse to overwrite a symlink — TOCTOU defence.
-        _LOG.warning(
-            "rotate_if_needed: refusing to rotate, backup path %s is a symlink",
-            backup,
+        raise RotateError(
+            f"the backup path {backup} is a symlink (or could not be checked), "
+            "and a symlink there is never replaced",
+            size=size,
         )
-        return False
     # If a regular backup exists, remove it.
     try:
         if os.path.isfile(backup):
             os.unlink(backup)
     except OSError as exc:
-        _LOG.warning("rotate_if_needed: unlink(%s) failed: %s", backup, exc)
-        return False
+        raise RotateError(
+            f"the old backup {backup} could not be removed: {_os_reason(exc)}", size=size
+        ) from exc
     try:
         os.replace(path, backup)
     except OSError as exc:
-        _LOG.warning("rotate_if_needed: replace(%s) failed: %s", path, exc)
-        return False
+        raise RotateError(
+            f"{path} could not be renamed to {backup}: {_os_reason(exc)}", size=size
+        ) from exc
     return True
+
+
+def rotate_if_needed(path: str, *, cap_bytes: int = _DEFAULT_CAP_BYTES) -> bool:
+    """Best-effort :func:`_rotate`: a failed rotation is logged and returns False.
+
+    Used by :func:`append_audit_event`, where a broken rotation must never stop
+    a command. Returns True when rotation happened.
+    """
+    try:
+        return _rotate(path, cap_bytes=cap_bytes)
+    except RotateError as exc:
+        _LOG.warning("rotate_if_needed: not rotated: %s", exc)
+        return False
 
 
 def _validate_log_path_override(override: str) -> Optional[str]:
