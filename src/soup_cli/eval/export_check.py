@@ -1224,7 +1224,11 @@ class LlamaCppGGUFBackendEvaluator:
 
     The prompt file is written with ``newline=""`` so a multiline prompt
     reaches the binary exactly as the HF stages see it: without it, the
-    file write would translate ``\\n`` to ``\\r\\n`` on Windows. And the
+    file write would translate ``\\n`` to ``\\r\\n`` on Windows. The file
+    payload is the prompt plus one transport LF: the pinned b12423 binary
+    strips exactly one final LF from a ``-f`` file (common/arg.cpp), so
+    the strip consumes the transport LF and the model receives every byte
+    of the prompt, trailing newline included. And the
     binary's output is decoded as UTF-8 with replacement characters
     (``encoding="utf-8"``, ``errors="replace"``): llama-cli prints UTF-8,
     and the locale code page on Windows would otherwise change a
@@ -1260,8 +1264,9 @@ class LlamaCppGGUFBackendEvaluator:
             return GenerationOutput(text="", token_ids=[])
         # The prompt goes through a temp file (see the class docstring):
         # it must never appear in argv, where a leading ``-`` or ``@file``
-        # would be read as an option. The file holds the exact prompt and
-        # is removed after the run, even when the run fails or times out.
+        # would be read as an option. The file holds the prompt plus one
+        # transport LF (see below) and is removed after the run, even when
+        # the run fails or times out.
         # ``newline=""`` keeps ``\n`` as ``\n``: without it the write
         # translates newlines to ``\r\n`` on Windows and the binary sees a
         # different prompt than the HF stages.
@@ -1269,7 +1274,13 @@ class LlamaCppGGUFBackendEvaluator:
             mode="w", encoding="utf-8", newline="", suffix=".txt", delete=False
         )
         try:
-            prompt_file.write(prompt)
+            # The pinned b12423 binary strips exactly one final LF from a
+            # ``-f`` file (common/arg.cpp). Appending one transport LF here
+            # means that strip consumes the transport LF and the model
+            # receives every byte of the prompt -- including a trailing
+            # newline the HF stages keep. The echo check still matches the
+            # original prompt, not the file payload.
+            prompt_file.write(prompt + "\n")
             prompt_file.close()
             argv = [
                 self._llama_cli,
