@@ -73,6 +73,14 @@ class TestTheBlock:
 
 
 class TestTheFields:
+    def test_unknown_key_is_rejected(self):
+        with pytest.raises(ValidationError) as excinfo:
+            PackedLoraConfig.model_validate({"enabeld": True})
+        error, = excinfo.value.errors()
+        assert error["loc"] == ("enabeld",)
+        assert error["type"] == "extra_forbidden"
+        assert PackedLoraConfig.model_validate({"enabled": True}).enabled is True
+
     @pytest.mark.parametrize("value", [0, MIN_BUDGET_MIB - 1, -1, MAX_BUDGET_MIB + 1])
     def test_budget_bounds(self, value):
         with pytest.raises(ValidationError) as excinfo:
