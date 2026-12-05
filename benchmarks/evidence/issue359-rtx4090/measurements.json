@@ -1,0 +1,431 @@
+{
+  "soup_sha": "10eb243ff8c002f648c4b5e30ed58e0ac668dd13",
+  "model_revision": "12fd25f77366fa6b3b4b768ec3050bf629380bac",
+  "nvidia_driver": "565.57.01",
+  "preflight": [
+    {
+      "local_rank": 1,
+      "world_size": 2,
+      "backend": "nccl",
+      "sum": 3,
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "capability": [
+        8,
+        9
+      ],
+      "memory_bytes": 25278087168,
+      "python": "3.11.15",
+      "cuda": "12.6",
+      "nccl": [
+        2,
+        29,
+        3
+      ],
+      "peer_access": false,
+      "LambdaLR_get_lr_has_strict_zip": true,
+      "packages": {
+        "torch": "2.13.0+cu126",
+        "deepspeed": "0.19.4",
+        "accelerate": "1.15.0",
+        "transformers": "5.17.0",
+        "trl": "0.29.1",
+        "peft": "0.21.2"
+      }
+    },
+    {
+      "local_rank": 0,
+      "world_size": 2,
+      "backend": "nccl",
+      "sum": 3,
+      "gpu": "NVIDIA GeForce RTX 4090",
+      "capability": [
+        8,
+        9
+      ],
+      "memory_bytes": 25278087168,
+      "python": "3.11.15",
+      "cuda": "12.6",
+      "nccl": [
+        2,
+        29,
+        3
+      ],
+      "peer_access": false,
+      "LambdaLR_get_lr_has_strict_zip": true,
+      "packages": {
+        "torch": "2.13.0+cu126",
+        "deepspeed": "0.19.4",
+        "accelerate": "1.15.0",
+        "transformers": "5.17.0",
+        "trl": "0.29.1",
+        "peft": "0.21.2"
+      }
+    }
+  ],
+  "attempts": {
+    "zero2-guard-on": {
+      "attempt_utc": "20261202T103635",
+      "guard": "on",
+      "zero_stage": 2,
+      "ranks": [
+        0,
+        1
+      ],
+      "adamw_group_sizes": [
+        [
+          120,
+          0
+        ],
+        [
+          120
+        ]
+      ],
+      "optimizer_group_sizes_before_scheduler": [
+        1
+      ],
+      "lambda_lr_base_lrs": [
+        0.0002
+      ],
+      "first_scheduler_step": "completed",
+      "exit_code": 0,
+      "loss": [
+        {
+          "step": 1,
+          "loss": 0.69140625
+        },
+        {
+          "step": 2,
+          "loss": 0.69140625
+        },
+        {
+          "step": 3,
+          "loss": 0.703125
+        },
+        {
+          "step": 4,
+          "loss": 0.703125
+        }
+      ],
+      "global_step": 4,
+      "files": {
+        "adapter_config.json": {
+          "bytes": 1227
+        },
+        "adapter_model.safetensors": {
+          "bytes": 1859016,
+          "sha256": "0608ebeee88c5127ff737853ca6ec55787536a37e9f801127bdb3edae21ed9aa"
+        },
+        "tokenizer.json": {
+          "bytes": 3522871
+        }
+      },
+      "fresh_process_reload": {
+        "lora_a_count": 60,
+        "lora_b_count": 60,
+        "nonzero_lora_b_count": 60,
+        "max_abs_logit_change": 0.146820068359375,
+        "weights": "adapter_model.safetensors",
+        "reload_device": "cpu"
+      }
+    },
+    "zero2-guard-off": {
+      "attempt_utc": "20261202T103931",
+      "guard": "off",
+      "zero_stage": 2,
+      "ranks": [
+        0,
+        1
+      ],
+      "adamw_group_sizes": [
+        [
+          120,
+          0
+        ],
+        [
+          120,
+          0
+        ]
+      ],
+      "optimizer_group_sizes_before_scheduler": [
+        1
+      ],
+      "lambda_lr_base_lrs": [
+        0.0002
+      ],
+      "first_scheduler_step": "completed",
+      "exit_code": 0,
+      "loss": [
+        {
+          "step": 1,
+          "loss": 0.69140625
+        },
+        {
+          "step": 2,
+          "loss": 0.69140625
+        },
+        {
+          "step": 3,
+          "loss": 0.703125
+        },
+        {
+          "step": 4,
+          "loss": 0.703125
+        }
+      ],
+      "global_step": 4,
+      "files": {
+        "adapter_config.json": {
+          "bytes": 1227
+        },
+        "adapter_model.safetensors": {
+          "bytes": 1859016,
+          "sha256": "0608ebeee88c5127ff737853ca6ec55787536a37e9f801127bdb3edae21ed9aa"
+        },
+        "tokenizer.json": {
+          "bytes": 3522871
+        }
+      }
+    },
+    "zero2-full-ft": {
+      "attempt_utc": "20261202T104035",
+      "guard": "on",
+      "zero_stage": 2,
+      "ranks": [
+        0,
+        1
+      ],
+      "adamw_group_sizes": [
+        [
+          211,
+          61
+        ],
+        [
+          211,
+          61
+        ]
+      ],
+      "optimizer_group_sizes_before_scheduler": [
+        1,
+        1
+      ],
+      "lambda_lr_base_lrs": [
+        0.0002,
+        0.0002
+      ],
+      "first_scheduler_step": "completed",
+      "exit_code": 0,
+      "loss": [
+        {
+          "step": 1,
+          "loss": 1.673034429550171
+        },
+        {
+          "step": 2,
+          "loss": 1.788466215133667
+        },
+        {
+          "step": 3,
+          "loss": 0.7829775214195251
+        },
+        {
+          "step": 4,
+          "loss": 0.985803484916687
+        }
+      ],
+      "global_step": 4,
+      "files": {
+        "model.safetensors": {
+          "bytes": 325683856
+        },
+        "config.json": {
+          "bytes": 907
+        },
+        "tokenizer.json": {
+          "bytes": 3522871
+        }
+      }
+    },
+    "zero3-guard-on": {
+      "attempt_utc": "20261202T104140",
+      "guard": "on",
+      "zero_stage": 3,
+      "ranks": [
+        0,
+        1
+      ],
+      "adamw_group_sizes": [
+        [
+          120,
+          0
+        ],
+        [
+          120
+        ]
+      ],
+      "optimizer_group_sizes_before_scheduler": [
+        0
+      ],
+      "lambda_lr_base_lrs": [
+        0.0002
+      ],
+      "first_scheduler_step": "completed",
+      "exit_code": 0,
+      "loss": [
+        {
+          "step": 1,
+          "loss": 0.69140625
+        },
+        {
+          "step": 2,
+          "loss": 0.69140625
+        },
+        {
+          "step": 3,
+          "loss": 0.703125
+        },
+        {
+          "step": 4,
+          "loss": 0.708984375
+        }
+      ],
+      "global_step": 4,
+      "files": {
+        "adapter_config.json": {
+          "bytes": 1227
+        },
+        "adapter_model.safetensors": {
+          "bytes": 1859016,
+          "sha256": "13e8c5c71d1319ca8bbb2b4fa4cf641e32a1cc4bbd721403bf8cd62dfe86fb87"
+        },
+        "tokenizer.json": {
+          "bytes": 3522871
+        }
+      },
+      "fresh_process_reload": {
+        "lora_a_count": 60,
+        "lora_b_count": 60,
+        "nonzero_lora_b_count": 60,
+        "max_abs_logit_change": 0.14667224884033203,
+        "weights": "adapter_model.safetensors",
+        "reload_device": "cpu"
+      }
+    },
+    "zero3-guard-off": {
+      "attempt_utc": "20261202T104248",
+      "guard": "off",
+      "zero_stage": 3,
+      "ranks": [
+        0,
+        1
+      ],
+      "adamw_group_sizes": [
+        [
+          120,
+          0
+        ],
+        [
+          120,
+          0
+        ]
+      ],
+      "optimizer_group_sizes_before_scheduler": [
+        0
+      ],
+      "lambda_lr_base_lrs": [
+        0.0002
+      ],
+      "first_scheduler_step": "completed",
+      "exit_code": 0,
+      "loss": [
+        {
+          "step": 1,
+          "loss": 0.69140625
+        },
+        {
+          "step": 2,
+          "loss": 0.69140625
+        },
+        {
+          "step": 3,
+          "loss": 0.703125
+        },
+        {
+          "step": 4,
+          "loss": 0.708984375
+        }
+      ],
+      "global_step": 4,
+      "files": {
+        "adapter_config.json": {
+          "bytes": 1227
+        },
+        "adapter_model.safetensors": {
+          "bytes": 1859016,
+          "sha256": "13e8c5c71d1319ca8bbb2b4fa4cf641e32a1cc4bbd721403bf8cd62dfe86fb87"
+        },
+        "tokenizer.json": {
+          "bytes": 3522871
+        }
+      }
+    },
+    "zero3-full-ft": {
+      "attempt_utc": "20261202T104401",
+      "guard": "on",
+      "zero_stage": 3,
+      "ranks": [
+        0,
+        1
+      ],
+      "adamw_group_sizes": [
+        [
+          211,
+          61
+        ],
+        [
+          211,
+          61
+        ]
+      ],
+      "optimizer_group_sizes_before_scheduler": [
+        0,
+        0
+      ],
+      "lambda_lr_base_lrs": [
+        0.0002,
+        0.0002
+      ],
+      "first_scheduler_step": "completed",
+      "exit_code": 0,
+      "loss": [
+        {
+          "step": 1,
+          "loss": 1.673034429550171
+        },
+        {
+          "step": 2,
+          "loss": 1.788466215133667
+        },
+        {
+          "step": 3,
+          "loss": 0.7829775214195251
+        },
+        {
+          "step": 4,
+          "loss": 0.9839322566986084
+        }
+      ],
+      "global_step": 4,
+      "files": {
+        "model.safetensors": {
+          "bytes": 269060552
+        },
+        "config.json": {
+          "bytes": 907
+        },
+        "tokenizer.json": {
+          "bytes": 3522871
+        }
+      }
+    }
+  }
+}
