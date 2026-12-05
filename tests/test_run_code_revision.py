@@ -664,7 +664,9 @@ def test_blocked_status_read_is_cancelled_by_the_total_deadline(tmp_path, monkey
     monkeypatch.setattr(code_revision.subprocess, "Popen", lambda *args, **kw: process)
     started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
-        code_revision._bounded_git_output(["unused"], {}, started + 0.03, 1)
+        code_revision._bounded_git_output(["unused"], {}, started + 0.2, 1)
     assert stopped.is_set()
-    # Cancelled promptly by deadline (0.03s) before BlockedPipe.read's 1.0s wait expires.
+    # Cancelled promptly by deadline (0.2s) before BlockedPipe.read's 1.0s wait expires. The
+    # deadline must outlast the time to reach Popen: with 0.03s a loaded runner could pass it
+    # first, so the function timed out before starting (and so before killing) the child.
     assert time.monotonic() - started < 0.95
