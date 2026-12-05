@@ -8,6 +8,8 @@ import json
 import pytest
 from typer.testing import CliRunner
 
+from tests.conftest import strip_ansi
+
 runner = CliRunner()
 
 
@@ -428,7 +430,7 @@ def test_cli_prune_prompt_past_the_scan_cap_exits_0_with_the_whole_count():
     result = runner.invoke(app, ["prune-prompt", "--input", "in.jsonl", "--output", "out.jsonl"])
 
     assert result.exit_code == 0, (result.output, repr(result.exception))
-    assert "from 15/15 rows." in result.output
+    assert "from 15/15 rows." in strip_ansi(result.output)
     assert len(_out_prompts()) == 15
 
 
@@ -441,7 +443,7 @@ def test_cli_prune_prompt_no_prefix_past_the_scan_cap_counts_every_row():
     result = runner.invoke(app, ["prune-prompt", "--input", "in.jsonl", "--output", "out.jsonl"])
 
     assert result.exit_code == 0, (result.output, repr(result.exception))
-    assert "Rows in: 15" in result.output
+    assert "Rows in: 15" in strip_ansi(result.output)
     assert len(_out_prompts()) == 15
 
 
