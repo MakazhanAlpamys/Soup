@@ -28,6 +28,32 @@ console = Console()
 app = typer.Typer(no_args_is_help=True, help="Shared run lockfile")
 
 
+def _derive_env_hash(env_lock: str, *, exit_code: int) -> str:
+    """Return the env hash of ``env_lock``, as ``soup env lock`` wrote it.
+
+    Shared by ``write`` and ``check`` (#3653) so both derive the same hash from
+    the same file. A missing, unreadable or out-of-cwd env lock prints the
+    reason and exits with ``exit_code`` (2 for ``write``, 3 for ``check``).
+    """
+    from soup_cli.utils.env_lock import compute_env_hash
+    from soup_cli.utils.env_lock import read_lock as read_env_lock
+
+    try:
+        env_lock_obj = read_env_lock(env_lock)
+    except FileNotFoundError as exc:
+        console.print(
+            f"[red]--env-hash not provided and {for_terminal(env_lock)} not found.[/]\n"
+            "Either pass --env-hash <64-hex> explicitly, or run "
+            "`soup env lock` first to create soup-env.lock.",
+            emoji=False,
+        )
+        raise typer.Exit(exit_code) from exc
+    except (TypeError, ValueError) as exc:
+        console.print(f"[red]{for_terminal(exc)}[/]", emoji=False)
+        raise typer.Exit(exit_code) from exc
+    return compute_env_hash(env_lock_obj)
+
+
 @app.command(name="write")
 def write_lock_cmd(
     base_model: str = typer.Option(..., "--base-model", help="HF model id / path"),
@@ -61,23 +87,7 @@ def write_lock_cmd(
     # the same as omitted so `--env-hash ""` auto-derives rather than tripping
     # the generic 64-hex closure error.
     if not env_hash:
-        from soup_cli.utils.env_lock import compute_env_hash
-        from soup_cli.utils.env_lock import read_lock as read_env_lock
-
-        try:
-            env_lock_obj = read_env_lock(env_lock)
-        except FileNotFoundError as exc:
-            console.print(
-                f"[red]--env-hash not provided and {for_terminal(env_lock)} not found.[/]\n"
-                "Either pass --env-hash <64-hex> explicitly, or run "
-                "`soup env lock` first to create soup-env.lock.",
-                emoji=False,
-            )
-            raise typer.Exit(2) from exc
-        except (TypeError, ValueError) as exc:
-            console.print(f"[red]{for_terminal(exc)}[/]", emoji=False)
-            raise typer.Exit(2) from exc
-        env_hash = compute_env_hash(env_lock_obj)
+        env_hash = _derive_env_hash(env_lock, exit_code=2)
 
     try:
         closure = compute_lock_closure(
@@ -163,10 +173,26 @@ def check_lock_cmd(
     path: str = typer.Argument("soup.lock", help="Path to tracked soup.lock"),
     base_sha: str = typer.Option(..., "--base-sha", help="64-hex current base-model SHA"),
     dataset_sha: str = typer.Option(..., "--dataset-sha", help="64-hex current dataset SHA"),
-    env_hash: str = typer.Option(..., "--env-hash", help="64-hex current env hash"),
+    env_hash: Optional[str] = typer.Option(
+        None,
+        "--env-hash",
+        help="64-hex current env hash. If omitted, derived from --env-lock "
+        "(soup-env.lock) the same way `soup lock write` derives it.",
+    ),
     base_model: str = typer.Option(..., "--base-model", help="Current base model id"),
+    env_lock: str = typer.Option(
+        "soup-env.lock",
+        "--env-lock",
+        help="Path to the current soup-env.lock to derive --env-hash from "
+        "(used only when --env-hash is omitted).",
+    ),
 ):
-    """Refuse with exit 2 if the lock has drifted from current state."""
+    """Refuse with exit 2 if the lock has drifted from current state.
+
+    When ``--env-hash`` is omitted, the current env hash is derived from
+    ``--env-lock`` (default ``soup-env.lock``, written by ``soup env lock``),
+    exactly as ``soup lock write`` derives it (#3653).
+    """
     from soup_cli import __version__
     from soup_cli.utils.soup_lock import (
         SoupLock,
@@ -180,6 +206,10 @@ def check_lock_cmd(
     except (FileNotFoundError, TypeError, ValueError) as exc:
         console.print(f"[red]{for_terminal(exc)}[/]", emoji=False)
         raise typer.Exit(EXIT_USAGE_ERROR) from exc
+
+    # #3653: read after the tracked lock, so a missing soup.lock keeps its message.
+    if not env_hash:
+        env_hash = _derive_env_hash(env_lock, exit_code=EXIT_USAGE_ERROR)
 
     try:
         closure = compute_lock_closure(
