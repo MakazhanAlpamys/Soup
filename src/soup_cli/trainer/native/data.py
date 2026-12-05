@@ -239,7 +239,81 @@ def build_sft_dataloader(
     )
 
 
-def iter_epoch(dataloader: DataLoader, epoch: int) -> Iterator[dict[str, torch.Tensor]]:
+class SkipBatchSampler:
+    """The batches of ``batch_sampler`` after its first ``skip_batches``.
+
+    Mirrors ``accelerate.data_loader.SkipBatchSampler`` (accelerate 1.16.0): the
+    wrapped batch sampler still produces every batch, so the row order is the one
+    the full epoch would have had; the skipped index lists are dropped before any
+    row is fetched or collated.
+    """
+
+    def __init__(self, batch_sampler: Any, skip_batches: int) -> None:
+        self.batch_sampler = batch_sampler
+        self.skip_batches = skip_batches
+
+    def __iter__(self) -> Iterator[list[int]]:
+        for index, indices in enumerate(self.batch_sampler):
+            if index >= self.skip_batches:
+                yield indices
+
+    def __len__(self) -> int:
+        return len(self.batch_sampler) - self.skip_batches
+
+
+#: ``DataLoader`` settings carried over to the loader that skips batches; batching
+#: (``batch_size``, ``shuffle``, ``sampler``, ``drop_last``) is the batch sampler's.
+_LOADER_SETTINGS: tuple[str, ...] = (
+    "num_workers",
+    "collate_fn",
+    "pin_memory",
+    "timeout",
+    "worker_init_fn",
+    "multiprocessing_context",
+    "generator",
+    "persistent_workers",
+    "pin_memory_device",
+    "in_order",
+)
+
+
+def skip_first_batches(dataloader: DataLoader, skip_batches: int) -> DataLoader:
+    """A loader over the same dataset that yields all but the first ``skip_batches`` batches.
+
+    Mirrors ``accelerate.skip_first_batches`` for a plain map-style ``DataLoader``: a
+    new ``DataLoader`` whose batch sampler is a :class:`SkipBatchSampler` around the
+    original one. The original sampler object is shared, so ``set_epoch`` on it pins
+    both. Iterable datasets are refused.
+    """
+    from torch.utils.data import DataLoader, IterableDataset
+
+    batch_sampler = getattr(dataloader, "batch_sampler", None)
+    if isinstance(dataloader.dataset, IterableDataset) or batch_sampler is None:
+        raise ValueError(
+            "cannot skip batches of an iterable dataset; the native trainer resumes "
+            "map-style datasets only"
+        )
+    if skip_batches > len(batch_sampler):
+        raise ValueError(
+            f"skip_batches={skip_batches} is more than the {len(batch_sampler)} batches "
+            "of an epoch"
+        )
+    settings = {name: getattr(dataloader, name) for name in _LOADER_SETTINGS}
+    if dataloader.num_workers > 0:
+        settings["prefetch_factor"] = dataloader.prefetch_factor
+    return DataLoader(
+        dataloader.dataset, batch_sampler=SkipBatchSampler(batch_sampler, skip_batches), **settings
+    )
+
+
+def _check_count(name: str, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name}={value!r} must be an int >= 0")
+
+
+def iter_epoch(
+    dataloader: DataLoader, epoch: int, skip_batches: int = 0
+) -> Iterator[dict[str, torch.Tensor]]:
     """Iterate one epoch's batches, pinning the sampler to ``epoch`` first.
 
     Mirrors the ``set_epoch(epoch)`` + ``iter(train_dataloader)`` pair at the
@@ -247,10 +321,18 @@ def iter_epoch(dataloader: DataLoader, epoch: int) -> Iterator[dict[str, torch.T
     one int64 from the global torch RNG (``DataLoader``'s base seed). Both
     happen at the first ``next()``, so iterators for several epochs can be
     created ahead of time without sharing one epoch's order.
+
+    ``skip_batches`` drops the first batches of the epoch, as ``_run_epoch`` does on
+    a resumed epoch through ``skip_first_batches``: the remaining batches are the
+    tail of the full epoch, and skipped rows are never collated. The base seed is
+    still drawn once, by the loader that skips.
     """
+    _check_count("skip_batches", skip_batches)
     sampler = getattr(dataloader, "sampler", None)
     if hasattr(sampler, "set_epoch"):
         sampler.set_epoch(epoch)
+    if skip_batches:
+        dataloader = skip_first_batches(dataloader, skip_batches)
     yield from dataloader
 
 
@@ -275,8 +357,21 @@ def accumulation_windows(batches: Iterable[Any], accumulation: int) -> Iterator[
 
 
 def epoch_windows(
-    dataloader: DataLoader, accumulation: int, num_epochs: int
+    dataloader: DataLoader,
+    accumulation: int,
+    num_epochs: int,
+    *,
+    start_epoch: int = 0,
+    skip_batches: int = 0,
 ) -> Iterator[Iterator[list[Any]]]:
-    """One lazy iterator of accumulation windows per epoch, for ``run_training``."""
-    for epoch in range(num_epochs):
-        yield accumulation_windows(iter_epoch(dataloader, epoch), accumulation)
+    """One lazy iterator of accumulation windows per epoch, for ``run_training``.
+
+    Epochs ``start_epoch .. num_epochs - 1``; the first of them skips its first
+    ``skip_batches`` batches (a resumed run, see ``loop.run_training``), later ones
+    are whole.
+    """
+    _check_count("start_epoch", start_epoch)
+    _check_count("skip_batches", skip_batches)
+    for epoch in range(start_epoch, num_epochs):
+        skip = skip_batches if epoch == start_epoch else 0
+        yield accumulation_windows(iter_epoch(dataloader, epoch, skip), accumulation)
