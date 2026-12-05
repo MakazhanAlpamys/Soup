@@ -244,6 +244,12 @@ def test_a_placement_is_refused_beside_the_layer_major_step_and_expert_reads(
     payload["training"].update(
         {placement: PLACEMENTS[placement], "stream_source": "disk", **settings}
     )
+    if placement == "stream_partial_ram" and "l2l" in settings:
+        # One host envelope serves both, so only the separate expert reads are refused.
+        other = "training.stream_expert_layout='per_expert': the placement"
+        if "stream_expert_layout" not in settings:
+            assert SoupConfig.model_validate(payload)
+            return
     with pytest.raises(ValidationError) as caught:
         SoupConfig.model_validate(payload)
     text = " ".join(str(caught.value).split())
