@@ -11,6 +11,7 @@ Covers:
 8. Serve integration (_load_draft_tokenizer, _create_app, _generate_response)
 """
 
+import json
 from typing import Sequence
 from unittest.mock import MagicMock
 from unittest.mock import patch as mock_patch
@@ -561,29 +562,340 @@ class TestUniversalAssistedDecodingPlumbing:
 # ---------------------------------------------------------------------------
 # PART 6: Serve integration tests
 # ---------------------------------------------------------------------------
+def _local_tokenizer(*extra_words):
+    from tokenizers import Tokenizer, models
+    from transformers import PreTrainedTokenizerFast
+
+    words = {word: i for i, word in enumerate(("[UNK]", "hi", *extra_words))}
+    backend = Tokenizer(models.WordLevel(words, unk_token="[UNK]"))
+    return PreTrainedTokenizerFast(tokenizer_object=backend, unk_token="[UNK]")
+
+
+@pytest.fixture
+def draft_server(tmp_path, monkeypatch):
+    pytest.importorskip("fastapi")
+    uvicorn = pytest.importorskip("uvicorn")
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from soup_cli.commands import serve
+
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "target").mkdir()
+    monkeypatch.setattr(serve, "console", Console(width=200, color_system=None))
+    target = MagicMock(), _local_tokenizer()
+    monkeypatch.setattr(serve, "_load_model", MagicMock(return_value=target))
+    monkeypatch.setattr(serve, "_load_draft_model", MagicMock())
+    create_app = MagicMock()
+    run = MagicMock()
+    monkeypatch.setattr(serve, "_create_app", create_app)
+    monkeypatch.setattr(uvicorn, "run", run)
+
+    def invoke(*args):
+        return CliRunner().invoke(app, ["serve", "--model", "target", "--device", "cpu", *args])
+
+    return invoke, create_app, run
+
+
+@pytest.mark.parametrize("automatic", [False, True])
+@pytest.mark.parametrize("files", ["corrupt", "missing", "model_config_only", "missing_vocab"])
+def test_unreadable_draft_stops_before_app_creation(draft_server, tmp_path, automatic, files):
+    invoke, create_app, run = draft_server
+    folder = tmp_path / "broken-draft"
+    folder.mkdir()
+    if files == "corrupt":
+        _local_tokenizer().save_pretrained(folder)
+        (folder / "tokenizer.json").write_text("{", encoding="utf-8")
+    elif files in ("model_config_only", "missing_vocab"):
+        (folder / "config.json").write_text('{"model_type":"gpt2"}', encoding="utf-8")
+        if files == "missing_vocab":
+            (folder / "tokenizer_config.json").write_text(
+                '{"tokenizer_class":"GPT2Tokenizer"}', encoding="utf-8"
+            )
+
+    args = ["--auto-spec"] if automatic else ["--speculative-decoding", folder.name]
+    with mock_patch("soup_cli.utils.spec_pairing.pick_draft_model", return_value=folder.name):
+        result = invoke(*args)
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert "Could not load the tokenizer for draft 'broken-draft'" in result.output
+    assert "--speculative-decoding" in result.output
+    assert "tokenizer files" in result.output
+    create_app.assert_not_called()
+    run.assert_not_called()
+
+
+@pytest.mark.parametrize("family", ["qwen2", "gpt2"])
+@pytest.mark.parametrize("vocab", [{}, {"a": 0}], ids=["empty", "one-id"])
+def test_draft_vocab_file_startup_boundary(draft_server, tmp_path, family, vocab):
+    invoke, create_app, run = draft_server
+    folder = tmp_path / "draft"
+    folder.mkdir()
+    (folder / "config.json").write_text(json.dumps({"model_type": family}), encoding="utf-8")
+    (folder / "vocab.json").write_text(json.dumps(vocab), encoding="utf-8")
+    (folder / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+
+    result = invoke("--speculative-decoding", folder.name)
+    if not vocab:
+        assert result.exit_code == 1, (result.output, result.exception)
+        assert "Could not load the tokenizer for draft 'draft'" in result.output
+        assert "no base vocabulary" in result.output
+        create_app.assert_not_called()
+        run.assert_not_called()
+    else:
+        assert result.exit_code == 0, (result.output, result.exception)
+        tokenizer = create_app.call_args.kwargs["draft_tokenizer"]
+        assert tokenizer.encode("a", add_special_tokens=False) == [0]
+        run.assert_called_once()
+
+
+@pytest.mark.parametrize("cross", [False, True])
+def test_readable_draft_reaches_server(draft_server, tmp_path, cross):
+    invoke, create_app, run = draft_server
+    draft = _local_tokenizer("extra") if cross else _local_tokenizer()
+    draft.save_pretrained(tmp_path / "draft")
+    with mock_patch(
+        "soup_cli.utils.draft.supports_universal_assisted_decoding", return_value=True
+    ) as supports_uad:
+        result = invoke("--speculative-decoding", "draft")
+    assert result.exit_code == 0, (result.output, result.exception)
+    assert supports_uad.call_count == int(cross)
+    kwargs = create_app.call_args.kwargs
+    assert kwargs["draft_model"] is not None
+    assert kwargs["draft_tokenizer"] is not kwargs["tokenizer"]
+    assert kwargs["draft_tokenizer"].get_vocab() == draft.get_vocab()
+    assert run.call_args.args[0] is create_app.return_value
+
+
+@pytest.mark.parametrize("args", [[], ["--auto-spec"]])
+def test_no_selected_draft_starts_normally(draft_server, args):
+    invoke, create_app, run = draft_server
+    with (
+        mock_patch("soup_cli.utils.spec_pairing.pick_draft_model", return_value=None),
+        mock_patch("soup_cli.commands.serve._load_draft_tokenizer") as load,
+    ):
+        result = invoke(*args)
+    assert result.exit_code == 0, (result.output, result.exception)
+    load.assert_not_called()
+    assert create_app.call_args.kwargs["draft_model"] is None
+    assert create_app.call_args.kwargs["draft_tokenizer"] is None
+    assert run.call_args.args[0] is create_app.return_value
+
+
 class TestServeIntegrationCrossTokenizer:
     def test_load_draft_tokenizer_success(self):
         from soup_cli.commands.serve import _load_draft_tokenizer
 
-        mock_tok = MagicMock()
-        with mock_patch("transformers.AutoTokenizer.from_pretrained", return_value=mock_tok):
-            res = _load_draft_tokenizer("some-model", trust_remote_code=False)
-            assert res == mock_tok
+        tok = _local_tokenizer()
+        for trust in (False, True):
+            with (
+                mock_patch("transformers.AutoTokenizer.from_pretrained", return_value=tok) as load,
+                mock_patch("transformers.utils.hub.cached_file", return_value="tokenizer.json"),
+            ):
+                assert _load_draft_tokenizer("org/draft", trust_remote_code=trust) is tok
+                load.assert_called_once_with("org/draft", trust_remote_code=trust)
 
-    def test_load_draft_tokenizer_blocks_urls(self):
+    def test_tokenizer_with_algorithmic_vocabulary(self, tmp_path):
+        from transformers import CanineTokenizer
+
         from soup_cli.commands.serve import _load_draft_tokenizer
 
-        res = _load_draft_tokenizer("http://evil.com/model")
-        assert res is None
+        CanineTokenizer().save_pretrained(tmp_path)
+        assert not (tmp_path / "tokenizer.json").exists()
+        loaded = _load_draft_tokenizer(str(tmp_path))
+        assert loaded.encode("ab", add_special_tokens=False) == [97, 98]
 
-    def test_load_draft_tokenizer_oserror_returns_none(self):
+    def test_converted_tekken_draft_without_hf_metadata(self, tmp_path):
+        from transformers import AutoTokenizer
+
         from soup_cli.commands.serve import _load_draft_tokenizer
 
-        with mock_patch(
-            "transformers.AutoTokenizer.from_pretrained", side_effect=OSError("not found")
-        ):
-            res = _load_draft_tokenizer("missing-tokenizer-model")
-            assert res is None
+        (tmp_path / "config.json").write_text('{"model_type":"mistral"}', encoding="utf-8")
+        tekken = {
+            "config": {"pattern": ".+"},
+            "special_tokens": [
+                {"rank": i, "token_str": token}
+                for i, token in enumerate(["<unk>", "<s>", "</s>", "[PAD]"])
+            ],
+            "vocab": [{"rank": 0, "token_bytes": "YQ=="}, {"rank": 1, "token_bytes": "Yg=="}],
+        }
+        (tmp_path / "tekken.json").write_text(json.dumps(tekken), encoding="utf-8")
+        # Exercise the converted backend even when mistral-common is installed.
+        converted = AutoTokenizer.from_pretrained(tmp_path, mistral_format=False)
+        with mock_patch("transformers.AutoTokenizer.from_pretrained", return_value=converted):
+            loaded = _load_draft_tokenizer(str(tmp_path))
+        assert loaded.encode("ab", add_special_tokens=False) == [4, 5]
+
+    @pytest.mark.parametrize("name", ["tekken.json", "tokenizer.model.v3"])
+    def test_native_tokenizer_file_must_belong_to_the_draft(self, tmp_path, name):
+        from types import SimpleNamespace
+
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        # MistralCommonBackend keeps the selected path on the instance. Its base
+        # constructor replaces init_kwargs. Mirror that state without mistral-common.
+        draft = tmp_path / "draft"
+        draft.mkdir()
+        selected = draft / name
+        selected.touch()
+        unrelated = tmp_path / name
+        unrelated.touch()
+        tok = SimpleNamespace(vocab_files_names={}, init_kwargs={}, _tokenizer_path=selected)
+        with mock_patch("transformers.AutoTokenizer.from_pretrained", return_value=tok):
+            assert _load_draft_tokenizer(str(draft)) is tok
+            tok._tokenizer_path = unrelated
+            with pytest.raises(typer.Exit):
+                _load_draft_tokenizer(str(draft))
+
+    @pytest.mark.parametrize("special", [None, "<replacement>"])
+    def test_special_token_settings_cannot_replace_absent_qwen_vocab(self, tmp_path, special):
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        (tmp_path / "config.json").write_text('{"model_type":"qwen2"}', encoding="utf-8")
+        config = dict.fromkeys(["unk_token", "eos_token", "pad_token"], special)
+        path = tmp_path / "tokenizer_config.json"
+        path.write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(typer.Exit) as raised:
+            _load_draft_tokenizer(str(tmp_path))
+        assert "vocabulary" in str(raised.value.__cause__)
+
+    def test_merges_file_alone_cannot_supply_qwen_vocab(self, tmp_path):
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        (tmp_path / "config.json").write_text('{"model_type":"qwen2"}', encoding="utf-8")
+        (tmp_path / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+        (tmp_path / "tokenizer_config.json").write_text('{"merges":[]}', encoding="utf-8")
+        with pytest.raises(typer.Exit) as raised:
+            _load_draft_tokenizer(str(tmp_path))
+        assert "no base vocabulary" in str(raised.value.__cause__)
+
+    @pytest.mark.parametrize("vocab", [{"a": 0, "b": 1}, {}], ids=["readable", "empty"])
+    def test_tokenizer_config_with_path_to_base_vocab(self, tmp_path, vocab):
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        (tmp_path / "config.json").write_text('{"model_type":"qwen2"}', encoding="utf-8")
+        vocab_path, merges_path = tmp_path / "custom-vocab.json", tmp_path / "custom-merges.txt"
+        vocab_path.write_text(json.dumps(vocab), encoding="utf-8")
+        merges_path.write_text("#version: 0.2\n", encoding="utf-8")
+        config = {"vocab": str(vocab_path), "merges": str(merges_path)}
+        (tmp_path / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+        if vocab:
+            tok = _load_draft_tokenizer(str(tmp_path))
+            assert tok.encode("ab", add_special_tokens=False) == [0, 1]
+        else:
+            with pytest.raises(typer.Exit) as raised:
+                _load_draft_tokenizer(str(tmp_path))
+            assert "no base vocabulary" in str(raised.value.__cause__)
+
+    def test_tokenizer_config_with_explicit_base_vocab(self, tmp_path):
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        (tmp_path / "config.json").write_text('{"model_type":"qwen2"}', encoding="utf-8")
+        inline = {"vocab": {"a": 0, "b": 1}, "merges": []}
+        (tmp_path / "tokenizer_config.json").write_text(json.dumps(inline), encoding="utf-8")
+        tok = _load_draft_tokenizer(str(tmp_path))
+        assert tok.encode("ab", add_special_tokens=False) == [0, 1]
+
+    @pytest.mark.parametrize("family", ["gpt2", "qwen2"])
+    def test_added_tokens_cannot_replace_missing_base_vocab(self, tmp_path, family):
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        (tmp_path / "config.json").write_text(json.dumps({"model_type": family}), encoding="utf-8")
+        config = {"added_tokens_decoder": {"1": {"content": "hello", "special": False}}}
+        (tmp_path / "tokenizer_config.json").write_text(json.dumps(config), encoding="utf-8")
+        with pytest.raises(typer.Exit) as raised:
+            _load_draft_tokenizer(str(tmp_path))
+        assert "no base vocabulary" in str(raised.value.__cause__)
+
+    def test_versioned_tokenizer_file_is_valid_even_with_one_id(self, tmp_path):
+        from tokenizers import Tokenizer, models
+        from transformers import PreTrainedTokenizerFast
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        tok = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(models.WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            unk_token="[UNK]",
+        )
+        tok.save_pretrained(tmp_path)
+        versioned = "tokenizer.1.0.0.json"
+        (tmp_path / "tokenizer.json").rename(tmp_path / versioned)
+        cfg = tmp_path / "tokenizer_config.json"
+        metadata = json.loads(cfg.read_text(encoding="utf-8"))
+        metadata["fast_tokenizer_files"] = [versioned]
+        cfg.write_text(json.dumps(metadata), encoding="utf-8")
+        loaded = _load_draft_tokenizer(str(tmp_path))
+        assert loaded.get_vocab() == {"[UNK]": 0}
+        assert loaded.encode("ab", add_special_tokens=False) == [0]
+
+    @pytest.mark.parametrize("with_vocab", [False, True])
+    def test_legacy_draft_in_hub_cache(self, tmp_path, monkeypatch, with_vocab):
+        import typer
+        from huggingface_hub import constants
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        monkeypatch.setattr(constants, "HF_HUB_CACHE", str(tmp_path))
+        monkeypatch.setattr(constants, "HF_HUB_OFFLINE", True)
+        repo = tmp_path / "models--fixture--draft"
+        commit = "a" * 40
+        (repo / "refs").mkdir(parents=True)
+        (repo / "refs" / "main").write_text(commit, encoding="utf-8")
+        snapshot = repo / "snapshots" / commit
+        snapshot.mkdir(parents=True)
+        (snapshot / "config.json").write_text('{"model_type":"gpt2"}', encoding="utf-8")
+        if with_vocab:
+            (snapshot / "vocab.json").write_text('{"a":0,"b":1}', encoding="utf-8")
+            (snapshot / "merges.txt").write_text("#version: 0.2\n", encoding="utf-8")
+            tok = _load_draft_tokenizer("fixture/draft")
+            assert tok.encode("ab", add_special_tokens=False) == [0, 1]
+        else:
+            with pytest.raises(typer.Exit) as raised:
+                _load_draft_tokenizer("fixture/draft")
+            assert "no tokenizer files" in str(raised.value.__cause__)
+
+    @pytest.mark.parametrize("scheme", ["http", "https"])
+    def test_load_draft_tokenizer_blocks_urls(self, scheme):
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        with mock_patch("transformers.AutoTokenizer.from_pretrained") as load:
+            assert _load_draft_tokenizer(f"{scheme}://example.org/model") is None
+            load.assert_not_called()
+
+    def test_missing_loader_result_cannot_select_shared_ids(self):
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        with mock_patch("transformers.AutoTokenizer.from_pretrained", return_value=None):
+            with pytest.raises(typer.Exit) as raised:
+                _load_draft_tokenizer("org/draft")
+        assert "returned no tokenizer" in str(raised.value.__cause__)
+
+    def test_load_draft_tokenizer_preserves_error(self, capsys):
+        import typer
+
+        from soup_cli.commands.serve import _load_draft_tokenizer
+
+        error = OSError("[bold]bad file[/bold]\x1b]0;title\x07")
+        with mock_patch("transformers.AutoTokenizer.from_pretrained", side_effect=error):
+            with pytest.raises(typer.Exit) as raised:
+                _load_draft_tokenizer("org/draft")
+        assert raised.value.__cause__ is error
+        output = capsys.readouterr().out
+        assert "[bold]bad file[/bold]" in output
+        assert "\x1b]" not in output
+        assert "\x07" not in output
 
     def test_generate_response_threads_uad_tokenizers(self):
         import torch

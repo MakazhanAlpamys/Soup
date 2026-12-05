@@ -1139,9 +1139,7 @@ def serve(
         draft_model = None
         draft_tokenizer = None
         if speculative_model:
-            from rich.markup import escape as _esc
-
-            _spec_display = _esc(str(speculative_model))
+            _spec_display = for_terminal(speculative_model, single_line=True)
             console.print(
                 Panel(
                     f"[bold yellow]WARNING:[/] Loading draft model: "
@@ -2180,7 +2178,6 @@ def _load_draft_model(speculative_model: str, device: str):
     import os
     import re
 
-    from rich.markup import escape
     from transformers import AutoModelForCausalLM
 
     from soup_cli.utils.gpu import resolve_inference_device_map_and_dtype
@@ -2203,7 +2200,8 @@ def _load_draft_model(speculative_model: str, device: str):
         assert_safe_top_level_weights(speculative_model)
 
     device_map, dtype = resolve_inference_device_map_and_dtype(device)
-    console.print(f"[dim]Loading draft model: {escape(speculative_model)}...[/]")
+    display_name = for_terminal(speculative_model, single_line=True)
+    console.print(f"[dim]Loading draft model: {display_name}...[/]")
     draft = AutoModelForCausalLM.from_pretrained(
         speculative_model,
         device_map=device_map,
@@ -2213,21 +2211,88 @@ def _load_draft_model(speculative_model: str, device: str):
     return draft
 
 
-def _load_draft_tokenizer(speculative_model: str, trust_remote_code: bool = False):
-    """Load the tokenizer for a draft model if available."""
-    import re
+def _check_draft_tokenizer_files(draft: str, tokenizer) -> None:
+    """Reject a tokenizer that Transformers constructed from model defaults alone."""
+    from transformers.utils.hub import cached_file
 
-    from transformers import AutoTokenizer
+    def draft_file(name: str) -> str | None:
+        return cached_file(
+            draft,
+            name,
+            local_files_only=True,
+            _raise_exceptions_for_missing_entries=False,
+            _raise_exceptions_for_connection_errors=False,
+        )
+
+    # Check the same tokenizer JSON that from_pretrained selected for this version.
+    init_kwargs = getattr(tokenizer, "init_kwargs", {})
+    vocab_files = getattr(tokenizer, "vocab_files_names", {})
+    filenames = dict(vocab_files)
+    versions = init_kwargs.get("fast_tokenizer_files")
+    if versions:
+        from transformers.tokenization_utils_base import get_fast_tokenizer_file
+
+        filenames["tokenizer_file"] = get_fast_tokenizer_file(versions)
+    else:
+        filenames["tokenizer_file"] = "tokenizer.json"
+    # A merges table only contains pairs. Qwen2 can still return a placeholder
+    # tokenizer when that table exists and the base vocabulary is missing.
+    if any(draft_file(name) for key, name in filenames.items() if key != "merges_file"):
+        if tokenizer.vocab_size == 0:
+            raise ValueError("the draft tokenizer contains no base vocabulary")
+        return
+    # Native and converted Mistral backends record the selected file under
+    # different attributes. Match it to the copy in this draft or Hub cache.
+    for attr in ("_tokenizer_path", "vocab_file"):
+        native = getattr(tokenizer, attr, None)
+        if isinstance(native, (str, os.PathLike)) and native:
+            selected = draft_file(Path(native).name)
+            if selected and Path(selected).absolute() == Path(native).absolute():
+                return
+
+    config_file = draft_file("tokenizer_config.json")
+    if config_file is None:
+        raise ValueError("the draft contains no tokenizer files")
+
+    # A config is sufficient for a file-free tokenizer such as CANINE. For
+    # file-backed tokenizers, accept a vocabulary explicitly saved in the
+    # config. GPT-2 and Qwen2 can otherwise construct a placeholder from defaults.
+    if vocab_files:
+        with open(config_file, encoding="utf-8") as stream:
+            vocab = json.load(stream).get("vocab")
+        if isinstance(vocab, str) and Path(vocab).is_file() and tokenizer.vocab_size > 0:
+            return
+        if not isinstance(vocab, (dict, list)) or not vocab:
+            raise ValueError("the draft tokenizer config contains no base vocabulary")
+
+
+def _load_draft_tokenizer(speculative_model: str, trust_remote_code: bool = False):
+    """Require a readable tokenizer before treating a draft as sharing target IDs."""
+    import re
 
     if re.match(r'^https?://', speculative_model):
         return None
+    from transformers import AutoTokenizer
+
     try:
-        return AutoTokenizer.from_pretrained(
+        tokenizer = AutoTokenizer.from_pretrained(
             speculative_model,
             trust_remote_code=trust_remote_code,
         )
-    except Exception:
-        return None
+        if tokenizer is None:
+            raise ValueError("AutoTokenizer returned no tokenizer")
+
+        _check_draft_tokenizer_files(speculative_model, tokenizer)
+        return tokenizer
+    except Exception as exc:
+        draft = for_terminal(speculative_model, single_line=True)
+        reason = for_terminal(exc, single_line=True)
+        console.print(
+            f"[red]Could not load the tokenizer for draft '{draft}'. "
+            "For --speculative-decoding or --auto-spec, select a draft with readable "
+            f"tokenizer files. {type(exc).__name__}: {reason}[/]"
+        )
+        raise typer.Exit(1) from exc
 
 
 def _plain_kv_kwargs(mapping: Any) -> Dict[str, Any]:
