@@ -319,9 +319,11 @@ def prune_traces(
     # empty input file) — None keeps the legacy character path.
     tok = _resolve_tokenizer(tokenizer) if tokenizer is not None else None
 
-    # First pass: collect prompts (capped).
+    # First pass: collect prompts for detection only (capped). Its row count
+    # only decides whether the file has any readable rows; the counts in the
+    # report come from the second pass, which reads the whole file (#3690).
     prompts: list[str] = []
-    rows_total = 0
+    rows_scanned = 0
     with open(input_path, encoding="utf-8-sig") as fh:
         for line in fh:
             line = line.strip()
@@ -333,7 +335,7 @@ def prune_traces(
                 continue
             if not isinstance(row, dict):
                 continue
-            rows_total += 1
+            rows_scanned += 1
             prompt = row.get("prompt")
             if isinstance(prompt, str):
                 prompts.append(prompt)
@@ -345,7 +347,7 @@ def prune_traces(
                 # the DoS cap unenforced).
                 break
 
-    if rows_total == 0:
+    if rows_scanned == 0:
         return PrunePromptReport(
             prefix="",
             prefix_chars=0,
@@ -355,27 +357,23 @@ def prune_traces(
         )
 
     if tok is None:
-        return _prune_char_level(
-            input_path, output_path, prompts, rows_total, threshold
-        )
-    return _prune_token_level(
-        tok, input_path, output_path, prompts, rows_total, threshold
-    )
+        return _prune_char_level(input_path, output_path, prompts, threshold)
+    return _prune_token_level(tok, input_path, output_path, prompts, threshold)
 
 
 def _prune_char_level(
     input_path: str,
     output_path: str,
     prompts: List[str],
-    rows_total: int,
     threshold: float,
 ) -> PrunePromptReport:
     """Strip a character prefix and publish only a complete output."""
     prefix = detect_common_prefix(prompts, min_frequency=threshold)
+    rows_total = 0
     rows_pruned = 0
 
     def lines() -> Iterator[str]:
-        nonlocal rows_pruned
+        nonlocal rows_total, rows_pruned
         with open(input_path, encoding="utf-8-sig") as fh_in:
             for line in fh_in:
                 line = line.strip()
@@ -387,6 +385,8 @@ def _prune_char_level(
                     continue
                 if not isinstance(row, dict):
                     continue
+                # Every row written counts, past the detection cap too (#3690).
+                rows_total += 1
                 if (
                     prefix
                     and isinstance(row.get("prompt"), str)
@@ -412,7 +412,6 @@ def _prune_token_level(
     input_path: str,
     output_path: str,
     prompts: List[str],
-    rows_total: int,
     threshold: float,
 ) -> PrunePromptReport:
     """Strip a token prefix and publish only a complete output."""
@@ -423,10 +422,11 @@ def _prune_token_level(
     )
     prefix_text = tok.decode(prefix_ids) if prefix_ids else ""
     plen = len(prefix_ids)
+    rows_total = 0
     rows_pruned = 0
 
     def lines() -> Iterator[str]:
-        nonlocal rows_pruned
+        nonlocal rows_total, rows_pruned
         with open(input_path, encoding="utf-8-sig") as fh_in:
             for line in fh_in:
                 line = line.strip()
@@ -438,6 +438,8 @@ def _prune_token_level(
                     continue
                 if not isinstance(row, dict):
                     continue
+                # Every row written counts, past the detection cap too (#3690).
+                rows_total += 1
                 prompt = row.get("prompt")
                 if prefix_ids and isinstance(prompt, str):
                     ids = _encode(tok, prompt)
