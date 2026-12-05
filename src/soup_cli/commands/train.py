@@ -2976,6 +2976,21 @@ def train(
             receipt.complete()
         raise typer.Exit()
 
+    # The raw option distinguishes a local path from auto/Hub selection. All three
+    # reach the trainer as a directory, but only an explicit local resume opts into this check.
+    from soup_cli.utils.trainer_resume import missing_trainer_resume_file
+
+    missing_state = missing_trainer_resume_file(
+        resume, task=cfg.task, backend=cfg.backend, processes=sharded_processes,
+        deepspeed=ds_config_path, fsdp=fsdp,
+    )
+    if missing_state:
+        console.print(
+            f"[red]Cannot resume from {for_terminal(resume, single_line=True)}: "
+            f"missing {missing_state}. Choose an intact training checkpoint.[/]"
+        )
+        raise typer.Exit(1)
+
     # Capture the source before loading/transformation, never at verdict/registration time.
     from soup_cli.utils.training_identity import capture_training_data_hash
 
@@ -4066,7 +4081,9 @@ def _resolve_resume_or_exit(resume: str, cfg: "SoupConfig") -> str | None:
         raise typer.Exit(1)
     resume_from = _resolve_checkpoint(resume, cfg.output, cfg.experiment_name, backend=cfg.backend)
     if resume_from:
-        console.print(f"[green]Resuming from:[/] {resume_from}")
+        from soup_cli.utils.terminal import for_terminal
+
+        console.print(f"[green]Resuming from:[/] {for_terminal(resume_from, single_line=True)}")
     else:
         reason = _resume_failure_reason(
             resume, cfg.output, cfg.experiment_name, backend=cfg.backend
