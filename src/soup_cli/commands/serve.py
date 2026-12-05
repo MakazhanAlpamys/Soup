@@ -19,11 +19,14 @@ from rich.console import Console
 from rich.panel import Panel
 
 from soup_cli.utils.stop_strings import StopFilter, StopStringError, cut_at_stop, parse_stop
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, terminal_text
 
 logger = logging.getLogger(__name__)
 
 console = Console()
+
+class VllmCacheDtypeError(RuntimeError):
+    pass
 
 #: Response header (and body field ``response_id``) carrying the id of an answer.
 _RESPONSE_ID_HEADER = "X-Response-Id"
@@ -321,10 +324,14 @@ def serve(
         None,
         "--kv-cache-type",
         help=(
-            "KV-cache type for decoding, on --backend transformers only: q8_0 "
-            "(8-bit quantized cache, needs hqq), bf16 or f16 (cache dtype). fp8 is "
-            "refused on every backend, Hopper GPUs included, and every other "
-            "backend refuses this option. v0.71.14 (#140)."
+            "KV-cache type for decoding. Transformers: q8_0 (8-bit quantized "
+            "cache; requires hqq), bf16 or f16 (cache dtype); "
+            "fp8 is unsupported. vLLM: bf16/f16 must match the checkpoint dtype "
+            "and float32 checkpoints are refused; fp8 requires Hopper "
+            "(compute capability >= 9.0). The installed vLLM version must "
+            "accept bf16, f16 or fp8. q8_0 is unsupported. SGLang KV-cache "
+            "wiring is deferred; other backends refuse this option. "
+            "v0.71.14 (#140)."
         ),
     ),
     tool_auth_token: Optional[str] = typer.Option(
@@ -561,6 +568,16 @@ def serve(
             # vLLM-only message instead of the precise capability one.
             logger.debug("kv-cache CUDA capability probe failed: %r", _cc_exc)
             cc = None
+        if backend.lower() == "vllm":
+            from soup_cli.utils.vllm import is_vllm_available
+
+            if not is_vllm_available():
+                console.print(
+                    "[red]This option requires vLLM, which is not installed (vllm).[/]\n"
+                    'Install with: [bold]pip install "soup-cli\\[serve-fast]"[/]'
+                )
+                raise typer.Exit(1)
+
         try:
             resolved_kv_runtime = apply_kv_cache_type(
                 kv_cache_type, backend=backend.lower(), compute_capability=cc
@@ -576,8 +593,7 @@ def serve(
         ):
             console.print(
                 "[red]--kv-cache-type q8_0[/] needs a quantized-cache backend. "
-                "Install one with [bold]pip install hqq[/] "
-                "(or optimum-quanto)."
+                "Install it with [bold]pip install hqq[/]."
             )
             raise typer.Exit(code=2)
 
@@ -974,22 +990,33 @@ def serve(
             )
         if prefix_cache:
             console.print("[green]Prefix caching enabled.[/]")
-        app = _serve_vllm(
-            model_path=model_path,
-            base_model=base_model,
-            is_adapter=is_adapter,
-            max_tokens_default=max_tokens_default,
-            tensor_parallel=tensor_parallel,
-            gpu_memory_utilization=gpu_memory_utilization,
-            speculative_model=speculative_model,
-            num_speculative_tokens=num_speculative_tokens,
-            enable_prefix_caching=prefix_cache,
-            quantization=None,
-            trust_remote_code=resolved_trust,
-            max_model_len=max_model_len,
-            enable_dashboard=dashboard,
-            host=host,
-        )
+
+        try:
+            app = _serve_vllm(
+                model_path=model_path,
+                base_model=base_model,
+                is_adapter=is_adapter,
+                max_tokens_default=max_tokens_default,
+                tensor_parallel=tensor_parallel,
+                gpu_memory_utilization=gpu_memory_utilization,
+                speculative_model=speculative_model,
+                num_speculative_tokens=num_speculative_tokens,
+                enable_prefix_caching=prefix_cache,
+                quantization=None,
+                trust_remote_code=resolved_trust,
+                max_model_len=max_model_len,
+                enable_dashboard=dashboard,
+                vllm_cache_dtype=(
+                    resolved_kv_runtime.vllm_cache_dtype
+                    if resolved_kv_runtime is not None
+                    else None
+                ),
+                host=host,
+            )
+        except VllmCacheDtypeError as exc:
+            console.print(terminal_text(str(exc), "red"))
+            raise typer.Exit(code=1) from exc
+
     elif backend == "sglang":
         app = _serve_sglang(
             model_path=model_path,
@@ -1001,6 +1028,7 @@ def serve(
             trust_remote_code=resolved_trust,
             host=host,
         )
+
     elif backend == "mlx":
         from soup_cli.utils.mlx_serve import NativeServerRuntime
 
@@ -1371,6 +1399,7 @@ def _serve_vllm(
     trust_remote_code: bool = False,
     max_model_len: Optional[int] = None,
     enable_dashboard: bool = False,
+    vllm_cache_dtype: Optional[str] = None,
     host: str = "127.0.0.1",
 ):
     """Set up vLLM engine and create FastAPI app.
@@ -1389,6 +1418,39 @@ def _serve_vllm(
                 base_revision = None
         _report_serve_base_revision(base_revision)
 
+    if vllm_cache_dtype in {"bfloat16", "float16"}:
+        from transformers import AutoConfig
+
+        config_model = base_model if is_adapter and base_model else str(model_path)
+        config_kwargs = {"trust_remote_code": trust_remote_code}
+        if base_revision is not None:
+            config_kwargs["revision"] = base_revision
+
+        model_config = AutoConfig.from_pretrained(config_model, **config_kwargs)
+
+        raw_model_dtype = getattr(model_config, "torch_dtype", None)
+
+        if raw_model_dtype is None:
+            raise VllmCacheDtypeError(
+                "Cannot determine model dtype; "
+                f"cannot safely use vLLM KV-cache dtype {vllm_cache_dtype!r}."
+            )
+
+        model_dtype = str(raw_model_dtype).replace("torch.", "")
+
+        if model_dtype == "float32":
+            raise VllmCacheDtypeError(
+                "The checkpoint uses float32 weights. "
+                "vLLM KV-cache dtype bf16/f16 requires a bf16 or f16 checkpoint."
+            )
+
+        if model_dtype != vllm_cache_dtype:
+            raise VllmCacheDtypeError(
+                f"vLLM KV-cache dtype {vllm_cache_dtype!r} must match "
+                f"model dtype {model_dtype!r}."
+            )
+
+
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(
         model_path=str(model_path),
@@ -1402,6 +1464,7 @@ def _serve_vllm(
         quantization=quantization,
         trust_remote_code=trust_remote_code,
         max_model_len=max_model_len,
+        vllm_cache_dtype=vllm_cache_dtype,
         base_revision=base_revision,
     )
     console.print("[bold green]vLLM engine ready![/]")
