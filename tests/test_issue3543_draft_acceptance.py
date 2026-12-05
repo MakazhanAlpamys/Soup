@@ -7,14 +7,20 @@ import pytest
 from typer.testing import CliRunner
 
 from soup_cli.commands import draft as cli
-from soup_cli.utils.draft import AcceptanceReport, count_accepted_spans, measure_acceptance
+from soup_cli.utils.draft import (
+    PROBE_CORPUS,
+    AcceptanceReport,
+    count_accepted_spans,
+    measure_acceptance,
+    same_tokenizer,
+)
 
 
-def tokenizer(*, swapped=False, merges=()):
+def tokenizer(*, swapped=False, merges=(), compound_tokens=("ab", "axcd")):
     from tokenizers import Tokenizer, decoders, models
     from transformers import PreTrainedTokenizerFast
 
-    words = ["[UNK]", "p", "x", "a", "b", "c", "d", "pa", "ab", "axcd", "é", "[EOS]"]
+    words = ["[UNK]", "p", "x", "a", "b", "c", "d", "pa", *compound_tokens, "é", "[EOS]"]
     if swapped:
         words[3], words[4] = words[4], words[3]
     backend = Tokenizer(models.BPE({word: i for i, word in enumerate(words)}, list(merges),
@@ -51,6 +57,24 @@ class Transitions:
         return input_ids
 
 
+def run_cli_measure(tmp_path, monkeypatch, target_pair, draft_pair, prompts, tokens, expected_exit):
+    monkeypatch.chdir(tmp_path)
+    pairs = {"target": (*target_pair, "cpu"), "draft": (*draft_pair, "cpu")}
+    monkeypatch.setattr(cli, "_vocab_size_of", lambda *_: len(target_pair[1]))
+    monkeypatch.setattr(cli, "_load_pair_member", lambda model_id, **kw: pairs[model_id])
+    monkeypatch.setattr(cli, "measure_throughput", lambda *args, **kwargs: 10.0)
+    (tmp_path / "prompts.jsonl").write_text(
+        "".join(json.dumps({"prompt": p}) + "\n" for p in prompts), encoding="utf-8"
+    )
+    result = CliRunner().invoke(cli.app, [
+        "measure", "--target", "target", "--draft", "draft", "--prompts", "prompts.jsonl",
+        "--max-new-tokens", str(tokens), "--device", "cpu",
+        "--min-acceptance", "0.8", "--output", "report.json",
+    ])
+    assert result.exit_code == expected_exit, (result.output, result.exception)
+    return json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
+
+
 @pytest.mark.parametrize("case,expected_total,expected_rate,expected_exit", [
     ("shift-cross", 8, 0.0, 2),
     ("boundary", 2, 0.5, 2),
@@ -59,7 +83,6 @@ class Transitions:
 ])
 def test_cli_score_and_gate(case, expected_total, expected_rate, expected_exit, tmp_path,
                             monkeypatch):
-    monkeypatch.chdir(tmp_path)
     target_tok = tokenizer()
     merges = {"boundary": [("p", "a")], "four-ab": [("a", "b")]}.get(case, [])
     draft_tok = tokenizer(swapped=case != "shift-same", merges=merges)
@@ -68,26 +91,105 @@ def test_cli_score_and_gate(case, expected_total, expected_rate, expected_exit, 
         "p": "b", "a": "a", "b": "b", "x": "a"
     }
     draft = Transitions(draft_tok, moves)
-    pairs = {"target": (target, target_tok, "cpu"), "draft": (draft, draft_tok, "cpu")}
-    monkeypatch.setattr(cli, "_vocab_size_of", lambda *_: len(target_tok))
-    monkeypatch.setattr(cli, "_load_pair_member", lambda model_id, **kw: pairs[model_id])
-    monkeypatch.setattr(cli, "measure_throughput", lambda *args, **kwargs: 10.0)
     prompts = ["p", "x"] if case == "boundary" else ["p"]
-    (tmp_path / "prompts.jsonl").write_text(
-        "".join(json.dumps({"prompt": p}) + "\n" for p in prompts), encoding="utf-8"
+    report = run_cli_measure(
+        tmp_path, monkeypatch, (target, target_tok), (draft, draft_tok), prompts,
+        1 if case == "boundary" else 8, expected_exit,
     )
-    result = CliRunner().invoke(cli.app, [
-        "measure", "--target", "target", "--draft", "draft", "--prompts", "prompts.jsonl",
-        "--max-new-tokens", "1" if case == "boundary" else "8", "--device", "cpu",
-        "--min-acceptance", "0.8", "--output", "report.json",
-    ])
-    assert result.exit_code == expected_exit, (result.output, result.exception)
-    report = json.loads((tmp_path / "report.json").read_text(encoding="utf-8"))
     assert report["n_generated_tokens"] == expected_total
     assert report["acceptance_rate"] == expected_rate
     assert report["scoring_method"] == (
         "shared_token_ids_v1" if case == "shift-same" else "cross_tokenizer_prefix_v1"
     )
+
+
+@pytest.mark.parametrize("swapped,draft_word,rate,exit_code", [
+    (True, "axcd", 0.0, 2),
+    (False, "ab", 1.0, 0),
+    (False, "axcd", 0.0, 2),
+])
+def test_unprobed_token_ids_through_measure(tmp_path, monkeypatch, swapped, draft_word,
+                                           rate, exit_code):
+    target_tok = tokenizer(merges=[("a", "b")])
+    compounds = ("axcd", "ab") if swapped else ("ab", "axcd")
+    draft_tok = tokenizer(merges=[("a", "b")], compound_tokens=compounds)
+    for text in PROBE_CORPUS:
+        assert target_tok.encode(text, add_special_tokens=False) == draft_tok.encode(
+            text, add_special_tokens=False
+        )
+    if swapped:
+        assert target_tok.decode([8]) == "ab"
+        assert draft_tok.decode([8]) == "axcd"
+    target = Transitions(target_tok, {"p": "ab"})
+    draft = Transitions(draft_tok, {"p": draft_word})
+    report = run_cli_measure(
+        tmp_path, monkeypatch, (target, target_tok), (draft, draft_tok), ["p"], 1, exit_code,
+    )
+    assert report["n_generated_tokens"] == 1
+    assert report["acceptance_rate"] == rate
+    assert report["scoring_method"] == (
+        "cross_tokenizer_prefix_v1" if swapped else "shared_token_ids_v1"
+    )
+
+
+def test_added_token_id_mismatch_precedes_probe_encoding(monkeypatch):
+    from unittest.mock import Mock
+
+    a, b = tokenizer(), tokenizer()
+    a.add_tokens(["<common>"])
+    b.add_tokens(["<common>"])
+    assert len(a.get_vocab()) > a.vocab_size
+    assert same_tokenizer(a, b)
+    a.add_tokens(["<soup-a>", "<soup-b>"])
+    b.add_tokens(["<soup-b>", "<soup-a>"])
+    assert a.vocab_size == b.vocab_size
+    assert a.convert_tokens_to_ids("<soup-a>") != b.convert_tokens_to_ids("<soup-a>")
+    encode = Mock(wraps=a.encode)
+    monkeypatch.setattr(a, "encode", encode)
+    assert not same_tokenizer(a, b)
+    encode.assert_not_called()
+
+
+def test_truncated_maps_cannot_hide_a_swapped_id(monkeypatch):
+    target = tokenizer()
+    draft = tokenizer(compound_tokens=("axcd", "ab"))
+    assert target.decode([8]) != draft.decode([8])
+    for tok in (target, draft):
+        partial = {token: i for token, i in tok.get_vocab().items() if token not in ("ab", "axcd")}
+        monkeypatch.setattr(tok, "get_vocab", lambda partial=partial: partial)
+    assert target.get_vocab() == draft.get_vocab()
+    assert len(target.get_vocab()) < target.vocab_size
+    assert not same_tokenizer(target, draft)
+
+
+def test_report_records_the_scorer_used_when_vocab_lookup_recovers(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from soup_cli.utils import draft as scoring
+
+    target, draft = tokenizer(), tokenizer()
+    lookup = Mock(side_effect=[OSError("vocabulary temporarily unavailable"), draft.get_vocab()])
+    monkeypatch.setattr(draft, "get_vocab", lookup)
+    cross_score = Mock(wraps=scoring._cross_tokenizer_accepted)
+    monkeypatch.setattr(scoring, "_cross_tokenizer_accepted", cross_score)
+    report = run_cli_measure(
+        tmp_path, monkeypatch, (Transitions(target, {"p": "a"}), target),
+        (Transitions(draft, {"p": "a"}), draft), ["p"], 1, 0,
+    )
+    assert report["scoring_method"] == "cross_tokenizer_prefix_v1"
+    cross_score.assert_called_once()
+    lookup.assert_called_once_with()
+
+
+def test_identical_maps_still_check_encode_behavior():
+    from tokenizers.normalizers import Lowercase
+
+    a, b = byte_tokenizer(), byte_tokenizer()
+    b.backend_tokenizer.normalizer = Lowercase()
+    assert a.get_vocab() == b.get_vocab()
+    probe = PROBE_CORPUS[0]  # "Hello, world!" distinguishes the two normalizers.
+    assert a.encode(probe, add_special_tokens=False) != b.encode(probe, add_special_tokens=False)
+    assert not same_tokenizer(a, b)
 
 
 @pytest.mark.parametrize("fresh_prediction,expected", [("c", 3), ("x", 2)])

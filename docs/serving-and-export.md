@@ -910,6 +910,13 @@ soup serve --model meta-llama/Llama-3.1-70B-Instruct --backend vllm --auto-spec
 
 Cross-tokenizer speculative decoding is supported on the Transformers backend via Universal Assisted Decoding (UAD). When target and draft models use different tokenizers, Soup loads the draft tokenizer and routes through Transformers' cross-tokenizer candidate generator. This requires a `transformers` version supporting cross-tokenizer assisted decoding (Soup raises a clear error if the installed version lacks this capability). Same-tokenizer pairs continue using the native single-tokenizer assisted generation path.
 
+Soup compares the loaded tokenizer pair once at server startup. Both ordinary and streaming
+requests reuse that decision. Transformers may still read the vocabularies to initialize its
+own translation table on the first sampled cross-tokenizer request.
+Transformers 5.16.1 also checks the models' configured vocabulary sizes. With equal sizes it
+rejects a cross-tokenizer request even if token IDs differ. With different sizes it requires
+both tokenizers, even if they have identical token IDs.
+
 ### Train + measure your own draft (`soup draft`)
 
 The question nobody answers before enabling speculative decoding: *would the draft actually
@@ -967,6 +974,8 @@ automatically routes through cross-tokenizer Universal Logit Distillation (`uld_
 A `soup shrink` output makes a good draft base: same tokenizer by construction.
 
 **Cross-tokenizer measurement.** When tokenizers differ, raw token IDs cannot be compared directly.
+Soup compares raw IDs only when both tokenizers report the same base vocabulary size, the same
+token-to-ID map (including added tokens), and matching encodings on its five probe strings.
 `soup draft measure` checks the draft's decoded continuation from the verified target prefix.
 After a mismatch, later tokens can earn credit when proposed again from the corrected prefix.
 JSON reports identify the method in `scoring_method` (`cross_tokenizer_prefix_v1` or

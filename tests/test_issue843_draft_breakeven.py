@@ -199,6 +199,9 @@ class _FakeTok:
     def __init__(self, vocab_size):
         self.vocab_size = vocab_size
 
+    def get_vocab(self):
+        return {str(i): i for i in range(self.vocab_size)}
+
     def encode(self, text, add_special_tokens=False):
         return [ord(ch) % self.vocab_size for ch in text]
 
@@ -241,7 +244,7 @@ def _run(monkeypatch, tmp_path, throughput, extra=(), acceptance=(81, 100)):
             "cpu",
         ),
     )
-    monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: acceptance)
+    monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: acceptance)
 
     def _throughput(model, tok, prompts, *, assistant_model=None, num_assistant_tokens=5,
                     **kw):
