@@ -1431,10 +1431,12 @@ is not a valid IPv4 address (`10.0.0.256`, `4294967296`) is refused as well.
 
 A pair the judge cannot rank is left out of the loss: a tie, a failed or unreadable judge
 call, or a verdict that changes when the two completions are swapped. Such a pair adds no
-gradient, and the loss is the mean over the ranked pairs of each batch. The share of unranked
+gradient. With TRL 0.29.x and ordinary DDP, each ranked pair across all ranks contributes
+equally to the gradient of its microstep. A rank with no ranked pairs contributes zero.
+Gradient accumulation keeps its usual weighting between microsteps. The share of unranked
 pairs is logged as `judge/invalid_rate`, with a WARNING the first time it happens and on every
-step in which nothing was ranked. The logged `loss` and `train_loss` average only the batches
-that ranked a pair, and a logging window in which nothing was ranked logs no `loss` at all.
+step in which nothing was ranked. The logged `loss` and `train_loss` average the per-rank
+batch means that contained a ranked pair. A window in which nothing was ranked logs no `loss`.
 A step in which nothing was ranked is not skipped: the optimizer still steps, so AdamW
 momentum and weight decay keep moving the weights and the learning-rate schedule advances.
 That drift is bounded: if the judge ranks none of 32 pairs in a row (for example because its
