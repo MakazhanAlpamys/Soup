@@ -321,3 +321,140 @@ def test_cli_prune_prompt_outside_cwd_rejected(tmp_path, monkeypatch):
     finally:
         if outside.exists():
             outside.unlink()
+
+
+# ---------------------------------------------------------------------------
+# #3690: row counts cover the whole file, not just the rows scanned for detection
+# ---------------------------------------------------------------------------
+
+_SCAN_CAP = 10
+_SHARED = "System: be nice. "
+
+
+class _WordTokenizer:
+    """Whitespace tokenizer with a stable vocab, standing in for an HF one."""
+
+    def __init__(self):
+        self._stoi: dict = {}
+        self._itos: dict = {}
+
+    def encode(self, text, add_special_tokens=True):  # noqa: ARG002
+        ids = []
+        for tok in text.split(" "):
+            if tok:
+                if tok not in self._stoi:
+                    self._stoi[tok] = len(self._stoi)
+                    self._itos[self._stoi[tok]] = tok
+                ids.append(self._stoi[tok])
+        return ids
+
+    def decode(self, ids):
+        return " ".join(self._itos[i] for i in ids)
+
+
+@pytest.fixture
+def _small_scan_cap(tmp_path, monkeypatch):
+    from rich.console import Console
+
+    monkeypatch.setattr("soup_cli.utils.prune_prompt._MAX_SCAN_ROWS", _SCAN_CAP)
+    # The panels are cropped at the terminal width, which differs between CI and a laptop.
+    monkeypatch.setattr("soup_cli.commands.prune_prompt.console", Console(width=500))
+    monkeypatch.chdir(tmp_path)
+
+
+def _other(i: int) -> str:
+    # The first characters differ ("00", "10", ..., "90", "01", ...), so these share no prefix.
+    return str(i).zfill(2)[::-1] + " other"
+
+
+def _write_rows(n_shared: int, n_other: int = 0) -> None:
+    rows = [{"prompt": f"{_SHARED}ask{i}", "output": "a"} for i in range(n_shared)]
+    rows += [{"prompt": _other(i), "output": "b"} for i in range(n_other)]
+    with open("in.jsonl", "w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row) + "\n")
+
+
+def _out_prompts() -> list:
+    with open("out.jsonl", encoding="utf-8") as fh:
+        return [json.loads(line)["prompt"] for line in fh if line.strip()]
+
+
+@pytest.mark.parametrize("tokenizer", [None, "words"], ids=["chars", "tokens"])
+@pytest.mark.usefixtures("_small_scan_cap")
+def test_prune_traces_counts_every_row_past_the_scan_cap(tokenizer):
+    from soup_cli.utils.prune_prompt import prune_traces
+
+    _write_rows(15)
+
+    report = prune_traces(
+        "in.jsonl",
+        output_path="out.jsonl",
+        min_frequency=0.95,
+        tokenizer=_WordTokenizer() if tokenizer else None,
+    )
+
+    assert report.rows_total == 15
+    assert report.rows_pruned == 15
+    prompts = _out_prompts()
+    assert len(prompts) == 15
+    assert not any(p.startswith("System:") for p in prompts)
+
+
+@pytest.mark.parametrize("tokenizer", [None, "words"], ids=["chars", "tokens"])
+@pytest.mark.usefixtures("_small_scan_cap")
+def test_prune_traces_counts_unprefixed_rows_past_the_scan_cap(tokenizer):
+    from soup_cli.utils.prune_prompt import prune_traces
+
+    _write_rows(_SCAN_CAP, n_other=5)
+
+    report = prune_traces(
+        "in.jsonl",
+        output_path="out.jsonl",
+        min_frequency=0.95,
+        tokenizer=_WordTokenizer() if tokenizer else None,
+    )
+
+    assert (report.rows_pruned, report.rows_total) == (10, 15)
+    assert _out_prompts()[_SCAN_CAP:] == [_other(i) for i in range(5)]
+
+
+@pytest.mark.usefixtures("_small_scan_cap")
+def test_cli_prune_prompt_past_the_scan_cap_exits_0_with_the_whole_count():
+    from soup_cli.cli import app
+
+    _write_rows(15)
+
+    result = runner.invoke(app, ["prune-prompt", "--input", "in.jsonl", "--output", "out.jsonl"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "from 15/15 rows." in result.output
+    assert len(_out_prompts()) == 15
+
+
+@pytest.mark.usefixtures("_small_scan_cap")
+def test_cli_prune_prompt_no_prefix_past_the_scan_cap_counts_every_row():
+    from soup_cli.cli import app
+
+    _write_rows(0, n_other=15)
+
+    result = runner.invoke(app, ["prune-prompt", "--input", "in.jsonl", "--output", "out.jsonl"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "Rows in: 15" in result.output
+    assert len(_out_prompts()) == 15
+
+
+@pytest.mark.usefixtures("_small_scan_cap")
+def test_prune_traces_under_the_scan_cap_keeps_its_counts():
+    from soup_cli.utils.prune_prompt import prune_traces
+
+    # Blank, non-JSON and non-object lines are skipped in both passes, as before.
+    _write_rows(4, n_other=1)
+    with open("in.jsonl", "a", encoding="utf-8") as fh:
+        fh.write("\nnot json\n[1, 2]\n")
+
+    report = prune_traces("in.jsonl", output_path="out.jsonl", min_frequency=0.8)
+
+    assert (report.rows_pruned, report.rows_total) == (4, 5)
+    assert len(_out_prompts()) == 5
