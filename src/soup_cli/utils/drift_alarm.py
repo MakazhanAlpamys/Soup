@@ -176,25 +176,73 @@ def _top_drift_tokens(
     return tuple(deltas[:n])
 
 
-def _read_jsonl_outputs(path: str) -> list[str]:
+_TEXT_KEYS = ("output", "response", "text")
+_SHOWN_UNREADABLE = 10
+
+
+def _row_text(obj: dict) -> "str | None":
+    return obj.get("output") or obj.get("response") or obj.get("text")
+
+
+def _read_jsonl_outputs(path: str) -> tuple[list[str], int, list[str]]:
+    """Return the texts, the count of unreadable lines and the first few of them.
+
+    #3665: a line that is not JSON, not an object, or has no string under
+    ``output`` / ``response`` / ``text`` used to be skipped without a word, so a
+    verdict could rest on the few rows that were left. The reader now records
+    each one (line number and reason) for ``run_drift_check`` to refuse. Blank
+    lines are still skipped, and a row whose keys hold only empty strings is
+    still not counted, as before.
+    """
     rows: list[str] = []
+    unreadable = 0
+    shown: list[str] = []
+
+    def _skip(line_no: int, reason: str) -> None:
+        nonlocal unreadable
+        unreadable += 1
+        if len(shown) < _SHOWN_UNREADABLE:
+            shown.append(f"line {line_no}: {reason}")
+
     with open(path, encoding="utf-8-sig") as fh:
-        for line in fh:
+        for line_no, line in enumerate(fh, start=1):
             stripped = line.strip()
             if not stripped:
                 continue
             try:
                 obj = json.loads(stripped)
             except json.JSONDecodeError:
+                _skip(line_no, "not valid JSON")
                 continue
             if not isinstance(obj, dict):
+                _skip(line_no, f"a JSON {_json_kind(obj)}, not an object")
                 continue
-            text = obj.get("output") or obj.get("response") or obj.get("text")
+            text = _row_text(obj)
             if isinstance(text, str):
                 rows.append(text)
                 if len(rows) >= _MAX_REFERENCE_ROWS:
                     break
-    return rows
+                continue
+            if text is not None:
+                key = next(k for k in _TEXT_KEYS if obj.get(k) is text)
+                _skip(line_no, f"{key!r} holds a JSON {_json_kind(text)}, not a string")
+            elif not any(isinstance(obj.get(k), str) for k in _TEXT_KEYS):
+                _skip(line_no, "no string under 'output', 'response' or 'text'")
+    return rows, unreadable, shown
+
+
+def _json_kind(value: object) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    if isinstance(value, str):
+        return "string"
+    return "null"
 
 
 def _check_path(path: str, *, label: str) -> None:
@@ -225,8 +273,8 @@ def run_drift_check(
     if not os.path.isfile(live_path):
         raise FileNotFoundError(live_path)
 
-    ref_rows = _read_jsonl_outputs(reference_path)
-    live_rows = _read_jsonl_outputs(live_path)
+    ref_rows, ref_unreadable, ref_shown = _read_jsonl_outputs(reference_path)
+    live_rows, live_unreadable, live_shown = _read_jsonl_outputs(live_path)
     # #1808: with nothing on one side the KL is 0.0 by construction, which read
     # as a green OK with n_live 0. Nothing was compared, so refuse by name: the
     # file, and the keys the reader takes a row's text from.
@@ -237,6 +285,26 @@ def run_drift_check(
                 f"{label} file {os.path.basename(path)!r} has 0 readable rows: each line "
                 f"must be a JSON object with its text under 'output', 'response' or "
                 f"'text'. Nothing was compared, so no drift verdict is possible."
+            )
+    # #3665: readable rows mixed with lines the reader could not use. A verdict
+    # on what is left can say OK while most of the file carries drifted text,
+    # so refuse by name: the side, the file and the first lines with a reason.
+    for label, path, unreadable, shown in (
+        ("reference", reference_path, ref_unreadable, ref_shown),
+        ("live", live_path, live_unreadable, live_shown),
+    ):
+        if unreadable:
+            more = (
+                f" (+{unreadable - len(shown)} more)" if unreadable > len(shown) else ""
+            )
+            raise ValueError(
+                f"{label} file {os.path.basename(path)!r} has {unreadable} "
+                f"line{'s' if unreadable != 1 else ''} that could not be read: "
+                + "; ".join(shown)
+                + more
+                + ". Each line must be a JSON object with its text under 'output', "
+                "'response' or 'text'. A verdict on the remaining rows would leave "
+                "these out, so no drift verdict is given."
             )
     ref_dist = compute_token_distribution(ref_rows)
     live_dist = compute_token_distribution(live_rows)
