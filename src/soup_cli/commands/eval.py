@@ -453,7 +453,7 @@ def custom(
         console.print(str(exc), markup=False)
         raise typer.Exit(1) from exc
 
-    from soup_cli.eval.custom import compute_custom_suite_id, load_eval_tasks
+    from soup_cli.eval.custom import load_eval_tasks
 
     # Resolve the run before anything is loaded: a bad --run-id must not cost
     # a model load (#2742).
@@ -472,6 +472,8 @@ def custom(
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1)
+
+    from soup_cli.eval.custom import compute_custom_suite_id
 
     suite_id = compute_custom_suite_id(eval_tasks)
 
