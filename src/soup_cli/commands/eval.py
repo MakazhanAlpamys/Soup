@@ -453,7 +453,7 @@ def custom(
         console.print(str(exc), markup=False)
         raise typer.Exit(1) from exc
 
-    from soup_cli.eval.custom import load_eval_tasks
+    from soup_cli.eval.custom import compute_custom_suite_id, load_eval_tasks
 
     # Resolve the run before anything is loaded: a bad --run-id must not cost
     # a model load (#2742).
@@ -472,6 +472,8 @@ def custom(
     except (FileNotFoundError, ValueError) as exc:
         console.print(f"[red]{exc}[/]")
         raise typer.Exit(1)
+
+    suite_id = compute_custom_suite_id(eval_tasks)
 
     console.print(
         f"[dim]Loaded {len(eval_tasks)} eval tasks from {for_terminal(tasks_path)}[/]"
@@ -525,7 +527,9 @@ def custom(
     _display_custom_results(eval_results)
 
     # Save to tracker
-    _save_custom_results(eval_results, str(model_path), resolved_run_id)
+    _save_custom_results(
+        eval_results, str(model_path), resolved_run_id, suite_id=suite_id,
+    )
     console.print("\n[green]Results saved to experiment tracker.[/]")
 
     # v0.40.1 Part D / G10 — write `--output` JSON regardless of registry
@@ -980,6 +984,9 @@ def compare(
 
     console.print(table)
 
+    for note in comparison.get("notes", []):
+        console.print(Text.assemble(("Note: ", "yellow"), terminal_text(note)))
+
     if comparison["has_regressions"]:
         console.print(Text.assemble(
             "\n", ("Regressions detected:", "red bold"), " ",
@@ -1322,10 +1329,20 @@ def _save_custom_results(
     eval_results: object,
     model_path: str,
     run_id: Optional[str],
+    *,
+    suite_id: Optional[str] = None,
 ) -> None:
     """Save custom eval results to the experiment tracker."""
     from soup_cli.eval.custom import TASK_NAME
     from soup_cli.experiment.tracker import ExperimentTracker
+
+    details: dict[str, object] = {
+        "total": eval_results.total,
+        "correct": eval_results.correct,
+        "category_scores": eval_results.category_scores,
+    }
+    if suite_id is not None:
+        details["suite_id"] = suite_id
 
     tracker = ExperimentTracker()
     try:
@@ -1333,11 +1350,7 @@ def _save_custom_results(
             model_path=model_path,
             benchmark=TASK_NAME,
             score=eval_results.accuracy,
-            details={
-                "total": eval_results.total,
-                "correct": eval_results.correct,
-                "category_scores": eval_results.category_scores,
-            },
+            details=details,
             run_id=run_id,
         )
     finally:
