@@ -752,6 +752,45 @@ def test_real_native_training_updates_saves_and_evaluates_every_row(
     assert not np.allclose(np.array(encode_texts(loaded, ["a", "b c"])), initial, atol=1e-6)
 
 
+@pytest.mark.parametrize("kind", ["cosine", "contrastive", "triplet"])
+def test_negative_column_only_changes_triplet_training(
+    native, local_base, tmp_path, monkeypatch, kind,
+):
+    from soup_cli.trainer.mlx_embedding import MLXEmbeddingTrainerWrapper
+    from soup_cli.utils.mlx_embedding import encode_texts, load_embedding_encoder
+
+    monkeypatch.chdir(tmp_path)
+    rows = [
+        {"anchor": anchor, "positive": positive}
+        for anchor, positive in (("a b", "c d e"), ("e f g", "h"), ("i j", "k l"),
+                                 ("one two", "three"))
+    ]
+    # Triplet uses explicit negatives in both runs so neither falls back to contrastive.
+    first = [{**row, "negative": "a b"} for row in rows] if kind == "triplet" else rows
+    second = [{**row, "negative": "one other test"} for row in rows]
+    margin = {"embedding_margin": 10.0} if kind == "triplet" else {}
+    vectors = []
+    for output, dataset in (("first", first), ("second", second)):
+        config = training_config(
+            local_base, tmp_path / output, embedding_loss=kind, seed=42, data_seed=29,
+            gradient_accumulation_steps=1, gradient_checkpointing=False, save_steps=100,
+            scheduler="constant", warmup_ratio=0, lora={"r": 2, "alpha": 4, "dropout": .25},
+            **margin,
+        )
+        trainer = MLXEmbeddingTrainerWrapper(config)
+        trainer.setup({"train": dataset, "val": []})
+        result = trainer.train()
+        assert result["total_steps"] == 4
+        assert result["effective_loss"] == kind
+        loaded = load_embedding_encoder(result["output_dir"])
+        vectors.append(np.array(encode_texts(loaded, ["a b", "c d e", "one other test"])))
+
+    if kind == "triplet":
+        assert not np.allclose(vectors[0], vectors[1], atol=1e-6)
+    else:
+        np.testing.assert_array_equal(vectors[0], vectors[1])
+
+
 @pytest.mark.parametrize("args,expected", [
     (["--resume", "missing"], "--resume is not supported for task 'embedding' on backend 'mlx'"),
     (["--hf-resume"], "--hf-resume is not supported for task 'embedding' on backend 'mlx'"),

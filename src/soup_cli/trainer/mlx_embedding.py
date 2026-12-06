@@ -22,8 +22,12 @@ def _batch_loss(model: Any, rows: list[dict], pad_id: int, training: Any, kind: 
     from soup_cli.utils.mlx_embedding_data import pad_batch
     from soup_cli.utils.mlx_embedding_native import embedding_loss, pool_embeddings
 
+    # An unused negative forward would still advance the encoder's dropout RNG.
+    columns: tuple[str, ...] = ("anchor", "positive")
+    if kind == "triplet" and "negative" in rows[0]:
+        columns += ("negative",)
     vectors = {}
-    for column in ("anchor", "positive", *(["negative"] if "negative" in rows[0] else [])):
+    for column in columns:
         ids, mask, types = pad_batch([row[column] for row in rows], pad_id)
         vectors[column] = pool_embeddings(model(ids, mask, types), mask, training.embedding_pooling)
     return embedding_loss(vectors["anchor"], vectors["positive"], vectors.get("negative"),
