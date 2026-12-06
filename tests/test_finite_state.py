@@ -1,9 +1,8 @@
-"""Regression coverage for issue #3373: shared finite-state save guard on DPO and GRPO."""
+"""Shared finite-state validation and DPO/GRPO final-save behavior."""
 
 from __future__ import annotations
 
-import inspect
-from contextlib import nullcontext
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -311,14 +310,88 @@ class TestDpoAndGrpoFiniteSaveGuard:
         wrapper.tokenizer.save_pretrained.assert_not_called()
         wrapper.trainer.save_state.assert_not_called()
 
-    @pytest.mark.parametrize(
-        "trainer_cls",
-        [dpo_mod.DPOTrainerWrapper, grpo_mod.GRPOTrainerWrapper],
-    )
-    def test_guard_precedes_regular_and_relora_save_in_source(
-        self, trainer_cls: type
+    @pytest.mark.parametrize("relora_steps", [None, 10])
+    def test_grpo_refuses_nan_trainable_weight_with_finite_metrics(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, relora_steps: int | None
     ) -> None:
-        source = inspect.getsource(trainer_cls.train)
-        guard_idx = source.index("assert_finite_training_state")
-        assert guard_idx < source.index("self.trainer.save_model")
-        assert guard_idx < source.index("save_model_with_relora")
+        torch = pytest.importorskip("torch")
+        monkeypatch.setattr(grpo_mod, "align_trainable_dtype_for_fp16", lambda *a, **kw: None)
+        monkeypatch.setattr(grpo_mod, "manual_save_context", lambda _trainer: nullcontext())
+        monkeypatch.setattr(
+            "soup_cli.utils.v028_features.activation_offloading_context",
+            lambda *a, **kw: nullcontext(),
+        )
+        relora_save = MagicMock()
+        monkeypatch.setattr("soup_cli.utils.peft_wiring.save_model_with_relora", relora_save)
+        wrapper = _make_grpo_wrapper(
+            tmp_path, log_history=[{"loss": 0.3, "step": 1}], relora_steps=relora_steps,
+        )
+        model = torch.nn.Linear(1, 1, bias=False)
+        with torch.no_grad():
+            model.weight.fill_(float("nan"))
+        wrapper.trainer.model = model
+
+        with pytest.raises(RuntimeError, match="non-finite trainable parameter 'weight'"):
+            wrapper.train()
+
+        wrapper.trainer.save_model.assert_not_called()
+        relora_save.assert_not_called()
+        wrapper.tokenizer.save_pretrained.assert_not_called()
+        wrapper.trainer.save_state.assert_not_called()
+
+
+def test_refused_grpo_save_marks_cli_run_failed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from soup_cli.experiment.tracker import ExperimentTracker
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("SOUP_DB_PATH", str(tmp_path / "runs.db"))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.delenv("SOUP_MCP_RUN_ID", raising=False)
+    monkeypatch.setattr("soup_cli.commands.train.detect_device", lambda **kw: ("cpu", "CPU"))
+    monkeypatch.setattr(
+        "soup_cli.commands.train.get_gpu_info", lambda **kw: {"memory_total": "0 GB"},
+    )
+    (tmp_path / "base").mkdir()
+    (tmp_path / "train.jsonl").write_text(
+        '{"instruction": "What is 1+1?", "output": "2"}\n', encoding="utf-8",
+    )
+    (tmp_path / "soup.yaml").write_text(
+        "base: ./base\nbackend: transformers\ntask: grpo\noutput: ./out\n"
+        "data: {train: train.jsonl, format: alpaca, val_split: 0}\n"
+        "training: {quantization: none, batch_size: 1}\n", encoding="utf-8",
+    )
+    wrapper = _make_grpo_wrapper(tmp_path, log_history=[{"loss": float("nan"), "step": 1}])
+    wrapper.setup = lambda dataset: None
+    monkeypatch.setattr("soup_cli.trainer.dispatch.build_trainer", lambda *a, **kw: wrapper)
+    monkeypatch.setattr(grpo_mod, "align_trainable_dtype_for_fp16", lambda *a, **kw: None)
+    monkeypatch.setattr(grpo_mod, "manual_save_context", lambda _trainer: nullcontext())
+    monkeypatch.setattr(
+        "soup_cli.utils.v028_features.activation_offloading_context",
+        lambda *a, **kw: nullcontext(),
+    )
+    fail_run = MagicMock()
+    # Keep the real SQLite write while recording which terminal method is used.
+    original_fail_run = ExperimentTracker.fail_run
+    monkeypatch.setattr(
+        ExperimentTracker, "fail_run",
+        lambda self, *a, **kw: (fail_run(*a, **kw), original_fail_run(self, *a, **kw))[1],
+    )
+    finish_run = MagicMock()
+    monkeypatch.setattr(ExperimentTracker, "finish_run", finish_run)
+
+    result = CliRunner().invoke(app, ["train", "--config", "soup.yaml", "--yes"])
+
+    assert result.exit_code != 0, result.output
+    assert fail_run.call_count == 1, (result.output, repr(result.exception))
+    assert "non-finite training metric loss=" in fail_run.call_args.kwargs["error"]
+    finish_run.assert_not_called()
+    wrapper.trainer.save_model.assert_not_called()
+    with closing(ExperimentTracker(db_path=tmp_path / "runs.db")) as tracker:
+        run = tracker.list_runs(limit=1)[0]
+        assert run["status"] == "failed"
+        assert "non-finite training metric loss=" in run["error_message"]
