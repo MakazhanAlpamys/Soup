@@ -2374,3 +2374,316 @@ def test_a_drive_relative_adapter_path_is_403(root, served, loader, monkeypatch)
     assert resp.status_code == 403, resp.text
     assert resp.json()["detail"] == "adapter path is outside --adapter-dir"
     assert loader.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Vocabulary reconstruction and compatibility (#3425)
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def _serve_vocab_artifacts(tmp_path_factory):
+    import shutil
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    pytest.importorskip("trl")
+    from soup_cli.config.loader import load_config_from_string
+    from soup_cli.trainer.sft import SFTTrainerWrapper
+    from tests._tiny_hf_models import build_llama, build_tokenizer
+
+    root = tmp_path_factory.mktemp("serve-vocab")
+    outputs = {}
+    with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patcher:
+        patcher.chdir(root)
+        patcher.setenv("HF_HUB_OFFLINE", "1")
+        patcher.setenv("TRANSFORMERS_OFFLINE", "1")
+        original_post_init = transformers.TrainingArguments.__post_init__
+
+        def cpu_post_init(arguments):
+            arguments.use_cpu = True
+            original_post_init(arguments)
+
+        patcher.setattr(transformers.TrainingArguments, "__post_init__", cpu_post_init)
+        specs = [
+            ("plain-a", False, "plain", None, None),
+            ("regular-a", False, "regular", "<|serve_tok_a|>", None),
+            ("regular-a-twin", False, "regular", "<|serve_tok_a|>", "regular-a"),
+            ("regular-b", False, "regular", "<|serve_tok_b|>", None),
+            ("special-tied", True, "special", "<|serve_special|>", None),
+        ]
+        for label, tied, kind, token, shared_key in specs:
+            torch.manual_seed(34255 if shared_key is None else 34256)
+            base_key = shared_key or label
+            base = root / f"base-{base_key}"
+            if not base.exists():
+                tokenizer = build_tokenizer()
+                tokenizer.chat_template = (
+                    "{% for message in messages %}{{ message['role'] + ': ' "
+                    "+ message['content'] + eos_token }}{% endfor %}"
+                )
+                base_model = build_llama(tokenizer)
+                base_model.config.tie_word_embeddings = tied
+                if tied:
+                    base_model.tie_weights()
+                base_model.save_pretrained(base)
+                tokenizer.save_pretrained(base)
+            tok_name = token or "<|unused_plain|>"
+            extra = {
+                "plain": "",
+                "regular": f"  add_new_tokens: ['{tok_name}']\n",
+                "special": f"  new_special_tokens: ['{tok_name}']\n",
+            }[kind]
+            config = load_config_from_string(
+                f"base: {base.as_posix()}\nbackend: transformers\ntask: sft\n"
+                "data:\n  train: unused.jsonl\n  format: chatml\n  max_length: 64\n"
+                f"  train_on_responses_only: false\n{extra}"
+                "training:\n  epochs: 1\n  batch_size: 1\n  gradient_accumulation_steps: 1\n"
+                "  quantization: none\n  gradient_checkpointing: false\n  warmup_ratio: 0.0\n"
+                "  lr: 0.01\n  save_steps: 1000\n  logging_steps: 1\n"
+                "  lora: {r: 2, alpha: 4, dropout: 0.0, target_modules: [q_proj]}\n"
+                f"output: {label}\n"
+            )
+            wrapper = SFTTrainerWrapper(config, device="cpu")
+            wrapper.setup({"train": [{"messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": f"hi {tok_name}"},
+            ]}] * 2})
+            wrapper.train()
+            tok = wrapper.tokenizer
+            inputs = tok(f"hello {tok_name}", return_tensors="pt")
+            wrapper.model.eval()
+            with torch.no_grad():
+                logits = wrapper.model(**inputs).logits.clone()
+            outputs[label] = SimpleNamespace(
+                base=base,
+                adapter=root / label,
+                tokenizer=tok,
+                inputs=inputs,
+                logits=logits,
+                embedding=wrapper.model.get_input_embeddings().weight.detach().clone(),
+                head=wrapper.model.get_output_embeddings().weight.detach().clone(),
+                copy_dir=lambda target, src=(root / label): shutil.copytree(src, target),
+            )
+    return outputs
+
+
+@pytest.mark.parametrize("label", ["plain-a", "regular-a", "special-tied"])
+def test_serve_initial_load_model_restores_vocab_and_weights(
+    _serve_vocab_artifacts, tmp_path, monkeypatch, label,
+):
+    import torch
+
+    saved = _serve_vocab_artifacts[label]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    model, tokenizer = serve_cmd._load_model(
+        str(saved.adapter), str(saved.base), is_adapter=True, device="cpu",
+    )
+    assert tokenizer.get_vocab() == saved.tokenizer.get_vocab()
+    assert tokenizer.all_special_tokens == saved.tokenizer.all_special_tokens
+    assert torch.equal(model.get_input_embeddings().weight, saved.embedding)
+    assert torch.equal(model.get_output_embeddings().weight, saved.head)
+    with torch.no_grad():
+        torch.testing.assert_close(model(**saved.inputs).logits, saved.logits)
+
+
+def test_serve_preloaded_first_expanded_resizes_once_and_accepts_matching_second(
+    _serve_vocab_artifacts, tmp_path, monkeypatch,
+):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    first = _serve_vocab_artifacts["regular-a"]
+    second = _serve_vocab_artifacts["regular-a-twin"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    base_model = AutoModelForCausalLM.from_pretrained(first.base)
+    base_tok = AutoTokenizer.from_pretrained(first.base)
+    updated_tokens: list = []
+
+    model_obj, names = serve_cmd._load_named_adapters(
+        base_model,
+        {"first": str(first.adapter), "second": str(second.adapter)},
+        tokenizer=base_tok,
+        model_path=str(first.base),
+        on_tokenizer=updated_tokens.append,
+    )
+    assert names == {"first", "second"}
+    assert updated_tokens[-1].get_vocab() == first.tokenizer.get_vocab()
+    assert model_obj.get_input_embeddings().weight.shape == first.embedding.shape
+
+
+@pytest.mark.parametrize(
+    "first_key,second_key",
+    [
+        ("plain-a", "regular-a"),
+        ("regular-a", "plain-a"),
+        ("regular-a", "regular-b"),
+    ],
+    ids=["plain-then-expanded", "expanded-then-plain", "different-expanded-token"],
+)
+def test_serve_preloaded_refuses_incompatible_second_adapter_without_resize(
+    _serve_vocab_artifacts, tmp_path, monkeypatch, first_key, second_key,
+):
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    first = _serve_vocab_artifacts[first_key]
+    second = _serve_vocab_artifacts[second_key]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    base_model = AutoModelForCausalLM.from_pretrained(first.base)
+    base_tok = AutoTokenizer.from_pretrained(first.base)
+    load_calls: list = []
+    orig_load_adapter = PeftModel.load_adapter
+
+    def spy_load_adapter(self, *args, **kwargs):
+        load_calls.append((args, kwargs))
+        return orig_load_adapter(self, *args, **kwargs)
+
+    monkeypatch.setattr(PeftModel, "load_adapter", spy_load_adapter)
+    with pytest.raises(ValueError, match=r"(dimension mismatch|token IDs or vocabulary size)"):
+        serve_cmd._load_named_adapters(
+            base_model,
+            {"first": str(first.adapter), "second": str(second.adapter)},
+            tokenizer=base_tok,
+            model_path=str(first.base),
+        )
+    assert load_calls == []
+
+
+def test_serve_runtime_route_refuses_conflicting_vocab_before_model_mutation(
+    _serve_vocab_artifacts, tmp_path, monkeypatch,
+):
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    plain = _serve_vocab_artifacts["plain-a"]
+    expanded = _serve_vocab_artifacts["regular-a"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+
+    adapter_dir = tmp_path / "runtime-adapters"
+    adapter_dir.mkdir()
+    plain_copy = adapter_dir / "plain-ok"
+    expanded_copy = adapter_dir / "expanded-bad"
+    plain.copy_dir(plain_copy)
+    expanded.copy_dir(expanded_copy)
+
+    base_model = AutoModelForCausalLM.from_pretrained(plain.base)
+    base_tok = AutoTokenizer.from_pretrained(plain.base)
+    model_obj, peft_names = serve_cmd._load_named_adapters(
+        base_model,
+        {"seed": str(plain_copy)},
+        tokenizer=base_tok,
+        model_path=str(plain.base),
+    )
+    served_shape = model_obj.get_input_embeddings().weight.shape
+    resize_calls: list = []
+    monkeypatch.setattr(
+        model_obj,
+        "resize_token_embeddings",
+        lambda *a, **k: resize_calls.append(a),
+    )
+    attach_calls: list = []
+    orig_load_adapter = PeftModel.load_adapter
+    monkeypatch.setattr(
+        PeftModel,
+        "load_adapter",
+        lambda self, *a, **k: (attach_calls.append(a), orig_load_adapter(self, *a, **k))[1],
+    )
+
+    app = serve_cmd._create_app(
+        model_obj=model_obj,
+        tokenizer=base_tok,
+        device="cpu",
+        model_name="tiny",
+        max_tokens_default=8,
+        adapter_map={"seed": str(plain_copy)},
+        peft_adapter_names=peft_names,
+        auth_token=TOKEN,
+        adapter_dir=str(adapter_dir),
+    )
+    client = TestClient(app)
+
+    bad_resp = client.post(
+        LOAD,
+        headers=AUTH,
+        json={"name": "bad", "path": str(expanded_copy)},
+    )
+    assert bad_resp.status_code == 400, bad_resp.text
+    detail = bad_resp.json()["detail"].lower()
+    assert "mismatch" in detail or "token id" in detail
+    assert resize_calls == []
+    assert attach_calls == []
+    assert model_obj.get_input_embeddings().weight.shape == served_shape
+    assert "bad" not in model_obj.peft_config
+    assert [entry["name"] for entry in client.get("/v1/adapters").json()["adapters"]] == ["seed"]
+
+    ok_resp = client.post(
+        LOAD,
+        headers=AUTH,
+        json={"name": "ok", "path": str(plain_copy)},
+    )
+    assert ok_resp.status_code == 200, ok_resp.text
+    assert sorted(entry["name"] for entry in client.get("/v1/adapters").json()["adapters"]) == [
+        "ok", "seed",
+    ]
+
+
+def test_serve_runtime_route_refuses_expanded_adapter_on_plain_running_base(
+    _serve_vocab_artifacts, tmp_path, monkeypatch,
+):
+    from peft import PeftModel
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    expanded = _serve_vocab_artifacts["regular-a"]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+
+    adapter_dir = tmp_path / "runtime-plain-base"
+    adapter_dir.mkdir()
+    expanded_copy = adapter_dir / "expanded-first"
+    expanded.copy_dir(expanded_copy)
+
+    plain_base = AutoModelForCausalLM.from_pretrained(expanded.base)
+    plain_tok = AutoTokenizer.from_pretrained(expanded.base)
+    monkeypatch.setattr(
+        plain_base,
+        "resize_token_embeddings",
+        lambda *a, **k: pytest.fail("running serve must never resize a plain base at runtime"),
+    )
+    from_pretrained_calls: list = []
+    monkeypatch.setattr(
+        PeftModel,
+        "from_pretrained",
+        lambda *a, **k: from_pretrained_calls.append(a),
+    )
+
+    app = serve_cmd._create_app(
+        model_obj=plain_base,
+        tokenizer=plain_tok,
+        device="cpu",
+        model_name="tiny",
+        max_tokens_default=8,
+        auth_token=TOKEN,
+        adapter_dir=str(adapter_dir),
+    )
+    client = TestClient(app)
+
+    resp = client.post(
+        LOAD,
+        headers=AUTH,
+        json={"name": "exp", "path": str(expanded_copy)},
+    )
+    assert resp.status_code == 400, resp.text
+    assert "mismatch" in resp.json()["detail"].lower()
+    assert from_pretrained_calls == []
+    assert client.get("/v1/adapters").json()["adapters"] == []

@@ -13,7 +13,10 @@ def _adapter_file(adapter: str, filename: str) -> str | None:
         return str(path) if path.is_file() else None
     from transformers.utils.hub import cached_file
 
-    return cached_file(adapter, filename, _raise_exceptions_for_missing_entries=False)
+    try:
+        return cached_file(adapter, filename, _raise_exceptions_for_missing_entries=False)
+    except OSError:
+        return None
 
 
 def _weight_shapes(adapter: str) -> dict[str, tuple[int, ...]] | None:
@@ -36,6 +39,34 @@ def _weight_shapes(adapter: str) -> dict[str, tuple[int, ...]] | None:
     ):
         raise ValueError("adapter weights must be a tensor state dictionary")
     return {name: tuple(value.shape) for name, value in weights.items()}
+
+
+class AdapterVocabMismatchError(ValueError):
+    """Raised when an adapter's vocabulary disagrees with a running serve model."""
+
+
+def _collect_saved_vocab_shapes(
+    model: Any,
+    shapes: dict[str, tuple[int, ...]],
+    error_message: str,
+) -> tuple[set[str], set[int]]:
+    """Inspect saved embedding and head shapes in an adapter archive."""
+    embedding = model.get_input_embeddings()
+    head = model.get_output_embeddings()
+    saved_modules: set[str] = set()
+    row_counts: set[int] = set()
+    for name, module in model.named_modules():
+        if module is not embedding and module is not head:
+            continue
+        key_prefix = name if name.startswith("base_model.model.") else f"base_model.model.{name}"
+        for suffix in ("weight", "base_layer.weight", "original_module.weight"):
+            shape = shapes.get(f"{key_prefix}.{suffix}")
+            if shape is not None:
+                if len(shape) != 2 or shape[0] < 1 or shape[1:] != tuple(module.weight.shape[1:]):
+                    raise ValueError(error_message)
+                saved_modules.add(name)
+                row_counts.add(shape[0])
+    return saved_modules, row_counts
 
 
 def prepare_adapter_vocab(
@@ -65,23 +96,20 @@ def prepare_adapter_vocab(
     shapes = _weight_shapes(adapter)
     if shapes is None:
         # PEFT reports missing weights at attachment.
-        return tokenizer if saved_tokenizer else base_tokenizer
+        if saved_tokenizer:
+            return tokenizer
+        if base_tokenizer is not None:
+            return base_tokenizer
+        return AutoTokenizer.from_pretrained(
+            base, trust_remote_code=trust_remote_code, **(revision_kwargs or {}),
+        )
     embedding = model.get_input_embeddings()
     head = model.get_output_embeddings()
-    saved_modules: set[str] = set()
-    row_counts: set[int] = set()
-    for name, module in model.named_modules():
-        if module is not embedding and module is not head:
-            continue
-        for suffix in ("weight", "base_layer.weight", "original_module.weight"):
-            shape = shapes.get(f"base_model.model.{name}.{suffix}")
-            if shape is not None:
-                if len(shape) != 2 or shape[0] < 1 or shape[1:] != tuple(module.weight.shape[1:]):
-                    raise ValueError(
-                        "saved adapter embedding/head shape is incompatible with the base"
-                    )
-                saved_modules.add(name)
-                row_counts.add(shape[0])
+    saved_modules, row_counts = _collect_saved_vocab_shapes(
+        model,
+        shapes,
+        "saved adapter embedding/head shape is incompatible with the base",
+    )
     if len(row_counts) > 1:
         raise ValueError("saved adapter embedding and head shapes disagree")
     original_rows = embedding.weight.shape[0]
@@ -123,3 +151,67 @@ def prepare_adapter_vocab(
             )
         model.resize_token_embeddings(target_rows)
     return tokenizer
+
+
+def validate_serving_adapter_compat(
+    model: Any,
+    adapter: str,
+    *,
+    tokenizer: Any = None,
+    trust_remote_code: bool = False,
+) -> None:
+    """Refuse an adapter whose dimensions or token IDs disagree with a running serve model.
+
+    A running server shares one base model and tokenizer across requests, so it never
+    resizes or mutates embeddings for runtime or subsequent preloaded adapters.
+    """
+    if not hasattr(model, "get_input_embeddings"):
+        return
+
+    from transformers import AutoTokenizer
+
+    embedding = model.get_input_embeddings()
+    head = model.get_output_embeddings()
+    served_rows = embedding.weight.shape[0]
+    if head is not None and head.weight.shape[0] != served_rows:
+        raise AdapterVocabMismatchError(
+            f"served embedding ({served_rows}) and head ({head.weight.shape[0]}) "
+            "dimensions disagree"
+        )
+
+    shapes = _weight_shapes(adapter)
+    if shapes is not None:
+        _, row_counts = _collect_saved_vocab_shapes(
+            model,
+            shapes,
+            "adapter embedding/head shape does not match the served model",
+        )
+        if len(row_counts) > 1:
+            raise AdapterVocabMismatchError(
+                "adapter embedding and head dimensions disagree"
+            )
+        if row_counts:
+            adapter_rows = next(iter(row_counts))
+            if adapter_rows != served_rows:
+                raise AdapterVocabMismatchError(
+                    f"adapter embedding/head dimension mismatch ({adapter_rows} vs "
+                    f"served {served_rows})"
+                )
+
+    if _adapter_file(adapter, "tokenizer_config.json") is not None:
+        adapter_tokenizer = AutoTokenizer.from_pretrained(
+            adapter, trust_remote_code=trust_remote_code,
+        )
+        adapter_vocab = adapter_tokenizer.get_vocab()
+        if tokenizer is not None:
+            served_vocab = tokenizer.get_vocab()
+            if len(adapter_tokenizer) != len(tokenizer) or adapter_vocab != served_vocab:
+                raise AdapterVocabMismatchError(
+                    "adapter token IDs or vocabulary size do not match the served tokenizer"
+                )
+        elif len(adapter_tokenizer) > served_rows or any(
+            token_id >= served_rows for token_id in adapter_vocab.values()
+        ):
+            raise AdapterVocabMismatchError(
+                "adapter token IDs exceed served embedding dimensions"
+            )
