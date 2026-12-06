@@ -3,8 +3,10 @@
 ``past_key_values`` was renamed to ``cache`` in Transformers 5.40; the 5.24.1
 forwards declare ``cache`` and accept the old name only through a deprecation
 decorator. Each guard here exists to refuse a cache before a shortcut can
-mis-gather or ignore it. The tests use tiny CPU fakes and real signature shapes,
-and fail on an unpatched tree for each path.
+mis-gather or ignore it: MoD's ``_gather_block_inputs`` (``mod.py``), the packed
+hook's ``_unusable`` (``hook.py``) and route-preserving MBR (``l2l_step.py``).
+The tests use tiny CPU fakes and real signature shapes, and fail on an unpatched
+tree for each path.
 """
 
 from __future__ import annotations
