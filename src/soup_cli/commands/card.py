@@ -238,9 +238,8 @@ def build_model_card(
             "from peft import PeftModel",
             "from transformers import AutoModelForCausalLM, AutoTokenizer",
             "",
-            # json.dumps so a base_model containing a quote cannot produce a
-            # syntactically broken snippet (the value is inert docs, never run).
-            f"base = {json.dumps(_safe_md_cell(base) or 'BASE_MODEL')}",
+            # Use a Python literal so the snippet preserves the model identifier.
+            f"base = {ascii(base or 'BASE_MODEL')}",
             "model = AutoModelForCausalLM.from_pretrained(base)",
             'model = PeftModel.from_pretrained(model, "YOUR_REPO")',
             "tokenizer = AutoTokenizer.from_pretrained(base)",

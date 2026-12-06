@@ -10,8 +10,9 @@ from rich.console import Console
 from rich.markup import escape
 from rich.panel import Panel
 from rich.table import Table
+from rich.text import Text
 
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import for_terminal, terminal_text
 
 console = Console()
 
@@ -23,14 +24,20 @@ def _find_adapters(directory: Path, max_depth: int = 6) -> list[Path]:
 
     Limited to max_depth levels and 200 results to prevent runaway scans.
     """
+    from soup_cli.utils.mlx_reward_bundle import is_reward_bundle_directory
+
     adapters = []
-    for config_file in directory.rglob("adapter_config.json"):
-        try:
-            depth = len(config_file.relative_to(directory).parts)
-        except ValueError:
+    for parent, dirs, files in os.walk(directory, followlinks=False):
+        path = Path(parent)
+        if is_reward_bundle_directory(path):
+            dirs[:] = []
             continue
-        if depth <= max_depth:
-            adapters.append(config_file.parent)
+        depth = len(path.relative_to(directory).parts)
+        if depth >= max_depth:
+            dirs[:] = []
+            continue
+        if "adapter_config.json" in files:
+            adapters.append(path)
         if len(adapters) >= 200:
             break
     return sorted(adapters)
@@ -69,7 +76,7 @@ def list_adapters(
     """Scan a directory for LoRA adapters and list them."""
     dir_path = Path(directory).resolve()
     if not dir_path.exists():
-        console.print(f"[red]Directory not found: {directory}[/]")
+        console.print(terminal_text(f"Directory not found: {directory}", "red"))
         raise typer.Exit(1)
 
     adapters = _find_adapters(dir_path)
@@ -78,7 +85,7 @@ def list_adapters(
         console.print("[dim]No adapters found in this directory.[/]")
         return
 
-    table = Table(title=f"Adapters in {dir_path}")
+    table = Table(title=terminal_text(f"Adapters in {dir_path}", "table.title"))
     table.add_column("Path", style="bold")
     table.add_column("Base Model")
     table.add_column("LoRA r")
@@ -98,19 +105,15 @@ def list_adapters(
                 rel_path = adapter_path.relative_to(dir_path)
             except ValueError:
                 rel_path = adapter_path
-            # Every value but ``size`` comes from the adapter directory or
-            # its adapter_config.json, so each goes through for_terminal():
-            # Rich markup such as "[link=...]" is shown literally and
-            # control characters (ESC, C1) are dropped.
             table.add_row(
-                for_terminal(rel_path),
-                for_terminal(base),
-                for_terminal(lora_r),
-                for_terminal(peft_type),
+                terminal_text(rel_path),
+                terminal_text(base),
+                terminal_text(lora_r),
+                terminal_text(peft_type),
                 size,
             )
         except (json.JSONDecodeError, OSError):
-            table.add_row(for_terminal(adapter_path), "[red]error[/]", "-", "-", "-")
+            table.add_row(terminal_text(adapter_path), "[red]error[/]", "-", "-", "-")
 
     console.print(table)
     console.print(f"\n[dim]Found {len(adapters)} adapter(s).[/]")
@@ -121,15 +124,25 @@ def info(
     adapter: str = typer.Argument(..., help="Path to adapter directory"),
 ):
     """Show detailed metadata for a LoRA adapter."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     adapter_path = Path(adapter).resolve()
     config_file = adapter_path / "adapter_config.json"
 
     if not adapter_path.exists():
-        console.print(f"[red]Adapter not found: {adapter}[/]")
+        console.print(terminal_text(f"Adapter not found: {adapter}", "red"))
         raise typer.Exit(1)
 
     if not config_file.exists():
-        console.print(f"[red]No adapter_config.json in: {adapter}[/]")
+        console.print(terminal_text(f"No adapter_config.json in: {adapter}", "red"))
         raise typer.Exit(1)
 
     config = _read_adapter_config(adapter_path)
@@ -148,22 +161,19 @@ def info(
     else:
         modules_str = str(target_modules)
 
-    # Every value read from adapter_config.json goes through for_terminal()
-    # before it is embedded in Rich markup: a tag such as "[link=...]" is
-    # shown literally and control characters (ESC, C1) are dropped.
-    info_text = (
-        f"Base model: [bold]{for_terminal(base_model)}[/]\n"
-        f"PEFT type:  [bold]{for_terminal(peft_type)}[/]\n"
-        f"Task:       [bold]{for_terminal(task_type)}[/]\n"
-        f"LoRA rank:  [bold]{for_terminal(lora_r)}[/], "
-        f"alpha: [bold]{for_terminal(lora_alpha)}[/], "
-        f"dropout: [bold]{for_terminal(lora_dropout)}[/]\n"
-        f"Targets:    [bold]{for_terminal(modules_str)}[/]\n"
-        f"Size on disk: [bold]{size}[/]"
+    info_text = Text.assemble(
+        "Base model: ", terminal_text(base_model, "bold"),
+        "\nPEFT type:  ", terminal_text(peft_type, "bold"),
+        "\nTask:       ", terminal_text(task_type, "bold"),
+        "\nLoRA rank:  ", terminal_text(lora_r, "bold"),
+        ", alpha: ", terminal_text(lora_alpha, "bold"),
+        ", dropout: ", terminal_text(lora_dropout, "bold"),
+        "\nTargets:    ", terminal_text(modules_str, "bold"),
+        "\nSize on disk: ", (size, "bold"),
     )
 
     console.print(
-        Panel(info_text, title=f"Adapter Info -- {for_terminal(adapter_path.name)}")
+        Panel(info_text, title=terminal_text(f"Adapter Info -- {adapter_path.name}"))
     )
 
 
@@ -173,6 +183,16 @@ def compare(
     adapter2: str = typer.Argument(..., help="Path to second adapter"),
 ):
     """Compare two LoRA adapters side-by-side."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter1, adapter2):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     path1 = Path(adapter1).resolve()
     path2 = Path(adapter2).resolve()
 
@@ -249,6 +269,16 @@ def diff(
                                help="Write report to file (json/markdown only)"),
 ):
     """Per-layer ΔW Frobenius diff + effective-rank drift (v0.57.0)."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter_a, adapter_b):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.adapter_diff import (
         compute_adapter_diff,
         render_report_json,
@@ -405,6 +435,16 @@ def merge(
     ),
 ):
     """Merge LoRA adapters via linear / ties / dare / svd (v0.57.0, v0.60.0 license gate)."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in adapters:
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.adapter_merge import SUPPORTED_STRATEGIES, merge_adapters
     from soup_cli.utils.license_matrix import (
         check_license_compat,
@@ -460,7 +500,7 @@ def merge(
     try:
         ensure_distinct_paths([("adapter", path) for path in adapters], [("--output", output)])
     except ValueError as exc:
-        console.print(f"[red]Output path refused: {escape(str(exc))}[/]")
+        console.print(terminal_text(f"Output path refused: {exc}", "red"))
         raise typer.Exit(1) from exc
 
     # v0.71.2 #192 — backdoor-scan gate. Refuse to merge any input whose
@@ -807,6 +847,13 @@ def arithmetic(
                 f"{escape(str(exc))}[/]"
             )
             raise typer.Exit(1) from exc
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        try:
+            refuse_reward_artifact(path)
+        except ValueError as exc:
+            console.print(str(exc), markup=False)
+            raise typer.Exit(1) from exc
         mapping[name] = path
 
     # 2. Parse the expression against the declared names.
@@ -826,7 +873,7 @@ def arithmetic(
             [("--output", output)],
         )
     except ValueError as exc:
-        console.print(f"[red]Output path refused: {escape(str(exc))}[/]")
+        console.print(terminal_text(f"Output path refused: {exc}", "red"))
         raise typer.Exit(1) from exc
 
     from soup_cli.utils.adapter_diff import (
@@ -1023,6 +1070,16 @@ def blame(
     runner with a DataInf-style influence-function approximation. Pass
     ``--plan-only`` to inspect the plan without running the analysis.
     """
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter_dir,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.blame import (
         parse_budget,
         plan_blame,
@@ -1255,6 +1312,16 @@ def scan(
     backdoor pattern and ``adapters merge`` will refuse this adapter unless
     ``--allow-unscanned`` is passed.
     """
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.adapter_scan import render_report_text, scan_adapter
 
     fmt = output_format.lower()
@@ -2006,6 +2073,16 @@ def audit(
     cannot speak to are reported ``unknown``, never as agreeing -- a false
     clean bill is worse than no audit -- and ``unknown`` exits 0.
     """
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     import contextlib
     import json as _json
     import sys
@@ -2184,6 +2261,16 @@ def check_cmd(
     json_out: bool = typer.Option(False, "--json", help="Emit machine-readable JSON document"),
 ):
     """Audit whether an adapter is trained: Frobenius delta, zero B, inner keys (#1721)."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.adapter_check import (
         check_adapter,
         render_check_json,

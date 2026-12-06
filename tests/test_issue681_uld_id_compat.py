@@ -27,6 +27,9 @@ class _FakeTok:
         self.pad_token = "<pad>"
         self.eos_token = "<eos>"
 
+    def get_vocab(self):
+        return {str(i): i for i in range(self.vocab_size)}
+
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return list(self._encode_map.get(text, [1, 2, 3]))
 

@@ -1,0 +1,268 @@
+{
+  "cases": [
+    {
+      "mode": "build",
+      "os_file_cache": {
+        "bytes": 6488305,
+        "inputs": 7,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 313704448,
+      "process_wall_s": 3.274437667001621,
+      "repeat": 1,
+      "worker_wall_s": 3.103604790998361
+    },
+    {
+      "cache_open_s": 0.2670889590008301,
+      "cached_row_validation_s": 0.2716094579991477,
+      "dataset_loader_s": 0.018983124999067513,
+      "first_batch_materialization_s": 0.00037637499917764217,
+      "first_batch_sha256": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "first_update_loss": 5.738994598388672,
+      "first_update_s": 0.01487829200050328,
+      "mode": "cached",
+      "model_load_s": 0.00975345799815841,
+      "os_file_cache": {
+        "bytes": 17136950,
+        "inputs": 15,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 250429440,
+      "process_wall_s": 1.5954533330004779,
+      "repeat": 1,
+      "rss_at_first_batch_bytes": 250429440,
+      "split_counts": [
+        7168,
+        1024
+      ],
+      "startup_to_first_batch_s": 1.3756126249973022,
+      "worker_wall_s": 1.4004730839988042
+    },
+    {
+      "dataset_loader_s": 0.016557584000111092,
+      "first_batch_materialization_s": 0.001126666997151915,
+      "first_batch_sha256": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "first_update_loss": 5.738994598388672,
+      "first_update_s": 0.01317383300192887,
+      "mode": "raw",
+      "model_load_s": 0.007692541999858804,
+      "os_file_cache": {
+        "bytes": 6488303,
+        "inputs": 7,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 156483584,
+      "process_wall_s": 1.0480836249989807,
+      "repeat": 1,
+      "rss_at_first_batch_bytes": 148635648,
+      "split_counts": [
+        7168,
+        1024
+      ],
+      "startup_to_first_batch_s": 0.8722629169969878,
+      "worker_wall_s": 0.8909668749984121
+    },
+    {
+      "cache_open_s": 0.2350088750026771,
+      "cached_row_validation_s": 0.2725519160012482,
+      "dataset_loader_s": 0.019295583999337396,
+      "first_batch_materialization_s": 0.0003800410013354849,
+      "first_batch_sha256": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "first_update_loss": 5.738994598388672,
+      "first_update_s": 0.015276250000169966,
+      "mode": "cached",
+      "model_load_s": 0.008941166997828986,
+      "os_file_cache": {
+        "bytes": 17136950,
+        "inputs": 15,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 250183680,
+      "process_wall_s": 1.5471539169993775,
+      "repeat": 2,
+      "rss_at_first_batch_bytes": 250183680,
+      "split_counts": [
+        7168,
+        1024
+      ],
+      "startup_to_first_batch_s": 1.3497289160004584,
+      "worker_wall_s": 1.375440540999989
+    },
+    {
+      "dataset_loader_s": 0.017940457997610793,
+      "first_batch_materialization_s": 0.001256791001651436,
+      "first_batch_sha256": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "first_update_loss": 5.738994598388672,
+      "first_update_s": 0.0165831669983163,
+      "mode": "raw",
+      "model_load_s": 0.00855441699968651,
+      "os_file_cache": {
+        "bytes": 6488303,
+        "inputs": 7,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 156139520,
+      "process_wall_s": 1.158334042000206,
+      "repeat": 2,
+      "rss_at_first_batch_bytes": 148455424,
+      "split_counts": [
+        7168,
+        1024
+      ],
+      "startup_to_first_batch_s": 0.9654026660027739,
+      "worker_wall_s": 0.9888005829998292
+    },
+    {
+      "mode": "build",
+      "os_file_cache": {
+        "bytes": 6488305,
+        "inputs": 7,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 296632320,
+      "process_wall_s": 3.54981987499923,
+      "repeat": 2,
+      "worker_wall_s": 3.370811832999607
+    },
+    {
+      "dataset_loader_s": 0.0196916670029168,
+      "first_batch_materialization_s": 0.002695625000342261,
+      "first_batch_sha256": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "first_update_loss": 5.738994598388672,
+      "first_update_s": 0.036940292000508634,
+      "mode": "raw",
+      "model_load_s": 0.011226416998397326,
+      "os_file_cache": {
+        "bytes": 6488303,
+        "inputs": 7,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 150798336,
+      "process_wall_s": 2.270220334001351,
+      "repeat": 3,
+      "rss_at_first_batch_bytes": 141492224,
+      "split_counts": [
+        7168,
+        1024
+      ],
+      "startup_to_first_batch_s": 2.024386332999711,
+      "worker_wall_s": 2.070044707998022
+    },
+    {
+      "mode": "build",
+      "os_file_cache": {
+        "bytes": 6488305,
+        "inputs": 7,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 302055424,
+      "process_wall_s": 4.262435458000255,
+      "repeat": 3,
+      "worker_wall_s": 4.080299707999075
+    },
+    {
+      "cache_open_s": 0.2529644999995071,
+      "cached_row_validation_s": 0.27842074900036096,
+      "dataset_loader_s": 0.02345820800110232,
+      "first_batch_materialization_s": 0.00040795800305204466,
+      "first_batch_sha256": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "first_update_loss": 5.738994598388672,
+      "first_update_s": 0.019572833996789996,
+      "mode": "cached",
+      "model_load_s": 0.014903417002642527,
+      "os_file_cache": {
+        "bytes": 17136950,
+        "inputs": 15,
+        "state": "warm by full sequential pre-read"
+      },
+      "peak_rss_bytes": 238043136,
+      "process_wall_s": 1.7514556669993908,
+      "repeat": 3,
+      "rss_at_first_batch_bytes": 238043136,
+      "split_counts": [
+        7168,
+        1024
+      ],
+      "startup_to_first_batch_s": 1.5014100000007602,
+      "worker_wall_s": 1.5315670839991071
+    }
+  ],
+  "fixture": {
+    "batch_sha256": {
+      "cached": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693",
+      "raw": "be07c54c3194bde1b9995b92c11d6510cea09b4bd06240e026fb518718672693"
+    },
+    "batch_size": 4,
+    "first_batch_arrow_indices": [
+      2512,
+      2513,
+      2514,
+      2515
+    ],
+    "first_batch_shape": [
+      4,
+      128
+    ],
+    "max_length": 128,
+    "model_files": {
+      "chat_template.jinja": "8c6f02eb7294fa9e6695b1d692b99882fd5dd63e8ff921258538eda20df50934",
+      "config.json": "b696d68ae6def6b474254c6c84b5ce7b6ae24a56d044a7123ef7b3c937dddaab",
+      "model.safetensors": "578253fbc3ffcbffd9a6702c30de7f71ea3b17bd8154f7c2d2ed0a5c64d8ca19",
+      "tokenizer.json": "5a7a5a7778318c22a00d4a3f3d9378f934417874484c49663549cec967b375d2",
+      "tokenizer_config.json": "0968a40f46f998c34a6aae6d006393fc6d86d912e00d4b04aeadabefd143f544"
+    },
+    "raw_sha256": "e4d8909e5f2b9650aef35aff20885e36fc3aa45da9bc627dbf62feb0c58c7f78",
+    "rows": 8192,
+    "seed": 42,
+    "split_counts": [
+      7168,
+      1024
+    ],
+    "supervised_targets": 198
+  },
+  "hardware": [
+    "Apple M4",
+    "Mac16,1",
+    "17179869184"
+  ],
+  "macos": "26.7.3",
+  "median": {
+    "build": {
+      "peak_rss_bytes": 302055424,
+      "process_wall_s": 3.54981987499923
+    },
+    "cached": {
+      "cache_open_s": 0.2529644999995071,
+      "cached_row_validation_s": 0.2725519160012482,
+      "dataset_loader_s": 0.019295583999337396,
+      "first_batch_materialization_s": 0.0003800410013354849,
+      "first_update_s": 0.015276250000169966,
+      "model_load_s": 0.00975345799815841,
+      "peak_rss_bytes": 250183680,
+      "process_wall_s": 1.5954533330004779,
+      "rss_at_first_batch_bytes": 250183680,
+      "startup_to_first_batch_s": 1.3756126249973022
+    },
+    "raw": {
+      "dataset_loader_s": 0.017940457997610793,
+      "first_batch_materialization_s": 0.001256791001651436,
+      "first_update_s": 0.0165831669983163,
+      "model_load_s": 0.00855441699968651,
+      "peak_rss_bytes": 156139520,
+      "process_wall_s": 1.158334042000206,
+      "rss_at_first_batch_bytes": 148455424,
+      "startup_to_first_batch_s": 0.9654026660027739
+    }
+  },
+  "python": "3.12.12",
+  "source": "0ad5299503c001f9554d25a14fd000d809bad477",
+  "versions": {
+    "datasets": "5.1.0",
+    "mlx": "0.32.4",
+    "mlx-lm": "0.32.2",
+    "numpy": "2.5.5",
+    "pyarrow": "26.0.1",
+    "tokenizers": "0.23.3",
+    "transformers": "5.19.0"
+  }
+}

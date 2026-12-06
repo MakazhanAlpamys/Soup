@@ -168,6 +168,10 @@ class MalformedSuiteError(ValueError):
     """Invalid YAML syntax, root shape or top-level key that must abort training setup."""
 
 
+class JudgeJSONLError(ValueError):
+    """Judge prompts JSONL could not be parsed (coordinates included)."""
+
+
 def _require_gate_tasks(suite: EvalSuite) -> None:
     if not suite.tasks:
         raise ValueError(
@@ -608,6 +612,36 @@ def resolve_baseline(
     return scores
 
 
+def lost_baseline_coverage(
+    scores: Mapping[str, float],
+    *,
+    required: set[str],
+    reference: Mapping[str, float],
+    output: str,
+) -> list[str]:
+    """Tasks whose baseline coverage this write would drop (#2951).
+
+    ``reference`` is the map the run compared against (a ``--baseline`` file or
+    ``registry://`` entry), and ``output`` is the file about to be replaced. A
+    task the suite still runs that either source already covers, but this run
+    could not score, must not disappear from the baseline: the next run would
+    have nothing to compare it with, so a regression there would pass.
+
+    The output path is read with the same rules as ``--baseline``; an absent or
+    unreadable file counts as no prior coverage, so a corrupt baseline can still
+    be replaced.
+    """
+    if not scores:
+        return []
+    prior = {name for name in reference if name in required}
+    try:
+        previous = resolve_baseline(output, warn=lambda _message: None)
+    except (FileNotFoundError, ValueError, OSError):
+        previous = {}
+    prior.update(name for name in previous if name in required)
+    return sorted(prior - set(scores))
+
+
 def _parse_judge_url(judge_model: str) -> tuple[str, str, Optional[str]]:
     """Split a ``judge_model`` URL into ``(provider, model, api_base)``.
 
@@ -699,15 +733,23 @@ def _run_judge_task(
 
     validated_rows: list[tuple[str, str]] = []
     with prompts_path.open("r", encoding="utf-8") as fh:
-        for line_number, line in enumerate(fh, start=1):
-            line = line.strip()
-            if not line:
+        for line_number, raw_line in enumerate(fh, start=1):
+            row_text = raw_line.rstrip("\r\n")
+            stripped = row_text.strip()
+            if not stripped:
                 continue
             try:
-                row = json.loads(line)
+                # Keep the base behavior of parsing surrounding whitespace
+                # (including NBSP and other unicode blanks) away, but feed the
+                # decoder the content padded back to the same width with ASCII
+                # spaces so its column coordinates match the physical row.
+                leading = len(row_text) - len(row_text.lstrip())
+                trailing = len(row_text) - len(stripped) - leading
+                row = json.loads(" " * leading + stripped + " " * trailing)
             except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"invalid JSONL in {task.prompts}: {exc}"
+                raise JudgeJSONLError(
+                    f"judge task {task.name!r} file {task.prompts!r} "
+                    f"line {line_number} column {exc.colno}: {exc.msg}"
                 ) from exc
             if not isinstance(row, dict):
                 raise ValueError(
@@ -774,10 +816,16 @@ def _run_benchmark_task(
         )
     from soup_cli.eval.forgetting import ForgettingDetector
 
-    score = ForgettingDetector(
+    detector = ForgettingDetector(
         generate_fn=generate_fn,
         benchmark=task.benchmark,
-    ).run_baseline()
+    )
+    score = detector.run_baseline()
+    if detector.failed_generations == len(detector.benchmark):
+        raise ValueError(
+            f"Task {task.name!r} has no successful generations for benchmark "
+            f"{task.benchmark!r} ({detector.failed_generations} failed)"
+        )
     return max(0.0, min(1.0, float(score)))
 
 
@@ -870,6 +918,9 @@ def run_gate(
                 # Pydantic Literal already restricts task.type, so this is a
                 # belt-and-braces fallthrough.
                 raise ValueError(f"unknown task type: {task.type}")
+        except JudgeJSONLError as exc:
+            score = None
+            error = f"invalid JSONL: {exc}"
         except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
             score = None
             error = str(exc)

@@ -96,6 +96,13 @@ environment also needs the PyTorch/TRL Transformers backend: both extras now sha
 dataset still needs `datasets` because that data source owns the dependency; the
 local file path below does not.
 
+The optional `[mlx-vision]` extra pins `mlx-vlm==0.7.12` with `mlx>=0.32.4` and carries
+MLX-VLM's full declared dependency set (`datasets`, `opencv-python`, `fastapi`, `uvicorn`,
+`mlx-audio`, `cryptography`, and its remaining runtime peers) separately from `[mlx]` so
+text-only installs keep their existing floors and footprint. Native MLX vision training has
+not landed yet: `backend: mlx` with `task: sft` and `modality: vision` is refused at config
+load and in trainer routing. Use `backend: transformers` for image training today.
+
 `detect_device()` and `get_gpu_info()` recognise Apple Silicon when
 `backend: mlx` is set, preserving `training.quantization: 4bit` for
 `mlx-community` pre-quantized checkpoints instead of silently downgrading to
@@ -128,6 +135,14 @@ optimizer updates; a triggering report stops further updates and saves the last
 adapter with the actual completed work and termination reason in
 `adapter_config.json`. Recovery and watchdogs on preference tasks remain refused.
 
+Explicit `training.lora.target_modules` names must all match the native model.
+MLX SFT, native preference trainers and GRPO refuse an unmatched name before
+adapter conversion or any optimizer update and list every missing target. Correct
+or remove those names; training no longer silently uses only the matching subset.
+Valid targets and the existing supported conversion types are unchanged. Implicit
+requests (`auto`, `[auto]`, an empty string or an empty list) keep the existing
+default Q/V matching behavior.
+
 For unquantized Llama text SFT, `training.lora.r: 0` selects
 [dense full fine-tuning](training.md#dense-llama-training-on-mlx), including bottom-layer
 freezing and standalone model checkpoints. Trainable weights and AdamW moments use
@@ -153,7 +168,11 @@ training:
     alpha: 32
 ```
 
-MLX backend supports SFT, DPO, ORPO, SimPO, KTO and GRPO. `task: preference`
+MLX backend supports SFT, DPO, ORPO, SimPO, KTO, GRPO,
+[dense BERT embedding fine-tuning](training.md#native-mlx-embedding-fine-tuning) and
+[scalar reward-model training](training.md#native-mlx-reward-model-training).
+The embedding path needs `quantization: none` and `rewind_log: false`. Its
+batching, evaluation and artifact contract are documented separately. `task: preference`
 with `training.preference_loss: dpo`, `orpo` or `simpo` selects the corresponding
 native MLX trainer, with the same load-time restrictions and doctor support
 report as the explicit native task. The configured task remains `preference`;
@@ -171,8 +190,9 @@ and final `soup_run.json`; see [Recorded base identity](#recorded-base-identity)
 An imported non-HF provider keeps its existing loading behavior, records no Hub
 revision and prints an explanatory line for a remote base. Local directories
 keep the ordinary unknown-identity message; cache paths keep their unverified-hint
-message. This does not bind MLX sweeps or
-independent inference, chat, serve, merge and export consumers.
+message. Single-process native MLX `soup sweep` uses the same identity rules per
+arm. Independent inference, chat, serve, merge and export consumers resolve their
+own bases.
 
 Native MLX LoRA adapters record an existing local base directory as its absolute,
 real path in `adapter_config.json`, including when training uses a relative path
@@ -204,7 +224,7 @@ dense text models plus optional ordinary native LoRA; native batch inference's
 [native MLX HTTP serving](serving-and-export.md#native-mlx-http-serving) for the
 three routes, streaming, admission limits and supported request controls.
 
-`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO and GRPO ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
+`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
 
 #### Vocabulary Expansion on MLX
 
@@ -229,9 +249,14 @@ embedding matrix in-place:
   $\Delta V \times D \times \text{sizeof(dtype)}$ bytes for tied embeddings (doubled for untied models).
   For example, adding 100 tokens to a 4096-dim bf16 model takes only 800 KB of parameters.
 - **Artifacts:** Checkpoints save adapter weights in standard `adapters.safetensors` (cleaned
-  of new vocabulary weights) alongside `added_tokens.safetensors` and `added_tokens_info.json`.
-  Downstream inference (`soup infer`, `soup chat`) and merge (`soup merge`) currently refuse
-  expanded vocabulary MLX checkpoints until consumer loading is unified ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
+  of new vocabulary weights) alongside `added_tokens.safetensors`, `added_tokens_info.json`
+  and tokenizer files. `soup chat --backend mlx`, `soup infer --backend mlx` (text), and
+  `soup merge --backend mlx` can read those files for dense tied and untied Llama bases
+  trained with ordinary linear LoRA. Keep the complete adapter directory. The merged model
+  contains the enlarged embeddings and tokenizer and reloads independently of the adapter.
+  Expanded adapters remain unsupported in serve, export and evaluation.
+  Quantized bases, DoRA and adaptation of the vocabulary modules themselves are outside this
+  loading path ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
 
 #### DPO on MLX
 
@@ -680,6 +705,23 @@ The loader does not auto-detect bare `{"prompt", "answer"}` rows; use `messages`
   trainable once the adapter is attached is refused before the first update.
   `quantization: 4bit` is Soup's default and, on MLX, only names a pre-quantized
   base, so a dense base trains with it too.
+
+#### Embedding on MLX
+
+The [native embedding trainer](training.md#native-mlx-embedding-fine-tuning) uses
+ordinary Q/V LoRA on a dense BERT-compatible text encoder and saves a native
+embedding adapter. It supports `training.eval_steps` for row-weighted validation.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
+
+#### reward_model on MLX
+
+`task: reward_model` trains ordinary LoRA and a scalar reward head on a dense
+Llama-compatible text base. See [MLX reward models](training.md#native-mlx-reward-model-training) for
+raw preference pairs, validation, the scoring bundle and the Python scoring API.
+MLX reward_model refuses `training.eval_steps` because it validates per epoch.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
 
 #### DoRA on MLX
 
@@ -1368,6 +1410,25 @@ Every arm builds the trainer `soup train` builds for the config's `task` and
 `backend`, so an arm on a `task: distill` config distills, and an arm on
 `backend: mlx` uses the MLX wrapper.
 
+Use only one spelling per parameter in `--param` or a standalone sweep file.
+For example, supplying both `lr` and `training.lr` is refused before the grid
+is shown or training starts. Use either spelling on its own.
+
+The summary ranks the arms by their last validation loss when every ranked arm
+recorded one (`data.val_split` above 0, the default 0.1). It ranks by final training
+loss, as before, in two cases. One is when any ranked arm has no validation loss, or its
+last one is not a finite number. The other is when the sweep changes a `data.` setting
+such as `data.val_split` or `data.max_length`, because then each arm measures
+validation loss on different rows.
+The `data.replay` settings are the exception: replay rows go into the training split
+only, so every arm keeps the same validation rows and the ranking stays on validation
+loss.
+Failed arms and arms with no finite training loss are listed last and never ranked, as
+before. A line under the table names the metric it ranked by, and the `Best run` line
+names the table's first row. The training loss keeps falling while a run memorizes its
+data, so on training loss the arm with the most epochs tends to rank first.
+`--early-stop` still compares final training losses.
+
 
 ## Model Comparison
 
@@ -1475,6 +1536,9 @@ report receipts literally, preserving emoji aliases and backslashes. Terminal co
 and bidi marks are removed from the display only; measurement inputs and JSON reports
 keep their original values.
 Backend parsing and its diagnostic messages retain their existing behavior.
+
+If an HTTP client fails to provide status metadata, Soup can still recognize explicit
+HTTP 401 or 403 wording in the error message and show an authentication or permissions hint.
 
 Soup shows friendly error messages by default (2-3 lines with a fix suggestion). For full tracebacks:
 
@@ -1697,6 +1761,14 @@ commits if the Hub moves during a sweep; each arm's `runs` row shows which one i
 used. Each completed arm writes `soup_run.json` beside its final artifact, so a
 copied adapter retains the commit for `soup merge` and `soup export`. A sweep arm's
 training-data hash stays unknown in both its row and file.
+
+Single-process native MLX sweep arms also bind one commit per arm when the
+imported MLX-LM loader uses Hugging Face Hub. The commit covers the first RoPE
+config read and native model, weights and tokenizer loads. The configured base ID
+stays the same in the run row and `soup_run.json`. Local, cached and unknown
+identities follow the native training behavior above. If a download of a resolved
+commit fails, the arm fails with the download error. Retry when that snapshot is
+available.
 
 For a multi-process Hugging Face Transformers `soup train` launch, global rank zero
 resolves the base once and broadcasts its nullable result before trainer setup.
@@ -1965,7 +2037,12 @@ soup why run_2026_abc    # specific run id (or prefix)
 
 Detects: NaN/Inf loss, plateau (≥30 steps with <0.5% change), divergence
 (loss > 3× initial), persistent high gradient norm, learning rate outside the
-typical `[1e-6, 5e-3]` band. Pure rule-based — no model calls.
+typical `[1e-6, 5e-3]` band, and a validation loss that ended at least 5% above
+its lowest value when the lowest came at an earlier evaluation (`val_loss_rose`).
+That finding names the epoch with the lowest validation loss, the minutes the run
+spent after it, and the `training.epochs` value to try next. It does not change the
+run: the saved adapter is still the one from the end of training. Pure rule-based —
+no model calls.
 
 ### `soup tui`
 

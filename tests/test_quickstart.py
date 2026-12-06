@@ -1,13 +1,18 @@
 """Tests for soup quickstart command."""
 
 import json
+import os
+import shlex
+from pathlib import Path
 
 import pytest
 import yaml
+from rich.console import Console
 from typer.testing import CliRunner
 
 from soup_cli.cli import app
-from soup_cli.commands.quickstart import DEMO_CONFIG, DEMO_DATA
+from soup_cli.commands.quickstart import DEMO_CONFIG, DEMO_DATA, _dry_run_train_hint
+from tests.conftest import strip_ansi
 
 runner = CliRunner()
 
@@ -127,3 +132,118 @@ def test_quickstart_yes_dry_run(tmp_path, monkeypatch):
     assert "Dry run" in result.output
     assert (tmp_path / "quickstart_data.jsonl").exists()
     assert (tmp_path / "quickstart_soup.yaml").exists()
+
+
+def test_quickstart_dry_run_hint_quotes_path_with_spaces(tmp_path, monkeypatch):
+    """To train hint keeps a spaced config path as one runnable argument."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "soup_cli.commands.quickstart._pick_quickstart_model",
+        lambda: ("test/model", None),
+    )
+    monkeypatch.setattr("soup_cli.commands.quickstart.console", Console(width=40, height=100))
+
+    result = runner.invoke(app, ["quickstart", "--dry-run", "--output", "demo run"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    expected = Path(os.path.realpath(tmp_path / "demo run")) / "quickstart_soup.yaml"
+    assert expected.is_file()
+    lines = strip_ansi(result.output).splitlines()
+    hint = next(line.removeprefix("To train: ") for line in lines if line.startswith("To train: "))
+    assert hint == f'soup train --config "{expected.as_posix()}"'
+    tokens = shlex.split(hint)
+    assert tokens == ["soup", "train", "--config", expected.as_posix()]
+
+    train_result = runner.invoke(app, [*tokens[1:], "--dry-run"])
+    assert train_result.exit_code == 0, (train_result.output, repr(train_result.exception))
+    assert "Config valid" in strip_ansi(train_result.output)
+
+
+def test_quickstart_dry_run_hint_keeps_markup_and_metacharacters_quoted(tmp_path, monkeypatch):
+    """Rich markup and shell metacharacters safe in double quotes stay literal and quoted."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "soup_cli.commands.quickstart._pick_quickstart_model",
+        lambda: ("test/model", None),
+    )
+    monkeypatch.setattr("soup_cli.commands.quickstart.console", Console(width=500, height=100))
+
+    result = runner.invoke(app, ["quickstart", "--dry-run", "--output", "demo [green]&"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    expected = Path(os.path.realpath(tmp_path / "demo [green]&")) / "quickstart_soup.yaml"
+    assert expected.is_file()
+    lines = strip_ansi(result.output).splitlines()
+    hint = next(line.removeprefix("To train: ") for line in lines if line.startswith("To train: "))
+    assert hint == f'soup train --config "{expected.as_posix()}"'
+    assert shlex.split(hint) == ["soup", "train", "--config", expected.as_posix()]
+
+
+def test_quickstart_dry_run_hint_uses_prose_for_shell_specific_path(tmp_path, monkeypatch):
+    """Paths with characters active inside double quotes fall back to prose instructions."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "soup_cli.commands.quickstart._pick_quickstart_model",
+        lambda: ("test/model", None),
+    )
+    monkeypatch.setattr("soup_cli.commands.quickstart.console", Console(width=500, height=100))
+
+    result = runner.invoke(app, ["quickstart", "--dry-run", "--output", "demo %done%"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    expected = Path(os.path.realpath(tmp_path / "demo %done%")) / "quickstart_soup.yaml"
+    assert expected.is_file()
+    lines = strip_ansi(result.output).splitlines()
+    assert f"Created: {expected}" in lines
+    assert (
+        "To train: pass the config path above as --config to soup train. Quote it for your shell."
+        in lines
+    )
+    assert not any(line.startswith("To train: soup train --config") for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("config_path", "windows_separators", "expected"),
+    [
+        (
+            r"C:\Users\me\demo\quickstart_soup.yaml",
+            True,
+            "To train: soup train --config C:/Users/me/demo/quickstart_soup.yaml",
+        ),
+        (
+            r"C:\Users\me\demo run\quickstart_soup.yaml",
+            True,
+            'To train: soup train --config "C:/Users/me/demo run/quickstart_soup.yaml"',
+        ),
+        (
+            r"C:\Users\me\demo %TMP%\quickstart_soup.yaml",
+            True,
+            "To train: pass the config path above as --config to soup train. "
+            "Quote it for your shell.",
+        ),
+        (
+            r"/tmp/demo\run/quickstart_soup.yaml",
+            False,
+            "To train: pass the config path above as --config to soup train. "
+            "Quote it for your shell.",
+        ),
+        (
+            "/tmp/demo/quickstart_soup.yaml",
+            False,
+            "To train: soup train --config /tmp/demo/quickstart_soup.yaml",
+        ),
+    ],
+    ids=[
+        "windows-plain",
+        "windows-spaces",
+        "windows-percent-prose",
+        "posix-backslash-prose",
+        "posix-plain",
+    ],
+)
+def test_dry_run_train_hint_windows_and_posix_quoting(
+    config_path, windows_separators, expected
+):
+    """Windows paths switch separators to / and double-quote spaces; unsafe chars fall back."""
+    rendered = _dry_run_train_hint(config_path, windows_separators=windows_separators)
+    assert rendered.plain == expected

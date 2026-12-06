@@ -426,6 +426,9 @@ class _FakeTok:
         self.vocab_size = vocab_size
         self._table = table or {}
 
+    def get_vocab(self):
+        return {str(i): i for i in range(self.vocab_size)}
+
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if text in self._table:
             return list(self._table[text])
@@ -489,36 +492,11 @@ class TestCountAcceptedAndRate:
         with pytest.raises(ValueError, match="non-negative"):
             acceptance_rate(-1, 3)
 
-    def test_count_accepted_spans_uses_max_align_chars_cap(self, monkeypatch):
-        """regression: count_accepted_spans respects the _MAX_ALIGN_CHARS cap."""
-        import difflib
-
-        from soup_cli.utils import uld
+    def test_long_proposal_stops_at_the_first_disagreement(self):
         from soup_cli.utils.draft import count_accepted_spans
 
-        monkeypatch.setattr(uld, "_MAX_ALIGN_CHARS", 10)
-
-        captured: list[tuple[str, str]] = []
-        real_matcher = difflib.SequenceMatcher
-
-        def _spy_matcher(isjunk, a, b, autojunk=False):
-            captured.append((a, b))
-            return real_matcher(isjunk, a, b, autojunk=autojunk)
-
-        monkeypatch.setattr(difflib, "SequenceMatcher", _spy_matcher)
-
-        # 16-character non-matching strings: d_text != t_text triggers SequenceMatcher.
-        draft_pieces = ["abcdef", "ghijkl", "mnop"]
-        target_pieces = ["_bcdef", "ghijkl", "mnop"]
-
-        count_accepted_spans(draft_pieces, target_pieces)
-
-        assert len(captured) == 1
-        a_str, b_str = captured[0]
-        assert a_str == "abcdefghij"
-        assert b_str == "_bcdefghij"
-        assert len(a_str) == 10
-        assert len(b_str) == 10
+        target = ["a" * 9000, "b", "a" * 9000]
+        assert count_accepted_spans(["a" * 9000, "x", "a" * 9000], target) == 1
 
 
 class TestClassify:
@@ -602,13 +580,11 @@ class TestSameTokenizer:
     def test_broken_tokenizer_encode_is_false_not_raise(self):
         from soup_cli.utils.draft import same_tokenizer
 
-        class _Broken:
-            vocab_size = 32000
-
+        class _Broken(_FakeTok):
             def encode(self, text, add_special_tokens=False):
                 raise RuntimeError("boom")
 
-        assert same_tokenizer(_FakeTok(32000), _Broken()) is False
+        assert same_tokenizer(_FakeTok(32000), _Broken(32000)) is False
 
 
 class TestReport:
@@ -907,7 +883,7 @@ class _CrossTokenizerMock:
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         return list(self._encode_map.get(text, [0]))
 
-    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+    def decode(self, token_ids: Sequence[int], **kwargs) -> str:
         return "".join(self._decode_map.get(int(tid), "") for tid in token_ids)
 
     def __call__(self, text: str, return_tensors: str | None = None, **kwargs):
@@ -1089,9 +1065,7 @@ class TestMeasureAcceptance:
         assert total == 3
         assert accepted == 3
 
-    def test_cross_tokenizer_unextendable_prompt_scores_zero_zero(self):
-        """When draft tokenizer produces no continuation beyond draft_prompt_len,
-        measure_acceptance skips counting and returns exactly (0, 0)."""
+    def test_unalignable_draft_still_counts_all_generated_target_ids(self):
         from soup_cli.utils.draft import measure_acceptance
 
         target_tok = _CrossTokenizerMock(
@@ -1116,7 +1090,7 @@ class TestMeasureAcceptance:
             max_new_tokens=8,
             draft_tokenizer=draft_tok,
         )
-        assert (accepted, total) == (0, 0)
+        assert (accepted, total) == (0, 3)
 
     def test_cross_tokenizer_extendable_prompt_measures_acceptance(self):
         """When draft tokenizer produces tokens beyond draft_prompt_len,
@@ -1845,7 +1819,7 @@ class TestDraftMeasureCli:
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
         monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 20.0)
 
         prompts = self._prompts(in_tmp_cwd)
@@ -1866,7 +1840,7 @@ class TestDraftMeasureCli:
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (40, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (40, 100))
         monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 20.0)
 
         prompts = self._prompts(in_tmp_cwd)
@@ -1888,7 +1862,7 @@ class TestDraftMeasureCli:
         (_, _), (draft_model, draft_tok) = self._patch_load(
             monkeypatch, compatible=False
         )
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (60, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (60, 100))
 
         captured_kwargs: list[dict] = []
 
@@ -1923,7 +1897,7 @@ class TestDraftMeasureCli:
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch, compatible=False)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (60, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (60, 100))
 
         def _boom(model, tok, prompts, *, assistant_model=None, **kw):
             if assistant_model is not None:
@@ -2011,7 +1985,7 @@ class TestDraftMeasureCli:
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
         monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 20.0)
         prompts = self._prompts(in_tmp_cwd)
         result = runner.invoke(
@@ -2029,7 +2003,7 @@ class TestDraftMeasureCli:
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
         monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 0.0)
         prompts = self._prompts(in_tmp_cwd)
         result = runner.invoke(
@@ -2052,7 +2026,7 @@ class TestDraftMeasureCli:
         from soup_cli.commands.draft import app
 
         self._patch_load(monkeypatch)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (0, 0))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (0, 0))
         monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 5.0)
 
         prompts = self._prompts(in_tmp_cwd)
@@ -2118,7 +2092,7 @@ class TestDraftMeasureVocabGate:
         # Everything past the gate is patched out, so the only thing that can make
         # this test pass is the gate itself refusing before the load.
         monkeypatch.setattr(draft_cmd, "_load_pair_member", _fake_load)
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
         monkeypatch.setattr(draft_cmd, "measure_throughput", lambda *a, **k: 20.0)
 
         prompts = self._prompts(in_tmp_cwd)
@@ -2147,7 +2121,7 @@ class TestDraftMeasureVocabGate:
             "_load_pair_member",
             lambda model_id, **kw: (object(), _FakeTok(49152), "cpu"),
         )
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
 
         def _throughput(model, tok, prompts, *, assistant_model=None,
                         num_assistant_tokens=5, max_new_tokens=64):
@@ -2195,7 +2169,7 @@ class TestDraftMeasureVocabGate:
             "_load_pair_member",
             lambda model_id, **kw: (object(), _FakeTok(49152), "cpu"),
         )
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
         monkeypatch.setattr(draft_cmd, "measure_throughput", throughput)
         prompts = self._prompts(in_tmp_cwd)
         return runner.invoke(
@@ -2353,7 +2327,7 @@ class TestDraftMeasureVocabGate:
             "_load_pair_member",
             lambda model_id, **kw: (object(), _FakeTok(49152), "cpu"),
         )
-        monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: (75, 100))
+        monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: (75, 100))
 
         def _crash(model, tok, prompts, *, assistant_model=None, **kw):
             if assistant_model is not None:

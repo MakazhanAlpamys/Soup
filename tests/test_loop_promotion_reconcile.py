@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -491,3 +492,33 @@ class TestTheServerServesAVersionLoopYamlDoesNotName:
 
         assert result.exit_code == 0, (result.output, repr(result.exception))
         assert "unfinished promotion" in _plain(result.output)
+
+
+def test_reconcile_reads_the_latest_iteration_line_back(cwd):
+    """The loop DOES read iteration lines back at startup (docs/loop-formats.md:319).
+
+    A missing ``schema_version`` on a conversation line is version 0 and a
+    missing one on a feedback line is the current version; both are already
+    pinned in ``test_loop_feedback_datasets.py``. This pins the third code
+    side: reconciliation reads an iteration line, and the latest one wins.
+    """
+    logs = cwd / ".soup-loops"
+    logs.mkdir()
+    log = LoopLog(str(logs))
+    path = Path(log.path("iteration"))
+    path.write_text(
+        "".join(
+            json.dumps(line) + "\n"
+            for line in (
+                {"iteration_id": "i-1", "outcome": "canary", "schema_version": 1},
+                {"iteration_id": "i-1", "outcome": "promoted", "schema_version": 1},
+                {"iteration_id": "i-2", "outcome": "canary", "schema_version": 1},
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    assert reconcile._latest_iteration_line(log, "i-1")["outcome"] == "promoted"
+    assert reconcile._latest_iteration_line(log, "i-2")["outcome"] == "canary"
+    assert reconcile._latest_iteration_line(log, "missing") is None
+    assert reconcile._latest_iteration_line(log, None) is None

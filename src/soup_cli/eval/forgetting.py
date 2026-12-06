@@ -45,6 +45,18 @@ _CUE_RE = re.compile(
 )
 # Parenthesised choice marker: "(B)" or "B)".
 _PAREN_RE = re.compile(r"(?<![A-Za-z0-9])\(?([A-Ja-j])\)(?![A-Za-z0-9])")
+# Letter-first commitment: "A is the correct answer.", "(B) is correct", "So C is right". The cue
+# regex above only reads the cue-first order ("the answer is A"), and the leading-letter rule
+# below only reads it at the very start of the output. Upper-case only, and the letter must be
+# followed directly by "is (the) correct/right", so prose ("A dog is ...") cannot match. The
+# phrase must open a statement (start of the output or line, after sentence punctuation, or after
+# so / thus / hence / therefore) and not be a question or a condition, so "if B is right, ...",
+# "I doubt that C is right" and "So B is correct if ..." commit to nothing.
+_LETTER_FIRST_CUE_RE = re.compile(
+    r"(?:^|[.!?:;\n]|\b(?:[Ss]o|[Tt]hus|[Hh]ence|[Tt]herefore)\b,?)[ \t]*"
+    r"\(?([A-J])\)?\s+is\s+(?:the\s+)?(?:correct|right)\b"
+    r"(?!(?:[ \t]+(?:answer|option|choice|one))?(?:[ \t]*\?|[ \t]+(?:only|if|unless)\b))"
+)
 # A lone uppercase letter wrapped in markdown emphasis, quotes or square
 # brackets: "**B**", "__B__", "*B*", "_B_", "`B`", "\"B\"", "'B'", "[B]".
 # Deliberate markup of a single letter is an explicit commitment like "(B)",
@@ -55,12 +67,12 @@ _WRAPPED_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\*{1,2}|_{1,2}|[`\"'\[])\s*([A-J])\s*"
     r"(?:\*{1,2}|_{1,2}|[`\"'\]])(?![A-Za-z0-9])"
 )
-# Standalone uppercase letter LEADING the output, followed by a line break
+# Standalone uppercase letter LEADING the output (after any whitespace), followed by a line break
 # or " is" / " -" — the model led with its answer then explained itself
 # ("B is the correct answer.", "B\n\nBecause ..."). Restricted to the start
 # so a stray "B is" mid-prose cannot claim the slot, and kept uppercase so
 # the article "a" still cannot. (#1442)
-_LEADING_RE = re.compile(r"^([A-J])(?=\r?\n| is\b| -)")
+_LEADING_RE = re.compile(r"^\s*([A-J])(?=\r?\n| is\b| -)")
 # LaTeX ``\boxed{C}`` — how a reasoning-tuned model states its final answer.
 # Read through ``utils.final_answer``'s shared scan instead of a local regex: the
 # box counts as an OPTION LETTER when the scan's normalised content is a single
@@ -129,6 +141,11 @@ def extract_mcq_letter(output: str) -> Optional[str]:
     ("(A) x (B) y. Answer: \\boxed{A}") chose A. Ranking the boxed FORM above
     the others would get the first of those backwards.
 
+    A letter-first statement ("A is the correct answer.") counts as a cue. An output whose only
+    markers are the option list itself, in order from (A), with no box, cue or wrapped letter, is
+    an echo of the question: its markers are ignored, so it returns ``None`` unless a bare letter
+    follows.
+
     Only if none of the four appears (the wrapped-letter form counts as an
     explicit commitment too — ``**B**``/``[B]``/``"B"`` and friends, #1442)
     does the bare tier apply: a standalone uppercase letter leading the
@@ -146,12 +163,25 @@ def extract_mcq_letter(output: str) -> Optional[str]:
         return None
     output = output[:_MAX_SCORE_OUTPUT]
     latest: Optional[Tuple[int, str]] = None
+    committed = False
     for box in iter_boxed_answers(output):
         letter = box.answer.upper()
         if len(letter) == 1 and letter in _MCQ_OPTIONS and (latest is None or box.end > latest[0]):
             latest = (box.end, letter)
-    for regex in (_CUE_RE, _PAREN_RE, _WRAPPED_RE):
+            committed = True
+    for regex in (_CUE_RE, _LETTER_FIRST_CUE_RE, _WRAPPED_RE):
         for match in regex.finditer(output):
+            committed = True
+            if latest is None or match.end() > latest[0]:
+                latest = (match.end(), match.group(1))
+    markers = [match.group(1).upper() for match in _PAREN_RE.finditer(output)]
+    # An output whose markers are only the option list "(A) x (B) y (C) z", in order from (A)
+    # with no box, cue or wrapped letter, repeats the question. Reading its last marker as the
+    # choice credited a model that never answered whenever the key was the last option. Its
+    # markers are skipped; a bare letter after the list still counts (the bare tier below).
+    echo = not committed and len(markers) >= 2 and markers == list(_MCQ_OPTIONS[: len(markers)])
+    if not echo:
+        for match in _PAREN_RE.finditer(output):
             if latest is None or match.end() > latest[0]:
                 latest = (match.end(), match.group(1))
     if latest is not None:
@@ -171,9 +201,34 @@ def _standalone_match(output: str, answer: str) -> bool:
     Uses alnum look-around instead of ``\\b`` so an answer that begins or ends
     with punctuation still matches cleanly; case-insensitive. This is what stops
     "ok" scoring for "lo**ok**" and "3" for "1**3**".
+
+    Integer answers also accept conventional thousands grouping (comma, LaTeX
+    ``{,}``, thin space, narrow no-break space, or no-break space). Grouping is
+    validated against the complete integer before normalization, so malformed
+    groups and a target embedded in a longer number do not score.
     """
     pattern = r"(?<![A-Za-z0-9])" + re.escape(answer) + r"(?![A-Za-z0-9])"
-    return re.search(pattern, output[:_MAX_SCORE_OUTPUT], re.IGNORECASE) is not None
+    bounded_output = output[:_MAX_SCORE_OUTPUT]
+    if re.search(pattern, bounded_output, re.IGNORECASE) is not None:
+        return True
+    if not answer.isdigit() or len(answer) < 4:
+        return False
+
+    separators = r"(?P<separator>,|\{,\}|\u2009|\u202f|\u00a0)"
+    left_boundary = (
+        r"(?<![A-Za-z0-9])"
+        r"(?<![0-9],)(?<![0-9]\{,\})(?<![0-9]\u2009)"
+        r"(?<![0-9]\u202f)(?<![0-9]\u00a0)"
+    )
+    right_boundary = r"(?![A-Za-z0-9])(?!(?:,|\{,\}|\u2009|\u202f|\u00a0)[0-9])"
+    first_group_length = len(answer) % 3 or 3
+    groups = [answer[:first_group_length]] + [
+        answer[offset : offset + 3] for offset in range(first_group_length, len(answer), 3)
+    ]
+    grouped_pattern = left_boundary + re.escape(groups[0]) + separators + re.escape(groups[1])
+    grouped_pattern += "".join(r"(?P=separator)" + re.escape(group) for group in groups[2:])
+    grouped_pattern += right_boundary
+    return re.search(grouped_pattern, bounded_output) is not None
 
 
 def score_answer(output: str, answer: str) -> bool:
@@ -517,22 +572,25 @@ class ForgettingDetector:
         self.benchmark = MINI_BENCHMARKS[benchmark]
         self.threshold = threshold
         self._baseline_accuracy: Optional[float] = None
+        self.failed_generations = 0
 
     def _evaluate(self) -> float:
         correct = 0
+        self.failed_generations = 0
         outputs = iter_outputs(self.generate_fn, [
             build_mcq_prompt(item["question"], item.get("answer", ""))
             for item in self.benchmark
         ])
         for item, output in track(zip(self.benchmark, outputs), len(self.benchmark)):
             if output is None:
+                self.failed_generations += 1
                 continue
             if score_answer(output, item["answer"]):
                 correct += 1
         return correct / len(self.benchmark) if self.benchmark else 0.0
 
     def run_baseline(self) -> float:
-        """Compute the baseline accuracy before training starts."""
+        """Compute the baseline accuracy and record the failed generation count."""
         self._baseline_accuracy = self._evaluate()
         return self._baseline_accuracy
 

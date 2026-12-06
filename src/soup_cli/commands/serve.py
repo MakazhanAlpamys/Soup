@@ -67,6 +67,9 @@ def _parse_adapters(adapters: Optional[List[str]]) -> Dict[str, str]:
                 f"Invalid adapter format: '{item}'. Expected key=path format."
             )
         name, path = item.split("=", 1)
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        refuse_reward_artifact(path.strip())
         result[name.strip()] = path.strip()
     return result
 
@@ -340,6 +343,16 @@ def serve(
     ),
 ):
     """Start a local inference server with OpenAI-compatible API."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model, base_model, speculative_model):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     # The token rule `soup ui` and `soup mcp serve` apply, checked before anything
     # else on every bind. An empty value is no token: the bind check below says so.
     if tool_auth_token:
@@ -355,6 +368,10 @@ def serve(
             "tool endpoints (/v1/tools/bash, /v1/tools/python)."
         )
         raise typer.Exit(code=2)
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base_model)
+
     # The token that check asks for does not cover every route: say which.
     for _notice in _non_loopback_notices(host, backend):
         console.print(f"[yellow]Note:[/] {_notice}")
@@ -613,16 +630,27 @@ def serve(
         )
         raise typer.Exit(1)
 
-    # The conversation log, the thumbs database and the feedback log live in the
-    # transformers app. The vLLM, SGLang and MII apps never receive them, so the
-    # flags used to be accepted and then do nothing: refuse instead.
+    # #1811 — the conversation log, the thumbs database, the feedback log,
+    # the structured-output constraint, the reasoning parser and the trace
+    # writer live in the transformers app. The vLLM, SGLang and MII apps never
+    # receive them, so the flags used to be accepted and then do nothing:
+    # refuse instead. ``structured_output`` is compared stripped and lowered,
+    # like ``validate_mode`` does, so ``off``, ``OFF`` and `` Off `` all mean
+    # "no constraint" and are not refused.
     if backend != "transformers":
-        for _flag, _value in (
-            ("--trace-log", trace_log),
-            ("--record-thumbs", record_thumbs),
-            ("--feedback-log", feedback_log),
+        for _flag, _given in (
+            (
+                "--structured-output",
+                (structured_output or "off").strip().lower() != "off",
+            ),
+            ("--json-schema", json_schema is not None),
+            ("--regex-pattern", regex_pattern is not None),
+            ("--reasoning-parser", reasoning_parser is not None),
+            ("--trace-log", trace_log is not None),
+            ("--record-thumbs", record_thumbs is not None),
+            ("--feedback-log", feedback_log is not None),
         ):
-            if _value is not None:
+            if _given:
                 console.print(
                     f"[red]{_flag} requires --backend transformers[/] "
                     f"(the {for_terminal(backend)} backend does not support it, so the "
@@ -1110,6 +1138,7 @@ def serve(
         # Load draft model for speculative decoding (transformers backend)
         draft_model = None
         draft_tokenizer = None
+        draft_uses_uad = False
         if speculative_model:
             from rich.markup import escape as _esc
 
@@ -1130,20 +1159,12 @@ def serve(
                 speculative_model, trust_remote_code=resolved_trust
             )
 
-            from soup_cli.utils.draft import (
-                same_tokenizer,
-                supports_universal_assisted_decoding,
-            )
-
-            if draft_tokenizer is not None and not same_tokenizer(tokenizer, draft_tokenizer):
-                if not supports_universal_assisted_decoding():
-                    console.print(
-                        "[red]Error: Target model and draft model have different tokenizers, "
-                        "which requires Universal Assisted Decoding. "
-                        "The installed transformers version does not support cross-tokenizer "
-                        "speculative decoding. Please upgrade transformers.[/]"
-                    )
-                    raise typer.Exit(1)
+            try:
+                draft_uses_uad = _draft_uses_uad(tokenizer, draft_tokenizer)
+            except RuntimeError as exc:
+                console.print(f"[red]Error: {_esc(str(exc))}[/]")
+                raise typer.Exit(1) from exc
+            if draft_uses_uad:
                 console.print(
                     f"[green]Cross-tokenizer speculative decoding enabled:[/] "
                     f"draft={_spec_display}, tokens={num_speculative_tokens} "
@@ -1275,6 +1296,7 @@ def serve(
             max_tokens_default=max_tokens_default,
             draft_model=draft_model,
             draft_tokenizer=draft_tokenizer,
+            draft_uses_uad=draft_uses_uad,
             num_speculative_tokens=num_speculative_tokens,
             adapter_map=adapter_map if adapter_map else None,
             peft_adapter_names=peft_adapter_names,
@@ -1319,6 +1341,22 @@ def serve(
     uvicorn.run(app, host=host, port=port, log_level="warning")
 
 
+def _recorded_serve_base_revision(model_path: Path, base_model: str) -> str | None:
+    from soup_cli.utils.run_provenance import recorded_adapter_base, recorded_base_kwargs
+
+    adapter = str(model_path)
+    if recorded_adapter_base(adapter) != base_model:
+        return None
+    return recorded_base_kwargs(adapter, base_model).get("revision")
+
+
+def _report_serve_base_revision(revision: str | None) -> None:
+    if revision is None:
+        console.print("[dim]Base revision: unknown (legacy, local source or base override)[/]")
+    else:
+        console.print(f"[dim]Base revision: {revision} (recorded run)[/]")
+
+
 def _serve_vllm(
     model_path: Path,
     base_model: Optional[str],
@@ -1341,6 +1379,16 @@ def _serve_vllm(
     """
     from soup_cli.utils.vllm import create_vllm_app, create_vllm_engine
 
+    base_revision = None
+    if is_adapter and base_model:
+        base_revision = _recorded_serve_base_revision(model_path, base_model)
+        if base_revision is not None:
+            from vllm import envs
+
+            if envs.VLLM_USE_MODELSCOPE:
+                base_revision = None
+        _report_serve_base_revision(base_revision)
+
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(
         model_path=str(model_path),
@@ -1354,6 +1402,7 @@ def _serve_vllm(
         quantization=quantization,
         trust_remote_code=trust_remote_code,
         max_model_len=max_model_len,
+        base_revision=base_revision,
     )
     console.print("[bold green]vLLM engine ready![/]")
 
@@ -1367,6 +1416,7 @@ def _serve_vllm(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     if tokenizer is None:
         console.print(
@@ -1400,6 +1450,8 @@ def _load_serve_tokenizer(
     model_path: Path,
     base_model: Optional[str],
     trust_remote_code: bool = False,
+    *,
+    base_revision: Optional[str] = None,
 ):
     """Load the tokenizer whose chat template the vLLM backend applies (#332).
 
@@ -1414,8 +1466,12 @@ def _load_serve_tokenizer(
 
     for candidate in candidates:
         try:
+            revision_kwargs = (
+                {"revision": base_revision}
+                if base_revision is not None and candidate != str(model_path) else {}
+            )
             return AutoTokenizer.from_pretrained(
-                candidate, trust_remote_code=trust_remote_code
+                candidate, trust_remote_code=trust_remote_code, **revision_kwargs
             )
         except Exception as exc:  # noqa: BLE001 — any load failure is a fallback
             logger.debug("tokenizer load failed for %s: %s", candidate, exc)
@@ -1582,6 +1638,14 @@ def _serve_sglang(
     """
     from soup_cli.utils.sglang import create_sglang_app, create_sglang_runtime
 
+    base_revision = None
+    if is_adapter and base_model:
+        # Cover ModelScope settings recognized by the old loader and the newer server args.
+        use_modelscope = os.getenv("SGLANG_USE_MODELSCOPE", "").lower() in ("true", "1", "yes", "y")
+        if not use_modelscope:
+            base_revision = _recorded_serve_base_revision(model_path, base_model)
+        _report_serve_base_revision(base_revision)
+
     if trust_remote_code:
         console.print(
             Panel(
@@ -1613,6 +1677,7 @@ def _serve_sglang(
         tensor_parallel_size=tensor_parallel,
         mem_fraction_static=gpu_memory_utilization,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     console.print("[bold green]SGLang runtime ready![/]")
 
@@ -1627,6 +1692,7 @@ def _serve_sglang(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
 
     # A failure here is announced, never silent -- the same three-branch
@@ -1667,7 +1733,12 @@ def _detect_base_model(adapter_config_path: Path) -> Optional[str]:
     try:
         with open(adapter_config_path, encoding="utf-8") as f:
             config = json.load(f)
-        return config.get("base_model_name_or_path")
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        base = config.get("base_model_name_or_path")
+        if isinstance(base, str):
+            refuse_reward_artifact(base)
+        return base
     except (json.JSONDecodeError, OSError):
         return None
 
@@ -1688,6 +1759,11 @@ def _load_model(
     bf16/f16 ``kv_cache_type`` values map here; q8_0 uses
     a quantized cache via generate kwargs and leaves the model dtype unchanged.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -2226,6 +2302,23 @@ class _ClientInputError(ValueError):
     """
 
 
+def _draft_uses_uad(tokenizer, draft_tokenizer) -> bool:
+    """Resolve whether a loaded pair needs Universal Assisted Decoding."""
+    if draft_tokenizer is None:
+        return False
+    from soup_cli.utils.draft import same_tokenizer, supports_universal_assisted_decoding
+
+    if same_tokenizer(tokenizer, draft_tokenizer):
+        return False
+    if not supports_universal_assisted_decoding():
+        raise RuntimeError(
+            "Target model and draft model have different tokenizers, which requires "
+            "Universal Assisted Decoding. The installed transformers version does not "
+            "support cross-tokenizer speculative decoding. Please upgrade transformers."
+        )
+    return True
+
+
 def _generate_response(
     model,
     tokenizer,
@@ -2243,6 +2336,7 @@ def _generate_response(
     streamer: Any = None,
     stop_event: Any = None,
     stop_strings: Any = (),
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Generate a response from the model.
 
@@ -2291,20 +2385,11 @@ def _generate_response(
         if assistant_model is not None:
             gen_kwargs["assistant_model"] = assistant_model
             gen_kwargs["num_assistant_tokens"] = num_assistant_tokens
-            if assistant_tokenizer is not None:
-                from soup_cli.utils.draft import (
-                    same_tokenizer,
-                    supports_universal_assisted_decoding,
-                )
-
-                if not same_tokenizer(tokenizer, assistant_tokenizer):
-                    if not supports_universal_assisted_decoding():
-                        raise RuntimeError(
-                            "Universal Assisted Decoding (cross-tokenizer speculative decoding) "
-                            "requires transformers with cross-tokenizer support."
-                        )
-                    gen_kwargs["tokenizer"] = tokenizer
-                    gen_kwargs["assistant_tokenizer"] = assistant_tokenizer
+            if draft_uses_uad is None:
+                draft_uses_uad = _draft_uses_uad(tokenizer, assistant_tokenizer)
+            if draft_uses_uad:
+                gen_kwargs["tokenizer"] = tokenizer
+                gen_kwargs["assistant_tokenizer"] = assistant_tokenizer
         # v0.33.0 #53 — structured-output LogitsProcessor list (may be empty).
         if logits_processor:
             gen_kwargs["logits_processor"] = logits_processor
@@ -2388,6 +2473,7 @@ def _create_app(
     adapter_dir: Optional[str] = None,
     feedback_log_writer=None,
     native_runtime: Any = None,
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Create the FastAPI application with OpenAI-compatible endpoints.
 
@@ -2426,6 +2512,10 @@ def _create_app(
         check_local_request,
         check_own_origin,
     )
+
+    # Direct app construction also resolves the pair once, before accepting requests.
+    if draft_uses_uad is None:
+        draft_uses_uad = draft_model is not None and _draft_uses_uad(tokenizer, draft_tokenizer)
 
     def _check_local_request(request: Request) -> None:
         """Refuse tool / state-changing calls whose Host or Origin names another site."""
@@ -2879,6 +2969,17 @@ def _create_app(
         resolved = _resolve_inside(path, _adapter_root)
         if resolved is None:
             raise HTTPException(status_code=403, detail="adapter path is outside --adapter-dir")
+        from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+        from soup_cli.utils.mlx_reward import SCORING_ONLY, refuse_reward_artifact
+
+        try:
+            refuse_embedding_artifact(resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            refuse_reward_artifact(resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=SCORING_ONLY) from exc
         if not os.path.isfile(os.path.join(resolved, "adapter_config.json")):
             raise HTTPException(status_code=400, detail="not a LoRA adapter directory")
         with _adapter_load_lock:
@@ -3056,6 +3157,7 @@ def _create_app(
                         model_name=model_name,
                         assistant_model=draft_model,
                         assistant_tokenizer=draft_tokenizer,
+                        draft_uses_uad=draft_uses_uad,
                         num_assistant_tokens=num_speculative_tokens,
                         trace_log_writer=record_writer,
                         started=stream_started,
@@ -3154,6 +3256,7 @@ def _create_app(
                                 top_p=request.top_p,
                                 assistant_model=draft_model,
                                 assistant_tokenizer=draft_tokenizer,
+                                draft_uses_uad=draft_uses_uad,
                                 num_assistant_tokens=num_speculative_tokens,
                                 logits_processor=processors or None,
                                 ngram_config=ngram_config,
@@ -4005,6 +4108,7 @@ def _stream_response(
     frames=None,
     model_getter=None,
     reservation=None,
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Generator that yields SSE chunks for streaming responses.
 
@@ -4096,6 +4200,7 @@ def _stream_response(
                         top_p=top_p,
                         assistant_model=assistant_model,
                         assistant_tokenizer=assistant_tokenizer,
+                        draft_uses_uad=draft_uses_uad,
                         num_assistant_tokens=num_assistant_tokens,
                         logits_processor=logits_processor,
                         ngram_config=ngram_config,

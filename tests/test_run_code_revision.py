@@ -34,6 +34,11 @@ def _git(root: Path, *args: str) -> str:
 def repository(tmp_path: Path, monkeypatch) -> Path:
     if shutil.which("git") is None:
         pytest.skip("Git executable unavailable")
+    # The probe's two-second total is product behaviour with its own tests. Here several real
+    # git processes run under it, and a loaded CI host can need longer than that.
+    from soup_cli.utils import code_revision
+
+    monkeypatch.setattr(code_revision, "_PROBE_TIMEOUT_SECONDS", 60.0)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "no-global-config"))
     root = tmp_path / "project"
@@ -61,6 +66,8 @@ def git_processes(monkeypatch, tmp_path):
 
     calls = []
     monkeypatch.setattr(code_revision, "find_tool", lambda name: str(tmp_path / "git"))
+    # The fake processes answer at once; a stalled runner must not spend the 2 s probe budget.
+    monkeypatch.setattr(code_revision, "_PROBE_TIMEOUT_SECONDS", 60.0)
 
     def install(outputs):
         results = iter(outputs)

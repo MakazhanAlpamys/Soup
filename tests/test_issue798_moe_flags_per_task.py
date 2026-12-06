@@ -304,8 +304,7 @@ class TestTheFlagsNoTrainerReadsAreRefused:
 
     @pytest.mark.parametrize("task", ["dpo", "grpo"])
     def test_the_default_aux_loss_coeff_still_loads(self, task):
-        """Every shipped DPO/GRPO MoE recipe writes the default 0.01 explicitly,
-        and a dumped config writes it too: refusing that would break them."""
+        """Existing DPO/GRPO recipes and dumped configs may explicitly set the default."""
         cfg = load_config_from_string(
             f"base: org/m\ntask: {task}\n"
             f"data:\n  train: x.jsonl\n  format: {_TASK_YAML[task][0]}\n"
@@ -344,7 +343,7 @@ class TestShippedConfigs:
             load_catalog_config(recipe), name
 
     def test_the_moe_recipes_are_the_ones_this_issue_names(self):
-        """19 shipped preference/RL MoE recipes: 9 DPO and 10 GRPO."""
+        """21 shipped preference/RL MoE recipes: 10 DPO and 11 GRPO."""
         import yaml
 
         from soup_cli.recipes.catalog import RECIPES
@@ -359,7 +358,9 @@ class TestShippedConfigs:
         # minimax-m3-dpo (DPO cannot build its VL wrapper): 9 -> 7 dpo.
         # qwen3.5-122b-a10b-dpo adds one MoE DPO recipe.
         # qwen3.5-397b-a17b-dpo adds one MoE DPO recipe.
-        assert sorted(tasks) == ["dpo"] * 9 + ["grpo"] * 10, sorted(tasks)
+        # glm-5-grpo adds one MoE GRPO recipe.
+        # glm-5-dpo adds the original GLM-5 alongside glm-5.1-dpo.
+        assert sorted(tasks) == ["dpo"] * 10 + ["grpo"] * 11, sorted(tasks)
 
 
 
