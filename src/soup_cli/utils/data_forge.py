@@ -329,11 +329,15 @@ class ForgeJudgeStats:
     raised (e.g. :class:`ProviderCallError` from a live backend), returned a
     malformed reply, or returned empty/whitespace-only text. None of those
     become rows. ``first_error`` describes the first such failure.
+
+    ``skipped`` counts input rows with no rewritable text (``data augment``
+    #3708): they produce no variant and are never copied unchanged.
     """
 
     calls: int = 0
     failures: int = 0
     first_error: Optional[str] = None
+    skipped: int = 0
 
     def record_failure(self, detail: str) -> None:
         self.failures += 1

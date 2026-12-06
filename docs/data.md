@@ -614,6 +614,8 @@ Works with `--provider ollama` (the default), `anthropic` or `vllm`. `--model` a
 
 A provider call that fails (transport error, non-200 status, malformed response) or returns an empty reply never becomes a row: that variant is dropped. The summary reports `N of M provider calls failed` with the first error, and the command exits 1 without writing the output file when no call produced a usable row.
 
+A row with no text the strategy can rewrite — for example a chat row whose turns are all empty — produces no variant either: it is counted in the summary as skipped, never copied unchanged. Chat rows (`messages` for chatml, tool-calling and audio; `conversations` for sharegpt) are rewritten turn by turn, so each variant keeps the roles, turn order and other keys and rewrites only the turn text.
+
 
 ## Trace-to-Preference
 
