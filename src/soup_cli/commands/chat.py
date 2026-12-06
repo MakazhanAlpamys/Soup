@@ -301,6 +301,12 @@ def _load_model(
 
         from soup_cli.utils.adapter_vocab import prepare_adapter_vocab
 
+        console.print("[dim]Loading tokenizer...[/]")
+        prefetched_tokenizer = None
+        if not Path(model_path).exists() or Path(model_path, "tokenizer_config.json").exists():
+            prefetched_tokenizer = AutoTokenizer.from_pretrained(
+                model_path, trust_remote_code=trust_remote_code
+            )
         console.print(terminal_text(f"Loading base model: {base_model}...", "dim"))
         base = AutoModelForCausalLM.from_pretrained(
             base_model,
@@ -309,7 +315,8 @@ def _load_model(
             dtype=torch_dtype,
         )
         tokenizer = prepare_adapter_vocab(
-            base, model_path, base_model, trust_remote_code=trust_remote_code,
+            base, model_path, base_model, tokenizer=prefetched_tokenizer,
+            trust_remote_code=trust_remote_code,
         )
         if tokenizer.pad_token is None:
             tokenizer.pad_token = tokenizer.eos_token

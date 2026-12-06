@@ -172,10 +172,14 @@ def validate_serving_adapter_compat(
 
     embedding = model.get_input_embeddings()
     head = model.get_output_embeddings()
-    served_rows = embedding.weight.shape[0]
-    if head is not None and head.weight.shape[0] != served_rows:
+    emb_shape = getattr(getattr(embedding, "weight", None), "shape", None)
+    if emb_shape is None or not isinstance(emb_shape[0], int):
+        return
+    served_rows = emb_shape[0]
+    head_shape = getattr(getattr(head, "weight", None), "shape", None) if head is not None else None
+    if head_shape is not None and isinstance(head_shape[0], int) and head_shape[0] != served_rows:
         raise AdapterVocabMismatchError(
-            f"served embedding ({served_rows}) and head ({head.weight.shape[0]}) "
+            f"served embedding ({served_rows}) and head ({head_shape[0]}) "
             "dimensions disagree"
         )
 

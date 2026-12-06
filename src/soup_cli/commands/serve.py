@@ -1852,42 +1852,60 @@ def _load_named_adapters(
     )
 
     names = list(adapter_map)
+    if not names:
+        model_obj.eval()
+        return model_obj, set()
     already_peft = isinstance(model_obj, PeftModel)
-    for idx, name in enumerate(names):
-        path = adapter_map[name]
-        if idx == 0 and not already_peft:
-            if hasattr(model_obj, "get_input_embeddings"):
-                base_ref = (
-                    model_path
-                    or getattr(getattr(model_obj, "config", None), "_name_or_path", None)
-                    or ""
-                )
-                resolved_tokenizer = prepare_adapter_vocab(
-                    model_obj,
-                    path,
-                    str(base_ref),
-                    base_tokenizer=tokenizer,
-                    trust_remote_code=trust_remote_code,
-                )
-                if resolved_tokenizer is not None:
-                    tokenizer = resolved_tokenizer
-                    if tokenizer.pad_token is None:
-                        tokenizer.pad_token = tokenizer.eos_token
-                    if on_tokenizer is not None:
-                        on_tokenizer(tokenizer)
-            # Wrap the plain base model into a multi-adapter PeftModel.
-            model_obj = PeftModel.from_pretrained(
-                model_obj, path, adapter_name=name
+    if not already_peft:
+        first_name = names[0]
+        first_path = adapter_map[first_name]
+        if hasattr(model_obj, "get_input_embeddings"):
+            base_ref = (
+                model_path
+                or getattr(getattr(model_obj, "config", None), "_name_or_path", None)
+                or ""
             )
-        else:
+            resolved_tokenizer = prepare_adapter_vocab(
+                model_obj,
+                first_path,
+                str(base_ref),
+                base_tokenizer=tokenizer,
+                trust_remote_code=trust_remote_code,
+            )
+            if resolved_tokenizer is not None:
+                tokenizer = resolved_tokenizer
+                if tokenizer.pad_token is None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                if on_tokenizer is not None:
+                    on_tokenizer(tokenizer)
+        for name in names[1:]:
             validate_serving_adapter_compat(
                 model_obj,
-                path,
+                adapter_map[name],
                 tokenizer=tokenizer,
                 trust_remote_code=trust_remote_code,
             )
+        # Wrap the plain base model into a multi-adapter PeftModel only after all pass.
+        model_obj = PeftModel.from_pretrained(
+            model_obj, first_path, adapter_name=first_name
+        )
+        console.print(f"[dim]Loaded adapter '{first_name}' from {first_path}[/]")
+        for name in names[1:]:
+            path = adapter_map[name]
             model_obj.load_adapter(path, adapter_name=name)
-        console.print(f"[dim]Loaded adapter '{name}' from {path}[/]")
+            console.print(f"[dim]Loaded adapter '{name}' from {path}[/]")
+    else:
+        for name in names:
+            validate_serving_adapter_compat(
+                model_obj,
+                adapter_map[name],
+                tokenizer=tokenizer,
+                trust_remote_code=trust_remote_code,
+            )
+        for name in names:
+            path = adapter_map[name]
+            model_obj.load_adapter(path, adapter_name=name)
+            console.print(f"[dim]Loaded adapter '{name}' from {path}[/]")
     model_obj.eval()
     return model_obj, set(names)
 

@@ -2610,7 +2610,7 @@ def test_serve_runtime_route_refuses_conflicting_vocab_before_model_mutation(
         auth_token=TOKEN,
         adapter_dir=str(adapter_dir),
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     bad_resp = client.post(
         LOAD,
@@ -2624,7 +2624,10 @@ def test_serve_runtime_route_refuses_conflicting_vocab_before_model_mutation(
     assert attach_calls == []
     assert model_obj.get_input_embeddings().weight.shape == served_shape
     assert "bad" not in model_obj.peft_config
-    assert [entry["name"] for entry in client.get("/v1/adapters").json()["adapters"]] == ["seed"]
+    assert [
+        entry["name"]
+        for entry in client.get("/v1/adapters", headers=AUTH).json()["adapters"]
+    ] == ["seed"]
 
     ok_resp = client.post(
         LOAD,
@@ -2632,7 +2635,10 @@ def test_serve_runtime_route_refuses_conflicting_vocab_before_model_mutation(
         json={"name": "ok", "path": str(plain_copy)},
     )
     assert ok_resp.status_code == 200, ok_resp.text
-    assert sorted(entry["name"] for entry in client.get("/v1/adapters").json()["adapters"]) == [
+    assert sorted(
+        entry["name"]
+        for entry in client.get("/v1/adapters", headers=AUTH).json()["adapters"]
+    ) == [
         "ok", "seed",
     ]
 
@@ -2676,7 +2682,7 @@ def test_serve_runtime_route_refuses_expanded_adapter_on_plain_running_base(
         auth_token=TOKEN,
         adapter_dir=str(adapter_dir),
     )
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://127.0.0.1")
 
     resp = client.post(
         LOAD,
@@ -2686,4 +2692,4 @@ def test_serve_runtime_route_refuses_expanded_adapter_on_plain_running_base(
     assert resp.status_code == 400, resp.text
     assert "mismatch" in resp.json()["detail"].lower()
     assert from_pretrained_calls == []
-    assert client.get("/v1/adapters").json()["adapters"] == []
+    assert client.get("/v1/adapters", headers=AUTH).json()["adapters"] == []
