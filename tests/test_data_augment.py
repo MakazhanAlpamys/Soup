@@ -307,3 +307,224 @@ class TestAugmentProviderPacing:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+# ---------------------------------------------------------------------------
+# #3708: chat rows (messages / conversations) rewrite turn by turn
+# ---------------------------------------------------------------------------
+
+class TestChatRowRewrite:
+    CHATML_ROW = {
+        "messages": [
+            {"role": "user", "content": "What is 2+2?"},
+            {"role": "assistant", "content": "4"},
+        ]
+    }
+
+    def test_rephrase_chatml_turn_by_turn(self):
+        from soup_cli.data.augment import augment_rephrase
+
+        provider = FakeProvider()
+        augmented = augment_rephrase([self.CHATML_ROW], provider, count=2)
+        assert len(augmented) == 2
+        # 2 variants × 2 turns = 4 provider calls
+        assert provider.calls == 4
+        for row in augmented:
+            assert [t["role"] for t in row["messages"]] == ["user", "assistant"]
+            for turn in row["messages"]:
+                assert turn["content"].startswith("rewritten-")
+
+    def test_rephrase_sharegpt_conversations(self):
+        from soup_cli.data.augment import augment_rephrase
+
+        row = {
+            "conversations": [
+                {"from": "human", "value": "Hi"},
+                {"from": "gpt", "value": "Hello!"},
+            ]
+        }
+        provider = FakeProvider()
+        augmented = augment_rephrase([row], provider, count=2)
+        assert len(augmented) == 2
+        assert provider.calls == 4
+        for out in augmented:
+            assert [t["from"] for t in out["conversations"]] == ["human", "gpt"]
+            for turn in out["conversations"]:
+                assert turn["value"].startswith("rewritten-")
+
+    def test_translate_chatml_one_variant_per_language(self):
+        from soup_cli.data.augment import augment_translate
+
+        provider = FakeProvider()
+        augmented = augment_translate(
+            [self.CHATML_ROW], provider, languages=["ru", "zh"]
+        )
+        assert len(augmented) == 2
+        assert provider.calls == 4
+        for row in augmented:
+            for turn in row["messages"]:
+                assert turn["content"].startswith("rewritten-")
+
+    def test_style_chatml_one_variant_per_style(self):
+        from soup_cli.data.augment import augment_style
+
+        provider = FakeProvider()
+        augmented = augment_style(
+            [self.CHATML_ROW], provider, styles=["formal", "casual"]
+        )
+        assert len(augmented) == 2
+        assert provider.calls == 4
+
+    def test_row_without_text_yields_no_variant(self):
+        from soup_cli.data.augment import augment_rephrase
+
+        provider = FakeProvider()
+        augmented = augment_rephrase(
+            [{"messages": [{"role": "user", "content": ""}]}], provider, count=2
+        )
+        assert augmented == []
+        assert provider.calls == 0
+
+    def test_chat_row_with_extra_keys_preserved(self):
+        from soup_cli.data.augment import augment_rephrase
+
+        row = dict(self.CHATML_ROW, metadata={"id": 7}, weight=2)
+        provider = FakeProvider()
+        augmented = augment_rephrase([row], provider, count=1)
+        assert len(augmented) == 1
+        assert augmented[0]["metadata"] == {"id": 7}
+        assert augmented[0]["weight"] == 2
+        assert augmented[0]["messages"][0]["role"] == "user"
+
+
+class TestChatAugmentCLI:
+    def _write(self, tmp_path, rows):
+        import json
+
+        path = tmp_path / "data.jsonl"
+        path.write_text(
+            "\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8"
+        )
+        return path
+
+    def _provider_stub(self, monkeypatch, reply="REWRITTEN"):
+        from soup_cli.commands.data import _AugmentProvider
+
+        calls = []
+
+        class _Stub(_AugmentProvider):
+            def generate(self, prompt: str) -> str:
+                calls.append(prompt)
+                return reply
+
+        monkeypatch.setattr(
+            "soup_cli.commands.data._load_augment_provider",
+            lambda *a, **kw: _Stub(lambda _p: {"text": reply}),
+        )
+        return calls
+
+    def test_chatml_cli_rewrites_turns(self, tmp_path, monkeypatch):
+        self._provider_stub(monkeypatch)
+        src = self._write(
+            tmp_path,
+            [
+                {
+                    "messages": [
+                        {"role": "user", "content": "What is 2+2?"},
+                        {"role": "assistant", "content": "4"},
+                    ]
+                }
+            ],
+        )
+        monkeypatch.chdir(tmp_path)
+        out = "out.jsonl"
+        result = runner.invoke(
+            app,
+            [
+                "data", "augment", "--input", src.name, "--output", out,
+                "--strategy", "rephrase", "--count", "2",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        rows = [
+            json.loads(line) for line in (tmp_path / out).read_text().splitlines()
+        ]
+        # input + 2 variants
+        assert len(rows) == 3
+        for row in rows[1:]:
+            assert [t["role"] for t in row["messages"]] == ["user", "assistant"]
+            assert all(t["content"] == "REWRITTEN" for t in row["messages"])
+
+    def test_no_rewritable_rows_exits_1_without_output(
+        self, tmp_path, monkeypatch
+    ):
+        calls = self._provider_stub(monkeypatch)
+        src = self._write(
+            tmp_path, [{"messages": [{"role": "user", "content": ""}]}]
+        )
+        monkeypatch.chdir(tmp_path)
+        out = "out.jsonl"
+        result = runner.invoke(
+            app,
+            [
+                "data", "augment", "--input", src.name, "--output", out,
+                "--strategy", "rephrase", "--count", "2",
+            ],
+        )
+        assert result.exit_code == 1, result.output
+        assert "No usable rows produced" in result.output
+        assert not (tmp_path / out).exists()
+        assert calls == []
+
+    def test_mixed_file_reports_skipped(self, tmp_path, monkeypatch):
+        self._provider_stub(monkeypatch)
+        src = self._write(
+            tmp_path,
+            [
+                {
+                    "messages": [
+                        {"role": "user", "content": "What is 2+2?"},
+                        {"role": "assistant", "content": "4"},
+                    ]
+                },
+                {"messages": [{"role": "user", "content": ""}]},
+            ],
+        )
+        monkeypatch.chdir(tmp_path)
+        out = "out.jsonl"
+        result = runner.invoke(
+            app,
+            [
+                "data", "augment", "--input", src.name, "--output", out,
+                "--strategy", "rephrase", "--count", "1",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        assert "Skipped 1 row" in result.output
+        rows = [
+            json.loads(line) for line in (tmp_path / out).read_text().splitlines()
+        ]
+        assert len(rows) == 3  # 2 input rows + 1 variant
+
+    def test_alpaca_row_output_unchanged(self, tmp_path, monkeypatch):
+        """Control: flat-string rows behave exactly as on main."""
+        self._provider_stub(monkeypatch)
+        src = self._write(
+            tmp_path,
+            [{"instruction": "Q", "output": "A"}],
+        )
+        monkeypatch.chdir(tmp_path)
+        out = "out.jsonl"
+        result = runner.invoke(
+            app,
+            [
+                "data", "augment", "--input", src.name, "--output", out,
+                "--strategy", "rephrase", "--count", "1",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+        rows = [
+            json.loads(line) for line in (tmp_path / out).read_text().splitlines()
+        ]
+        assert rows[0] == {"instruction": "Q", "output": "A"}
+        assert rows[1] == {"instruction": "REWRITTEN", "output": "REWRITTEN"}

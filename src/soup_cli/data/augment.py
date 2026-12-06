@@ -36,15 +36,57 @@ def _text_fields(row: dict) -> dict:
     return {k: v for k, v in row.items() if isinstance(v, str)}
 
 
+CHAT_LIST_KEYS = ("messages", "conversations")
+_CHAT_TURN_TEXT_FIELDS = ("content", "value")
+
+
+def has_rewritable_text(row: dict) -> bool:
+    """True if ``_apply_rewrite`` would send any text from ``row`` out."""
+    for k, v in row.items():
+        if isinstance(v, str) and v:
+            return True
+        if k in CHAT_LIST_KEYS and isinstance(v, list):
+            for turn in v:
+                if isinstance(turn, dict):
+                    for f in _CHAT_TURN_TEXT_FIELDS:
+                        if isinstance(turn.get(f), str) and turn[f]:
+                            return True
+    return False
+
+
 def _apply_rewrite(
     row: dict,
     rewrite: Callable[[str], str],
-) -> dict:
+) -> dict | None:
+    """Rewrite ``row``; return ``None`` when no field carried text.
+
+    Flat string fields are rewritten as before. Chat rows keep their text in
+    a list of turns under ``messages`` (chatml and friends) or
+    ``conversations`` (sharegpt); each turn's ``content`` / ``value`` string
+    goes through ``rewrite`` once, while roles (``role`` / ``from``), turn
+    order and any other keys are preserved. #3708
+    """
     new_row = dict(row)
+    rewrote = False
     for k, v in row.items():
-        if isinstance(v, str) and v:
-            new_row[k] = rewrite(v)
-    return new_row
+        if isinstance(v, str):
+            if v:
+                new_row[k] = rewrite(v)
+                rewrote = True
+        elif k in CHAT_LIST_KEYS and isinstance(v, list):
+            new_turns = []
+            for turn in v:
+                if isinstance(turn, dict):
+                    new_turn = dict(turn)
+                    for f in _CHAT_TURN_TEXT_FIELDS:
+                        if isinstance(turn.get(f), str) and turn[f]:
+                            new_turn[f] = rewrite(turn[f])
+                            rewrote = True
+                    new_turns.append(new_turn)
+                else:
+                    new_turns.append(turn)
+            new_row[k] = new_turns
+    return new_row if rewrote else None
 
 
 def _call_provider(provider: Provider, prompt: str, stats: ForgeJudgeStats) -> str:
@@ -71,7 +113,8 @@ def augment_rephrase(
 
     Returns up to ``len(examples) * count`` rows — a variant whose provider
     call fails is dropped (never written with an unrewritten/empty field);
-    pass ``stats`` to see the call/failure counts (#1274).
+    rows with no text the strategy can rewrite produce no variant; pass
+    ``stats`` to see the call/failure counts (#1274).
     """
     _validate_count(count)
     if stats is None:
@@ -86,9 +129,12 @@ def augment_rephrase(
                 )
                 return _call_provider(provider, prompt, stats)
             try:
-                augmented.append(_apply_rewrite(row, _rewrite))
+                variant = _apply_rewrite(row, _rewrite)
             except Exception as exc:  # noqa: BLE001 — provider backends vary
                 stats.record_failure(_describe_judge_error(exc))
+                continue
+            if variant is not None:
+                augmented.append(variant)
     return augmented
 
 
@@ -126,9 +172,12 @@ def augment_translate(
                 )
                 return _call_provider(provider, prompt, stats)
             try:
-                augmented.append(_apply_rewrite(row, _rewrite))
+                variant = _apply_rewrite(row, _rewrite)
             except Exception as exc:  # noqa: BLE001 — provider backends vary
                 stats.record_failure(_describe_judge_error(exc))
+                continue
+            if variant is not None:
+                augmented.append(variant)
     return augmented
 
 
@@ -166,9 +215,12 @@ def augment_style(
                 )
                 return _call_provider(provider, prompt, stats)
             try:
-                augmented.append(_apply_rewrite(row, _rewrite))
+                variant = _apply_rewrite(row, _rewrite)
             except Exception as exc:  # noqa: BLE001 — provider backends vary
                 stats.record_failure(_describe_judge_error(exc))
+                continue
+            if variant is not None:
+                augmented.append(variant)
     return augmented
 
 
