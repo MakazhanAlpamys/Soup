@@ -186,6 +186,7 @@ def _gather_block_inputs(hidden_states, topk, args, kwargs):
     if (
         kwargs.get("past_key_value") is not None
         or kwargs.get("past_key_values") is not None
+        or kwargs.get("cache") is not None  # Transformers >= 5.40 spelling (#3664)
     ):
         return None
 
