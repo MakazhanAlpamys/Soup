@@ -8,7 +8,7 @@ Focused on the 'did quantization eat accuracy?' question.
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Literal, Optional, Union
 
@@ -98,6 +98,8 @@ def run_quant_check(
         tasks = load_eval_tasks(tasks_file)
     if not tasks:
         raise ValueError("No eval tasks to score")
+    # Scoring uses scalar task fields. Copy each task before invoking caller callbacks.
+    tasks = [replace(task) for task in tasks]
     before = _score_eval_tasks(tasks, before_gen)
     after = _score_eval_tasks(tasks, after_gen)
     return _quality_result(before, after, task_name=task_name, stub=stub)
@@ -127,6 +129,7 @@ def run_performance_quant_check(
     validate_budgets(warmup, repeats)
     if not tasks:
         raise ValueError("No eval tasks to score")
+    tasks = [replace(task) for task in tasks]
     before_score, before = measure_model(
         before_factory, tasks, device=device, warmup=warmup, repeats=repeats,
     )
