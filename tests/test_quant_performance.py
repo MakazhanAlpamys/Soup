@@ -99,6 +99,25 @@ def test_factory_cannot_remove_tasks_from_quality_or_measurements(monkeypatch):
     assert result.performance.after.generated_token_samples == [[2], [2]]
 
 
+def test_factory_cannot_change_an_expected_answer_mid_comparison(monkeypatch):
+    from soup_cli.eval.quant_check import run_performance_quant_check
+
+    before, after, _ = _fake_factories(monkeypatch, after_wrong=1)
+    tasks = _tasks(count=1)
+
+    def after_factory():
+        tasks[0].expected = "wrong"
+        return after()
+
+    result = run_performance_quant_check(
+        before_factory=before, after_factory=after_factory, tasks=tasks,
+        device="cpu", warmup=0, repeats=1,
+    )
+
+    row = result.rows[0]
+    assert (row.before, row.after, row.verdict) == (1.0, 0.0, "MAJOR")
+
+
 def test_model_is_released_after_generation_failure(monkeypatch):
     from soup_cli.eval.quant_check import run_performance_quant_check
 

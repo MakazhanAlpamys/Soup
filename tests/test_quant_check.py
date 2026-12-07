@@ -116,6 +116,21 @@ class TestRunQuantCheck:
         assert result.rows[0].after == 0.5
         assert seen == ["first", "second"]
 
+    def test_generator_cannot_change_an_expected_answer_mid_comparison(self):
+        from soup_cli.eval.custom import EvalTask
+        from soup_cli.eval.quant_check import run_quant_check
+
+        task = EvalTask(prompt="prompt", expected="ok")
+
+        def after_gen(_prompt):
+            task.expected = "wrong"
+            return "wrong"
+
+        result = run_quant_check(before_gen=lambda _: "ok", after_gen=after_gen, tasks=[task])
+
+        row = result.rows[0]
+        assert (row.before, row.after, row.verdict) == (1.0, 0.0, "MAJOR")
+
 
 # ---------------------------------------------------------------------------
 # CLI
