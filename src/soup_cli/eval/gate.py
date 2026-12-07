@@ -773,14 +773,25 @@ def _run_judge_task(
     if not validated_rows:
         raise ValueError(f"No judge prompts found in {task.prompts} for task '{task.name}'")
 
-    items: list[dict] = [
-        {
+    items: list[dict] = []
+    for prompt, category in validated_rows:
+        # #3710: a non-string generator result is not model text. Handing it
+        # to the judge would format it as text (a missing result becomes the
+        # string "None") and the gate could record a score for it. Refuse it
+        # here instead: the task stays unscored with a diagnostic, the gate
+        # fails, and the CLI's --write-baseline path keeps the existing
+        # baseline. An empty string is valid text and keeps its behavior.
+        response = generate_fn(prompt)
+        if not isinstance(response, str):
+            raise ValueError(
+                f"task '{task.name}' judge generation for prompt {prompt[:40]!r} "
+                f"returned {type(response).__name__}, expected a string"
+            )
+        items.append({
             "prompt": prompt,
-            "response": generate_fn(prompt),
+            "response": response,
             "category": category,
-        }
-        for prompt, category in validated_rows
-    ]
+        })
 
     results = evaluator.evaluate_batch(items)
     # Normalise to [0, 1] using the judge's ACTUAL rubric scale (DEFAULT_RUBRIC
