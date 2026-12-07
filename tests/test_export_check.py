@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import sys
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -959,6 +960,27 @@ class TestExportCheckCLI:
             assert "Failed to load models" not in cleaned
 
 
+def test_hf_nll_requests_right_padding_without_changing_tokenizer_default(monkeypatch):
+    # Reaching tokenization is sufficient to check the padding policy without Torch.
+    monkeypatch.setitem(sys.modules, "torch", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch.nn", SimpleNamespace(functional=object()))
+    tokenizer = Mock(
+        pad_token_id=0,
+        padding_side="left",
+        side_effect=RuntimeError("stop after recording tokenizer arguments"),
+    )
+    model = Mock(config=SimpleNamespace(n_positions=16))
+
+    with pytest.raises(RuntimeError, match="stop after recording tokenizer arguments"):
+        HFCausalLMEvaluator(model, tokenizer).compute_nll(["short", "long"])
+
+    tokenizer.assert_called_once_with(
+        ["short", "long"], return_tensors="pt", padding=True, padding_side="right",
+        truncation=True, max_length=16,
+    )
+    assert tokenizer.padding_side == "left"
+
+
 @pytest.mark.parametrize("short_row", [[0, 1, 2], [1, 2, 0]], ids=["left-pad", "right-pad"])
 def test_hf_nll_only_scores_transitions_between_real_tokens(short_row):
     torch = pytest.importorskip("torch")
@@ -972,7 +994,7 @@ def test_hf_nll_only_scores_transitions_between_real_tokens(short_row):
         return_value=SimpleNamespace(logits=log_probs.expand(2, 3, 3)),
     )
 
-    # The two sequences have three next-token targets in total: 2, 2 and 1.
+    # The short row contributes target 2 and the long row contributes targets 2 and 1.
     expected = -(2 * math.log(0.75) + math.log(0.125)) / 3
     loss = HFCausalLMEvaluator(model, tokenizer).compute_nll(["short", "long"])
     assert loss == pytest.approx(expected)
