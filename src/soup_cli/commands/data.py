@@ -2254,7 +2254,7 @@ def augment_data(
     ),
 ):
     """Augment a dataset via LLM (rephrase / translate / style)."""
-    from soup_cli.data.augment import STRATEGIES
+    from soup_cli.data.augment import STRATEGIES, has_rewritable_text
 
     if strategy not in STRATEGIES:
         console.print(
@@ -2372,6 +2372,10 @@ def augment_data(
         )
         raise typer.Exit(1)
 
+    # Rows with no rewritable text produce no variant: they are counted
+    # and reported in the summary instead of being copied. #3708
+    skipped = sum(1 for row in data if not has_rewritable_text(row))
+
     # Optional dedup
     if dedup:
         seen = set()
@@ -2409,6 +2413,10 @@ def augment_data(
             f"[green]Augmentation complete:[/] {len(data)} → {len(final_rows)} "
             f"({for_terminal(strategy)} via {for_terminal(provider)})\n"
             f"  Output: {for_terminal(written)}"
+        )
+    if skipped:
+        console.print(
+            f"[yellow]Skipped {skipped} row(s) with no rewritable text.[/]"
         )
 
 
