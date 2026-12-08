@@ -2390,10 +2390,6 @@ def augment_data(
     else:
         final_rows = data + augmented
 
-    if not augmented:
-        console.print("[red]No usable rows produced.[/]")
-        raise typer.Exit(1)
-
     # Atomic write (cwd-contained + symlink-rejected) via the shared helper.
     from soup_cli.utils.paths import atomic_write_text
 

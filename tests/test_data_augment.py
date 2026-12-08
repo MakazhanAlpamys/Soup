@@ -5,6 +5,8 @@ import json
 import pytest
 from typer.testing import CliRunner
 
+from tests.conftest import strip_ansi
+
 from soup_cli.cli import app
 
 runner = CliRunner()
@@ -455,7 +457,7 @@ class TestChatAugmentCLI:
             assert [t["role"] for t in row["messages"]] == ["user", "assistant"]
             assert all(t["content"] == "REWRITTEN" for t in row["messages"])
 
-    def test_no_rewritable_rows_exits_1_without_output(
+    def test_no_rewritable_rows_skips_all_and_still_writes_input(
         self, tmp_path, monkeypatch
     ):
         calls = self._provider_stub(monkeypatch)
@@ -471,9 +473,13 @@ class TestChatAugmentCLI:
                 "--strategy", "rephrase", "--count", "2",
             ],
         )
-        assert result.exit_code == 1, result.output
-        assert "No usable rows produced" in result.output
-        assert not (tmp_path / out).exists()
+        assert result.exit_code == 0, result.output
+        assert "Skipped 1 row" in strip_ansi(result.output)
+        rows = [
+            json.loads(line)
+            for line in (tmp_path / out).read_text().splitlines()
+        ]
+        assert rows == [{"messages": [{"role": "user", "content": ""}]}]
         assert calls == []
 
     def test_mixed_file_reports_skipped(self, tmp_path, monkeypatch):
@@ -500,7 +506,7 @@ class TestChatAugmentCLI:
             ],
         )
         assert result.exit_code == 0, result.output
-        assert "Skipped 1 row" in result.output
+        assert "Skipped 1 row" in strip_ansi(result.output)
         rows = [
             json.loads(line) for line in (tmp_path / out).read_text().splitlines()
         ]
