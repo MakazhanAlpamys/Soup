@@ -57,6 +57,32 @@ def test_detect_base_model_missing_file(tmp_path: Path):
     assert _detect_base_model(config) is None
 
 
+def test_detect_base_model_utf8_bom(tmp_path: Path):
+    """#3722: a BOM-prefixed adapter_config.json must still decode."""
+    config = tmp_path / "adapter_config.json"
+    config.write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps({"base_model_name_or_path": "meta-llama/Llama-3.1-8B"}).encode("utf-8")
+    )
+    assert _detect_base_model(config) == "meta-llama/Llama-3.1-8B"
+
+
+def test_detect_base_model_non_utf8(tmp_path: Path):
+    """#3722: UTF-16 (or other non-UTF-8) config returns None, no traceback."""
+    config = tmp_path / "adapter_config.json"
+    config.write_text(
+        json.dumps({"base_model_name_or_path": "meta-llama/Llama-3.1-8B"}), encoding="utf-16"
+    )
+    assert _detect_base_model(config) is None
+
+
+def test_detect_base_model_non_object_json(tmp_path: Path):
+    """#3722: JSON array config returns None instead of AttributeError."""
+    config = tmp_path / "adapter_config.json"
+    config.write_text("[]")
+    assert _detect_base_model(config) is None
+
+
 # --- CLI validation ---
 
 def test_merge_missing_adapter():
@@ -82,6 +108,39 @@ def test_merge_no_base_model_detected(tmp_path: Path):
     result = runner.invoke(app, ["merge", "--adapter", str(adapter_dir)])
     assert result.exit_code == 1
     assert "base" in result.output.lower()
+
+
+def test_merge_no_base_model_detected_utf16_config(tmp_path: Path):
+    """#3722: non-UTF-8 config exits with the clean --base message, not a traceback."""
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text(
+        json.dumps({"base_model_name_or_path": "meta-llama/Llama-3.1-8B"}),
+        encoding="utf-16",
+    )
+    result = runner.invoke(app, ["merge", "--adapter", str(adapter_dir)])
+    assert result.exit_code == 1
+    assert "cannot detect base model" in result.output.lower()
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+
+
+def test_merge_vocab_expansion_refusal_with_utf8_bom(tmp_path: Path):
+    """#3722: BOM-prefixed config must not bypass the expanded-vocab refusal."""
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_bytes(
+        b"\xef\xbb\xbf"
+        + json.dumps({
+            "base_model_name_or_path": "meta-llama/Llama-3.1-8B",
+            "vocab_expansion": 1024,
+        }).encode("utf-8")
+    )
+    result = runner.invoke(
+        app,
+        ["merge", "--adapter", str(adapter_dir), "--base", "meta-llama/Llama-3.1-8B"]
+    )
+    assert result.exit_code == 1
+    assert "expanded vocabularies" in result.output.lower()
 
 
 def test_merge_invalid_dtype(tmp_path: Path):
