@@ -206,7 +206,7 @@ def merge(
         )
         raise typer.Exit(1)
     try:
-        cfg_data = json.loads(adapter_config_path.read_text(encoding="utf-8"))
+        cfg_data = json.loads(adapter_config_path.read_text(encoding="utf-8-sig"))
         if isinstance(cfg_data, dict) and cfg_data.get("vocab_expansion"):
             console.print(
                 "[red]soup merge does not support adapters with expanded vocabularies (#3089).[/]"
@@ -484,15 +484,17 @@ def _report_complete(output_path: Path) -> None:
 def _detect_base_model(adapter_config_path: Path) -> Optional[str]:
     """Read base_model_name_or_path from adapter_config.json."""
     try:
-        with open(adapter_config_path, encoding="utf-8") as f:
+        with open(adapter_config_path, encoding="utf-8-sig") as f:
             config = json.load(f)
+        if not isinstance(config, dict):
+            return None
         from soup_cli.utils.mlx_reward import refuse_reward_artifact
 
         base = config.get("base_model_name_or_path")
         if isinstance(base, str):
             refuse_reward_artifact(base)
         return base
-    except (json.JSONDecodeError, OSError):
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
 
 

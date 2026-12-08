@@ -57,6 +57,29 @@ def test_detect_base_model_missing_file(tmp_path: Path):
     assert _detect_base_model(config) is None
 
 
+def test_detect_base_model_bom(tmp_path: Path):
+    """#3722: a UTF-8 BOM must not hide base_model_name_or_path."""
+    config = tmp_path / "adapter_config.json"
+    config.write_bytes(
+        json.dumps({"base_model_name_or_path": "meta-llama/Llama-3.1-8B"}).encode("utf-8-sig")
+    )
+    assert _detect_base_model(config) == "meta-llama/Llama-3.1-8B"
+
+
+def test_detect_base_model_utf16(tmp_path: Path):
+    """#3722: non-UTF-8 config must return None, not raise UnicodeDecodeError."""
+    config = tmp_path / "adapter_config.json"
+    config.write_bytes(json.dumps({"base_model_name_or_path": "org/m"}).encode("utf-16"))
+    assert _detect_base_model(config) is None
+
+
+def test_detect_base_model_non_object_json(tmp_path: Path):
+    """#3722: non-object JSON must return None, not raise AttributeError."""
+    config = tmp_path / "adapter_config.json"
+    config.write_text("[]", encoding="utf-8")
+    assert _detect_base_model(config) is None
+
+
 # --- CLI validation ---
 
 def test_merge_missing_adapter():
@@ -82,6 +105,46 @@ def test_merge_no_base_model_detected(tmp_path: Path):
     result = runner.invoke(app, ["merge", "--adapter", str(adapter_dir)])
     assert result.exit_code == 1
     assert "base" in result.output.lower()
+
+
+def test_merge_bom_vocab_expansion_refused(tmp_path: Path):
+    """#3722: a BOM must not let a vocab_expansion adapter past the refusal."""
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_bytes(
+        json.dumps(
+            {"base_model_name_or_path": "org/model", "vocab_expansion": True}
+        ).encode("utf-8-sig")
+    )
+    result = runner.invoke(
+        app, ["merge", "--adapter", str(adapter_dir), "--base", "org/model"]
+    )
+    assert result.exit_code == 1
+    assert "expanded vocabularies" in result.output.lower()
+
+
+def test_merge_utf16_config_clean_error(tmp_path: Path):
+    """#3722: UTF-16 config without --base fails cleanly, no traceback."""
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_bytes(
+        json.dumps({"base_model_name_or_path": "org/m"}).encode("utf-16")
+    )
+    result = runner.invoke(app, ["merge", "--adapter", str(adapter_dir)])
+    assert result.exit_code == 1
+    assert "cannot detect base model" in result.output.lower()
+    assert "unicodedecodeerror" not in result.output.lower()
+
+
+def test_merge_list_config_clean_error(tmp_path: Path):
+    """#3722: non-object JSON config without --base fails cleanly, no traceback."""
+    adapter_dir = tmp_path / "adapter"
+    adapter_dir.mkdir()
+    (adapter_dir / "adapter_config.json").write_text("[]", encoding="utf-8")
+    result = runner.invoke(app, ["merge", "--adapter", str(adapter_dir)])
+    assert result.exit_code == 1
+    assert "cannot detect base model" in result.output.lower()
+    assert "attributeerror" not in result.output.lower()
 
 
 def test_merge_invalid_dtype(tmp_path: Path):
