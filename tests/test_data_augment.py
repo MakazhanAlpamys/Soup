@@ -5,9 +5,8 @@ import json
 import pytest
 from typer.testing import CliRunner
 
-from tests.conftest import strip_ansi
-
 from soup_cli.cli import app
+from tests.conftest import strip_ansi
 
 runner = CliRunner()
 
