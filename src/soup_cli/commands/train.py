@@ -9,20 +9,23 @@ import logging
 import os
 import re
 import sys
+from csv import Error as CsvError
 from pathlib import Path
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import typer
 from rich.console import Console
 from rich.markup import escape as markup_escape
 from rich.panel import Panel
 
+from soup_cli.commands.train_preflight_result import active_preflight, train_preflight_result
 from soup_cli.config.loader import load_config
 from soup_cli.data.loader import (
     PREFERENCE_PAIR_TASKS,
     data_config_for_task,
     load_dataset,
     task_preserves_source_columns,
+    validate_mlx_reward_load,
 )
 from soup_cli.monitoring.display import TrainingDisplay
 from soup_cli.trainer.classifier import CLASSIFICATION_TASKS
@@ -38,6 +41,7 @@ from soup_cli.utils.gpu import (
     detect_device,
     get_gpu_info,
 )
+from soup_cli.utils.lora_scaling import lora_scaling_factor
 
 if TYPE_CHECKING:  # pragma: no cover - type hints only, no runtime import
     from soup_cli.config.schema import SoupConfig
@@ -56,6 +60,62 @@ console = Console()
 # tables live with the shared estimate in utils/hardware_fit.py (#2049).
 _HW_FIT_DEQUANTIZED_ON_LOAD = {"mxfp4": "MXFP4", "fp8": "FP8"}
 
+# #1884: the signature test requires an explicit decision for every option.
+REFUSED_CLOUD_FLAGS = frozenset({
+    "dry_run",
+    "resume",
+    "wandb",
+    "tensorboard",
+    "tracker",
+    "deepspeed",
+    "fsdp",
+    "gpus",
+    "no_reexec",  # Refused with its owning --gpus option.
+    "gate",
+    "push_as",
+    "hf_resume",
+    "find_lr",
+    "trust_remote_code",
+    "profile_run",
+    "allow_oom_attempt",
+    "diagnose_gate",
+    "diagnose_gate_require_all_modes",
+    "annex_xi",
+    "repro_receipt",
+    "capture_activations",
+    "capture_prompts",  # Refused with its owning --capture-activations option.
+    "track_energy",
+    "energy_country",  # Refused with its owning --track-energy option.
+    "energy_out",
+})
+
+FORWARDED_OR_EARLIER_CLOUD_FLAGS = frozenset({
+    "config",
+    "name",
+    "cloud",
+    "gpu",
+    "cloud_submit",
+    "yes",
+    "nodes",
+    "node_rank",
+    "master_addr",
+    "master_port",
+    "push_public",  # Requires --push-as, which the cloud branch refuses.
+    "find_lr_start",
+    "find_lr_end",
+    "find_lr_steps",
+    "find_lr_output",
+    "echo_trap_tokenizer_aware",
+    "reward_hack_detector",
+    "reward_hack_halt",
+    "reward_hack_mitigation",
+    "minillm_on_policy",
+    "replay",
+    "replay_ratio",
+    "replay_seed",
+    "result_json",  # The preflight wrapper refuses cloud before train dispatch.
+})
+
 _UNWIRED_TRAINING_TUNABLES: tuple[str, ...] = (
     # Group B tunables (forgetting_eval_steps, forgetting_benchmark, forgetting_stop,
     # checkpoint_eval_steps, checkpoint_eval_metric, checkpoint_eval_tasks,
@@ -73,6 +133,26 @@ def _stdin_isatty() -> bool:
     return sys.stdin.isatty()
 
 
+def _refuse_cloud_flags(flags: list[str]) -> None:
+    one = len(flags) == 1
+    if set(flags) <= {"--push-as", "--gate"}:
+        detail = (
+            f"{'it runs' if one else 'they run'} locally, against local files and a local HF repo, "
+            f"and a cloud run would silently ignore {'it' if one else 'them'}."
+        )
+    else:
+        detail = (
+            "--cloud runs 'soup train --config <yaml> --yes' remotely "
+            "and forwards nothing else."
+        )
+    console.print(
+        f"[red]{markup_escape(', '.join(flags))} {'is' if one else 'are'} "
+        f"not supported with --cloud:[/] {detail} "
+        f"Run without --cloud, or drop {'the flag' if one else 'the flags'}."
+    )
+    raise typer.Exit(2)
+
+
 def _confirm_start_training() -> None:
     """Refuse on a non-TTY stdin (#1913) or ask for interactive confirmation."""
     from soup_cli.utils.exit_codes import EXIT_USAGE_ERROR
@@ -87,6 +167,61 @@ def _confirm_start_training() -> None:
     if not typer.confirm("Start training?", default=True):
         console.print("[yellow]Cancelled.[/]")
         raise typer.Exit()
+
+
+# Final artifacts a fresh SFT save writes into the output directory. A fresh
+# run over a directory that already holds them replaces them (#3299).
+_FINAL_ADAPTER_FILES = (
+    "adapter_model.safetensors",
+    "adapter_config.json",
+    "tokenizer_config.json",
+    "tokenizer.json",
+    "training_args.bin",
+    "soup_run.json",
+)
+
+
+def _warn_existing_output_files(
+    cfg: "SoupConfig", *, resume: str | None, hf_resume: bool
+) -> None:
+    """Warn when a fresh SFT run would replace files already in its output dir.
+
+    Only the fresh path warns: a resumed run is expected to pick up where the
+    previous run left off. The destination is resolved exactly as the SFT
+    setup resolves it, so the notice names the directory the save will use.
+    In a multi-worker launch every worker reaches this point, so only the
+    chief worker prints — one notice per run, before setup. The destination
+    is rendered as literal terminal text, so a path containing Rich markup
+    or an emoji alias appears exactly as supplied.
+    """
+    if cfg.task != "sft" or cfg.backend != "transformers":
+        return
+    if resume is not None or hf_resume:
+        return
+    if not _is_chief_worker():
+        return
+    from rich.text import Text
+
+    from soup_cli.utils.terminal import terminal_text
+    from soup_cli.utils.training_output import training_output_dir
+
+    destination = training_output_dir(cfg.output, cfg.experiment_name)
+    existing = [
+        name for name in _FINAL_ADAPTER_FILES if Path(destination, name).is_file()
+    ]
+    if not existing:
+        return
+    if len(existing) == 1:
+        names = existing[0]
+    else:
+        names = ", ".join(existing[:-1]) + f" and {existing[-1]}"
+    console.print(
+        Text.assemble(
+            ("Warning: ", "yellow"),
+            terminal_text(destination),
+            f" already has {names}. This run may replace them.",
+        )
+    )
 
 
 def _preflight_config_eval_gate(cfg: "SoupConfig") -> None:
@@ -139,11 +274,21 @@ def _nondefault_unwired_training_settings(training_config) -> list[str]:
 
 UNSUPPORTED_RESUME_TASKS: frozenset[str] = frozenset({"unlearn"})
 
+#: The runs that ``--resume`` and ``--hf-resume`` refuse, for both help texts
+#: (#3086 T-3): the ReLoRA check in ``train`` and each branch of
+#: :func:`_resume_refusal`. A refusal added there is named here too.
+RESUME_REFUSED_RUNS_HELP = (
+    "training.relora_steps is configured, for task: unlearn or task: ppo, and on "
+    "backend: mlx for a full fine-tune (lora.r: 0) or task: grpo"
+)
+
 
 def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
     """Why ``flag`` (``--resume`` / ``--hf-resume``) cannot run for ``cfg``, or None."""
     if cfg.task in UNSUPPORTED_RESUME_TASKS:
         return f"{flag} is not supported for task {cfg.task!r}"
+    if cfg.task == "embedding" and cfg.backend == "mlx":
+        return f"{flag} is not supported for task 'embedding' on backend 'mlx'"
     if cfg.task == "sft" and cfg.backend == "mlx" and cfg.training.lora.r == 0:
         from soup_cli.trainer.mlx_full import RESUME_REFUSAL as FULL_RESUME_REFUSAL
 
@@ -152,6 +297,10 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
         # #1976: the native MLX GRPO loop saves the adapter only. The message
         # lives with the trainer (imported lazily: it pulls in mlx-free code only).
         from soup_cli.trainer.mlx_grpo import RESUME_REFUSAL
+
+        return RESUME_REFUSAL.replace("--resume", flag, 1)
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        from soup_cli.trainer.mlx_reward_model import RESUME_REFUSAL
 
         return RESUME_REFUSAL.replace("--resume", flag, 1)
     if cfg.task == "ppo":
@@ -204,6 +353,69 @@ def _format_duration_display(result: dict) -> str:
     hours = int(duration_secs // 3600)
     minutes = int((duration_secs % 3600) // 60)
     return f"{hours}h {minutes}m" if hours > 0 else f"{minutes}m"
+
+
+def _completion_commands(
+    output_dir: object,
+    merge_note: str | None = None,
+    *,
+    windows_separators: bool | None = None,
+    backend_hint: str = "",
+    dequantize_hint: str = "",
+) -> str:
+    """The follow-up commands of the completion panel, as Rich markup.
+
+    ``output_dir`` is the config's ``output``. The commands are for pasting into a shell of
+    unknown kind, so the path goes through ``paste_arg`` (same text for POSIX shells,
+    PowerShell and cmd.exe). When no such spelling exists, prose refers to the Output path
+    in the panel. ``for_terminal`` keeps Rich markup and control characters in the path
+    from reaching the console. ``merge_note`` replaces the
+    ``soup merge`` line when the output needs no merge. ``windows_separators`` (default:
+    this host spells paths with backslashes) writes a nested path with forward slashes.
+    ``backend_hint`` (`` --backend mlx``) follows ``soup chat`` and ``soup merge``, and
+    ``dequantize_hint`` (`` --dequantize``) follows the merge adapter argument; both are
+    fixed flags that the caller derives from the config, not text from it.
+    """
+    from soup_cli.utils.paths import paste_arg
+    from soup_cli.utils.terminal import for_terminal
+
+    if windows_separators is None:
+        windows_separators = os.sep == "\\"
+    spelled = paste_arg(output_dir, windows_separators=windows_separators)
+    if spelled is None:
+        chat_options = f" and add {backend_hint.strip()}" if backend_hint else ""
+        merge_options = " and ".join(
+            option.strip() for option in (backend_hint, dequantize_hint) if option
+        )
+        merge_flags = f" and add {merge_options}" if merge_options else ""
+        return "\n".join((
+            f"Quick test: For soup chat, use the Output path above as --model{chat_options}.",
+            "Push to HF: For soup push, use the Output path above as --model "
+            "and supply the repository ID with --repo.",
+            merge_note if merge_note is not None else (
+                "Merge LoRA: For soup merge, use the Output path above as --adapter"
+                f"{merge_flags}."
+            ),
+            "Export GGUF: For soup export, use the Output path above as --model.",
+            "[dim]Use your shell's quoting rules for the Output path. "
+            "Enter the original value from your config if the display shows escapes.[/]",
+        ))
+
+    shown = for_terminal(spelled)
+    merge_line = (
+        merge_note
+        if merge_note is not None
+        else (
+            f"[bold]Merge LoRA:[/]  soup merge{backend_hint} --adapter {shown}"
+            f"{dequantize_hint}"
+        )
+    )
+    return "\n".join((
+        f"Quick test:  [bold]soup chat{backend_hint} --model {shown}[/]",
+        f"Push to HF:  [bold]soup push --model {shown}[/]",
+        merge_line,
+        f"Export GGUF: [bold]soup export --model {shown}[/]",
+    ))
 
 
 def _run_auto_eval_after_training(
@@ -303,6 +515,12 @@ def _train_sample_count(dcfg, dataset) -> int:
     return count if valid else rows
 
 
+def _record_preflight_refusal(code: str) -> None:
+    receipt = active_preflight()
+    if receipt is not None:
+        receipt.refuse(code)
+
+
 def _validate_classification_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
     """Validate sequence classification rows upfront if task is in CLASSIFICATION_TASKS."""
     if cfg.task in CLASSIFICATION_TASKS:
@@ -316,6 +534,7 @@ def _validate_classification_dataset_if_applicable(cfg: Any, dataset: dict) -> N
             console.print(
                 f"[red]Error validating {cfg.task} dataset:[/] {escape(str(exc))}"
             )
+            _record_preflight_refusal("soup.data.invalid")
             raise typer.Exit(1) from exc
 
 
@@ -330,6 +549,7 @@ def _validate_csm_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
         validate_csm_dataset(dataset)
     except ValueError as exc:
         console.print(f"[red]Error validating CSM dataset:[/] {escape(str(exc))}")
+        _record_preflight_refusal("soup.data.invalid")
         raise typer.Exit(1) from exc
 
 
@@ -341,6 +561,11 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
     from soup_cli.data.loader import last_load_outcome
 
     outcome = last_load_outcome()
+    try:
+        validate_mlx_reward_load(cfg, outcome)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
     fmt = outcome.fmt or cfg.data.format
 
     # kto rows must be {prompt, completion, label}; auto-detection may pick a
@@ -358,6 +583,7 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
                     f"format {markup_escape(repr(fmt))} lacks prompt, completion or label. "
                     "Use data.format: kto with kto rows."
                 )
+                _record_preflight_refusal("soup.data.invalid")
                 raise typer.Exit(1)
         return
 
@@ -372,6 +598,7 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
                 f"format {markup_escape(repr(fmt))} lacks prompt, chosen or rejected. "
                 "Use data.format: dpo with preference-pair rows."
             )
+            _record_preflight_refusal("soup.data.invalid")
             raise typer.Exit(1)
     if not dataset.get("train") and outcome.first_drop is not None:
         console.print(
@@ -379,6 +606,7 @@ def _validate_preference_dataset_if_applicable(cfg: Any, dataset: dict) -> None:
             f"{markup_escape(repr(fmt))} must provide prompt, chosen and rejected. "
             "Use data.format: dpo with preference-pair rows."
         )
+        _record_preflight_refusal("soup.data.empty_train")
         raise typer.Exit(1)
 
 
@@ -418,6 +646,7 @@ def _refuse_empty_train(dcfg, dataset) -> None:
             "media files."
         )
     console.print(message)
+    _record_preflight_refusal("soup.data.empty_train")
     raise typer.Exit(1)
 
 
@@ -555,6 +784,97 @@ class _FitDecision:
     student_required_gb: float | None = None
 
 
+def _auto_fp16_pick_keeps_fp32(cfg) -> bool:
+    """Whether this run's auto fp16 pick keeps peft's fp32 non-quantised weights.
+
+    ``trainer/sft.py``'s ``_kbit_compute_dtype`` passes ``prefer_fp16=not bf16`` to
+    ``kbit_compute_dtype``. On a bf16 card whose pick is fp16 (a quirk family such
+    as Qwen2.5) the trainer therefore loads fp32 embeddings, norms and head, so the
+    pre-flight must price them (#3044). This is called only from the train pre-flight,
+    which already knows its card; callers that know no card keep their old answer.
+    """
+    if not getattr(getattr(cfg, "training", None), "auto_mixed_precision", False):
+        return False
+    try:
+        import torch
+
+        major, minor = torch.cuda.get_device_capability()
+        cc = float(f"{major}.{minor}")
+        from soup_cli.utils.mixed_precision import pick_mixed_precision
+
+        return pick_mixed_precision(str(getattr(cfg, "base", "") or ""), cc) != "bf16"
+    except (RuntimeError, AssertionError, OSError, TypeError, ValueError):
+        return False
+
+
+def _packed_lora_preflight(
+    cfg,
+    *,
+    allow_oom_attempt: bool,
+    trust_remote_code: bool = False,
+    sharding: str | None = None,
+) -> bool:
+    """``training.packed_lora``: refuse, before anything is loaded, a run the kernels cannot take.
+
+    Checks the machine, the model's config and the settings (``kernels/packed_lora/preflight.py``)
+    and prints the plan. A run the kernels cannot take stops here with the reasons, or, under
+    ``on_unsupported: stock``, says so and trains with the stock step. Memory that is not free
+    right now (pinned host RAM, GPU memory) is refused unless ``--allow-oom-attempt``.
+
+    Returns whether the kernels will run the step. The generic hardware-fit estimate prices a run
+    that checkpoints its activations and builds its logits, which the kernels do neither of, so
+    for a run they take the planner's estimate is the one checked against the card and the caller
+    skips the generic one.
+    """
+    block = cfg.training.packed_lora
+    if block is None or not block.enabled:
+        return False
+    from soup_cli.kernels.packed_lora import preflight as checks
+    from soup_cli.utils.terminal import for_terminal
+
+    result = checks.preflight(
+        cfg,
+        checks.read_model_config(cfg.base, trust_remote_code),
+        checks.read_machine(),
+        sharding=sharding,
+    )
+    if result.problems:
+        if block.on_unsupported == "stock":
+            for problem in result.problems:
+                console.print(f"[yellow]Packed LoRA kernels not used:[/] {for_terminal(problem)}")
+            console.print(
+                "[yellow]training.packed_lora.on_unsupported is stock: training with the "
+                "stock step.[/]"
+            )
+            return False
+        for problem in result.problems:
+            console.print(f"[red]Packed LoRA error:[/] {for_terminal(problem)}")
+        console.print(
+            "[dim]Set training.packed_lora.on_unsupported: stock to train with the stock step "
+            "instead, or remove training.packed_lora.[/]"
+        )
+        raise typer.Exit(1)
+    for problem in result.fit_problems:
+        colour = "yellow" if allow_oom_attempt else "red"
+        console.print(f"[{colour}]Packed LoRA error:[/] {for_terminal(problem)}")
+    if result.fit_problems:
+        if not allow_oom_attempt:
+            console.print(
+                "[dim]Free the memory, lower training.packed_lora.gpu_budget_mib or the batch "
+                "size, or pass --allow-oom-attempt to try anyway.[/]"
+            )
+            raise typer.Exit(1)
+        console.print("[yellow]--allow-oom-attempt set: launching anyway.[/]")
+    if result.plan is not None:
+        console.print(f"[green]Packed LoRA kernels:[/] {for_terminal(result.plan.describe())}")
+    elif result.estimate_bytes:
+        console.print(
+            "[green]Packed LoRA kernels:[/] no GPU budget, so what fits stays resident; the "
+            f"floor is about {result.estimate_bytes >> 20} MiB at {result.tokens} tokens per step"
+        )
+    return True
+
+
 def _hardware_fit_preflight(
     cfg,
     gpu_info,
@@ -615,11 +935,15 @@ def _hardware_fit_preflight(
 
     # The card in GiB, as trainer/sft.py reads it to resolve `auto` checkpointing. A CUDA
     # card without bf16 hardware keeps peft's fp32 embeddings, norms and head (#2609).
-    kbit_fp32 = bf16_fp16_flags("cuda")[1]
+    # So does an auto_mixed_precision pick of fp16 on a bf16 card (#3044): resolve the
+    # pick here, where the card is known, rather than in the shared builder that
+    # `soup profile --config` calls without a card.
+    kbit_fp32 = bf16_fp16_flags("cuda")[1] or _auto_fp16_pick_keeps_fp32(cfg)
     inp = _hardware_fit_input_or_reason(
         cfg, gpu_memory_gb=total_bytes / 1024**3, kbit_fp32=kbit_fp32
     )
-    if isinstance(inp, FitUnavailable) and inp.field == "training.teacher_model":
+    student_only = isinstance(inp, FitUnavailable) and inp.field == "training.teacher_model"
+    if student_only:
         # #2909: a teacher the estimate cannot price; the student still can be, and a run
         # whose student alone does not fit the card is refused, as before the teacher was
         # priced. The first read already announced any Hub request.
@@ -648,12 +972,17 @@ def _hardware_fit_preflight(
         return None
     from soup_cli.utils.hardware_fit import (
         DISTILLATION_STEP,
+        VRAM_SAFETY_MARGIN,
         decide_hardware_fit,
         outside_calibrated_range,
         unextrapolated_floor,
     )
 
     report = decide_hardware_fit(inp, available_vram_gb=total_bytes / 1e9)
+    receipt = active_preflight()
+    # Publish only estimates that cover the full distillation step.
+    if receipt is not None and not student_only:
+        receipt.fit(report, VRAM_SAFETY_MARGIN)
     if report.ok:
         return None
     # The estimate is fitted on one range of runs; beyond it the same numbers are an
@@ -709,7 +1038,10 @@ def _hardware_fit_preflight(
         return decision
     _print_fit_panel(decision, report)
     if refuse:
+        _record_preflight_refusal("soup.train.hardware_fit")
         raise typer.Exit(1)
+    if receipt is not None:
+        receipt.fit_warning()
     return None
 
 
@@ -896,6 +1228,7 @@ def _realised_length_verdict(
     from soup_cli.utils.realised_length import LongestRow, longest_row_tokens
 
     inp, at_max = decision.inp, decision.report
+    receipt = active_preflight()
     max_length = inp.seq_len
     console.print(
         "[dim]Pre-flight: the run does not fit the card at data.max_length "
@@ -917,6 +1250,8 @@ def _realised_length_verdict(
             dataclasses.replace(inp, seq_len=priced),
             available_vram_gb=at_max.available_vram_gb,
         )
+        if receipt is not None:
+            receipt.fit(at_row, VRAM_SAFETY_MARGIN)
         which = (
             f"priced at {priced} tokens, the longest row; data.max_length is {max_length}"
             if priced == measured.tokens
@@ -951,6 +1286,7 @@ def _realised_length_verdict(
             at_max,
             priced_note=f"Pre-flight: not priced at the longest row of the data: {why}.",
         )
+    _record_preflight_refusal("soup.train.hardware_fit")
     raise typer.Exit(1)
 
 
@@ -1059,6 +1395,7 @@ def _describe_exception_for_tracker(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+@train_preflight_result
 def train(
     config: str = typer.Option(
         "soup.yaml",
@@ -1075,7 +1412,7 @@ def train(
     dry_run: bool = typer.Option(
         False,
         "--dry-run",
-        help="Validate config and data without training",
+        help="Validate config and data without training. Cannot be combined with --find-lr.",
     ),
     resume: str = typer.Option(
         None,
@@ -1083,7 +1420,7 @@ def train(
         "-r",
         help="Resume from checkpoint: path to checkpoint dir ('auto' for latest); "
         "on the MLX backend, a path to a .safetensors adapter file instead. "
-        "Not supported when training.relora_steps is configured",
+        f"Not supported when {RESUME_REFUSED_RUNS_HELP}",
     ),
     wandb: bool = typer.Option(
         False,
@@ -1176,7 +1513,7 @@ def train(
         help=(
             "Download the latest checkpoint branch from the --push-as repo "
             "and resume from it. Requires --push-as; not supported when "
-            "training.relora_steps is configured."
+            f"{RESUME_REFUSED_RUNS_HELP}."
         ),
     ),
     find_lr: bool = typer.Option(
@@ -1410,10 +1747,15 @@ def train(
             "(render + print the command). Lambda requires a registered SSH key."
         ),
     ),
+    result_json: Annotated[
+        bool,
+        typer.Option("--result-json", help="Emit a machine-readable dry-run result (preview)."),
+    ] = False,
 ):
     """Start training from a soup.yaml config."""
     from soup_cli.utils.launcher import validate_multi_node_options
 
+    receipt = active_preflight()
     # Refused before every other path (--cloud, --find-lr, --dry-run, the config
     # load): a visibility switch for a repository that is never created would
     # otherwise be dropped without a word.
@@ -1442,16 +1784,29 @@ def train(
         console.print(f"[red]Invalid distributed launch:[/] {markup_escape(message)}")
         raise typer.Exit(1) from exc
 
-    from soup_cli.utils.terminal import for_terminal
+    from soup_cli.utils.terminal import for_terminal, terminal_text
 
     config_path = Path(config)
     if not config_path.exists():
-        console.print(f"[red]Config not found: {for_terminal(config_path)}[/]")
+        console.print(terminal_text(f"Config not found: {config_path}", "red"))
         console.print("Run [bold]soup init[/] to create one.")
+        if receipt is not None:
+            receipt.refuse("soup.config.missing")
         raise typer.Exit(1)
 
     # --- LR range finder fast path ---
     if find_lr:
+        if dry_run:
+            # #3270: the sweep below trains the model, which a dry run promises not to do.
+            console.print(
+                "[red]--dry-run cannot be combined with --find-lr:[/] "
+                "--find-lr runs a live learning-rate sweep. Drop --find-lr to validate "
+                "the config and data, or drop --dry-run to run the sweep."
+            )
+            raise typer.Exit(2)
+        if cloud:
+            _refuse_cloud_flags(["--find-lr"])
+
         from soup_cli.utils.lr_finder import (
             LrSweepUnavailableError,
             SweepTooShortError,
@@ -1495,13 +1850,67 @@ def train(
     code_revision = capture_code_revision() if not dry_run else CodeRevision()
 
     # Load & validate config
-    console.print(f"[dim]Loading config from {for_terminal(config_path)}...[/]")
-    cfg = load_config(
-        config_path,
-        training_overrides=(
-            {"minillm_on_policy": True} if minillm_on_policy else None
-        ),
+    console.print(terminal_text(f"Loading config from {config_path}...", "dim"))
+    try:
+        cfg = load_config(
+            config_path,
+            training_overrides=(
+                {"minillm_on_policy": True} if minillm_on_policy else None
+            ),
+        )
+    except FileNotFoundError as exc:
+        if receipt is not None:
+            receipt.refuse("soup.config.missing", exc)
+        raise
+    except SystemExit as exc:
+        if receipt is not None and exc.code == 1:
+            receipt.refuse("soup.config.invalid", exc)
+        raise
+
+    # Preserve default provenance before runtime overrides assign config values.
+    default_quantization = (
+        cfg.training.quantization if "quantization" not in cfg.training.model_fields_set else None
     )
+    default_lora_values = {
+        field: getattr(cfg.training.lora, field)
+        for field in ("r", "alpha")
+        if field not in cfg.training.lora.model_fields_set
+    }
+
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        for flag, requested in (
+            ("--resume", resume), ("--hf-resume", hf_resume), ("--push-as", push_as),
+            ("--gate", gate), ("--diagnose-gate", diagnose_gate),
+            ("--capture-activations", capture_activations),
+            ("--capture-prompts", capture_prompts), ("--profile", profile_run),
+            ("--trust-remote-code", trust_remote_code),
+            ("--wandb", wandb), ("--tensorboard", tensorboard), ("--tracker", tracker),
+            ("--deepspeed", deepspeed), ("--fsdp", fsdp), ("--gpus", gpus),
+            ("--cloud", cloud), ("--cloud-submit", cloud_submit),
+        ):
+            if requested:
+                message = _resume_refusal(cfg, flag) if flag in ("--resume", "--hf-resume") else (
+                    f"MLX embedding does not support {flag}. Use the native encode API."
+                )
+                console.print(f"[red]{message}[/]")
+                raise typer.Exit(1)
+
+    # #2003: resume outranks every incompatible language-model operation.
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        for flag, enabled in (("--resume", resume), ("--hf-resume", hf_resume)):
+            if enabled:
+                console.print(_resume_refusal(cfg, flag), markup=False)
+                raise typer.Exit(1)
+        for flag, enabled in (
+            ("--push-as", push_as), ("--gate", gate),
+            ("--diagnose-gate", diagnose_gate), ("--capture-activations", capture_activations),
+        ):
+            if enabled:
+                console.print(
+                    f"MLX reward_model does not support {flag}. Remove {flag}; "
+                    "use load_reward_scorer/score_completions for scoring.", markup=False,
+                )
+                raise typer.Exit(1)
 
     # --- v0.71.36 replay passthrough ---
     try:
@@ -1513,7 +1922,44 @@ def train(
         )
     except Exception as exc:  # noqa: BLE001 — pydantic ValidationError et al.
         console.print(f"[red]{markup_escape(str(exc))}[/]")
+        if receipt is not None:
+            receipt.refuse("soup.config.invalid", exc)
         raise typer.Exit(code=2) from exc
+
+    def show_destinations() -> None:
+        from soup_cli.utils.run_destinations import describe_run_destinations
+
+        destination_config = cfg.model_dump()
+        if cloud and name and not destination_config.get("experiment_name"):
+            destination_config["experiment_name"] = name
+        data_paths, output_path, judge_hosts = describe_run_destinations(
+            destination_config, gate=gate,
+        )
+        for data_path in data_paths:
+            console.print(f"Training data: {for_terminal(data_path, single_line=True)}")
+        console.print(f"Output: {for_terminal(output_path, single_line=True)}")
+        for host in judge_hosts:
+            console.print(f"Judge host: {for_terminal(host, single_line=True)}")
+
+    if cloud:
+        show_destinations()
+
+    if receipt is not None:
+        receipt.config(cfg)
+        if cfg.training.parallelism == "pipeline" or cfg.training.use_fsdp2_compile:
+            console.print(
+                "[red]Train result JSON requires single-process settings.[/] "
+                "Disable pipeline parallelism and FSDP2 compilation for this preview."
+            )
+            receipt.refuse("soup.train.preflight_unsupported")
+            raise typer.Exit(2)
+        if cfg.training.hub != "hf":
+            console.print(
+                "[red]Train result JSON cannot size models from this configured Hub.[/] "
+                "Use an HF-backed configuration or the ordinary dry run."
+            )
+            receipt.refuse("soup.train.preflight_unsupported")
+            raise typer.Exit(2)
 
     if cfg.training.relora_steps is not None and (resume is not None or hf_resume):
         console.print(
@@ -1530,6 +1976,8 @@ def train(
         resolve_chat_template(cfg.data.chat_template)
     except KeyError as exc:
         console.print(f"[red]Invalid data.chat_template:[/] {for_terminal(exc.args[0])}")
+        if receipt is not None:
+            receipt.refuse("soup.config.invalid", exc)
         raise typer.Exit(1) from exc
 
     # v0.72.3 — --resume / --hf-resume now work with layer streaming. v0.72.0-.2
@@ -1544,6 +1992,13 @@ def train(
     # When a generator stage has no retriever model set, splice in the latest
     # RA-DIT retriever output from the Registry. A manual value always wins.
     if getattr(cfg.training, "ra_dit_stage", None) == "generator":
+        if receipt is not None and cfg.training.ra_dit_retriever_model is None:
+            console.print(
+                "[red]Train result JSON requires an explicit RA-DIT retriever.[/] "
+                "Set training.ra_dit_retriever_model before the dry run."
+            )
+            receipt.refuse("soup.train.preflight_unsupported")
+            raise typer.Exit(2)
         from soup_cli.utils.ra_dit_run import autolink_generator_retriever
 
         advisory = autolink_generator_retriever(cfg)
@@ -1636,19 +2091,42 @@ def train(
                 f"[red]Invalid --cloud / --gpu:[/] {markup_escape(str(exc))}"
             )
             raise typer.Exit(2) from exc
-        # #1430: --push-as and --gate are handled after this branch, so they
-        # would be dropped with no message. Refuse rather than run without them.
-        dropped = [name for name, on in (("--push-as", push_as), ("--gate", gate)) if on]
-        if dropped:
-            one = len(dropped) == 1
+        if cloud_submit and dry_run:
             console.print(
-                f"[red]{markup_escape(', '.join(dropped))} {'is' if one else 'are'} "
-                f"not supported with --cloud:[/] {'it runs' if one else 'they run'} "
-                "locally, against local files and a local HF repo, and a cloud run "
-                f"would silently ignore {'it' if one else 'them'}. Run without "
-                f"--cloud, or drop {'the flag' if one else 'the flags'}."
+                "[red]--dry-run cannot be combined with --cloud-submit:[/] "
+                "drop --cloud-submit to preview the plan."
             )
             raise typer.Exit(2)
+
+        # #1430 and #1884: these CLI options cannot act on the remote command.
+        dropped = [
+            flag
+            for flag, on in (
+                ("--push-as", push_as),
+                ("--gate", gate),
+                ("--resume", resume is not None),
+                ("--hf-resume", hf_resume),
+                ("--wandb", wandb),
+                ("--tensorboard", tensorboard),
+                ("--tracker", tracker is not None),
+                ("--deepspeed", deepspeed is not None),
+                ("--fsdp", fsdp is not None),
+                ("--gpus", gpus is not None),
+                ("--trust-remote-code", trust_remote_code),
+                ("--profile", profile_run),
+                ("--allow-oom-attempt", allow_oom_attempt),
+                ("--diagnose-gate", diagnose_gate is not None),
+                ("--diagnose-gate-require-all-modes", diagnose_gate_require_all_modes),
+                ("--annex-xi", annex_xi is not None),
+                ("--repro-receipt", repro_receipt is not None),
+                ("--capture-activations", capture_activations is not None),
+                ("--track-energy", track_energy),
+                ("--energy-out", energy_out is not None),
+            )
+            if on
+        ]
+        if dropped:
+            _refuse_cloud_flags(dropped)
         try:
             # #1430: the stub carries the *effective* config — the loaded object
             # with every override above already applied — because embedding the
@@ -1656,13 +2134,27 @@ def train(
             # this is still free: a paid boot cannot fix a missing data file.
             import yaml
 
+            from soup_cli.cloud._local_inputs import prepare_local_train_inputs
             from soup_cli.cloud._shipped import refuse_unshipped_inputs
             from soup_cli.config.loader import load_config_from_string
 
+            if name and not cfg.experiment_name:
+                cfg.experiment_name = name
+
+            local_train_inputs = prepare_local_train_inputs(cfg)
+
+            if cloud == "runpod" and local_train_inputs:
+                raise ValueError(
+                    "--cloud runpod does not ship local data.train files; "
+                    "use a Hub dataset id or --cloud lambda|modal"
+                )
+
             refuse_unshipped_inputs(cfg)
+
             effective_yaml = yaml.safe_dump(
                 cfg.model_dump(mode="json"), sort_keys=False, allow_unicode=True,
             )
+
             # The overrides above are assigned after the load and the models do not
             # validate on assignment, so no validator has seen this config. The
             # remote `soup train` loads the text through all of them: do it here,
@@ -1674,32 +2166,55 @@ def train(
                     "the effective config (the file with the command-line overrides "
                     f"applied) would be refused on the remote machine: {exc}"
                 ) from exc
+
+
             # We call the generic-shaped plan function dynamically
             plan_func = getattr(cloud_mod, f"plan_{cloud}_run", None)
             if plan_func is None:
                 raise ValueError(f"cloud backend {cloud!r} has no plan function")
+
+            plan_kwargs = {
+                "gpu": gpu,
+                "output_dir": cfg.output,
+                "soup_version": _soup_version,
+                "config_yaml": effective_yaml,
+            }
+
+            if cloud in {"lambda", "modal"}:
+                plan_kwargs["local_train_inputs"] = local_train_inputs
+
             plan = plan_func(
                 str(config_path),
-                gpu=gpu,
-                output_dir=cfg.output,
-                soup_version=_soup_version,
-                config_yaml=effective_yaml,
+                **plan_kwargs,
             )
             stub_realpath = cloud_mod.write_stub(plan)
         except (ValueError, TypeError) as exc:
             console.print(f"[red]Cloud plan failed:[/] {markup_escape(str(exc))}")
             raise typer.Exit(2) from exc
 
+        from soup_cli.utils.terminal import for_terminal as _plan_text
+
+        input_summary = (
+            "\n".join(
+                f"  {_plan_text(item.remote_path, single_line=True)} — "
+                f"{item.size_bytes:,} bytes"
+                for item in plan.local_train_inputs
+            )
+            or "  None"
+        )
+
         console.print(
             Panel(
                 f"Cloud:    [bold]{markup_escape(cloud)}[/]\n"
                 f"GPU:      [bold]{markup_escape(plan.gpu)}[/]\n"
                 f"Stub:     [bold]{markup_escape(os.path.relpath(stub_realpath))}[/]\n"
-                f"Output:   [bold]{markup_escape(plan.output_dir)}[/]\n\n"
-                f"[bold]Run:[/] {markup_escape(plan.run_command)}",
+                f"Output:   [bold]{_plan_text(plan.output_dir, single_line=True)}[/]\n"
+                f"Inputs:\n{input_summary}\n\n"
+                f"[bold]Run:[/] {_plan_text(plan.run_command)}",
                 title=f"[bold green]soup train --cloud {markup_escape(cloud)}[/]",
             )
         )
+
         if cloud_submit:
             try:
                 submit_func = getattr(cloud_mod, f"submit_{cloud}_run", None)
@@ -1718,6 +2233,21 @@ def train(
             "command above (or re-run with --cloud-submit)."
         )
         raise typer.Exit(0)
+
+    # --- Layer streaming is single-process (#2585) ---
+    # The earliest point that knows WORLD_SIZE: after the config is loaded and the cloud
+    # hand-off (which runs elsewhere), before the dataset, the Hub resume pull, the run
+    # record and any model work. The trainer setup repeats the check for callers that
+    # never come through this command. Not a config validator: other commands load the
+    # same config in shells where a launcher variable may be left over.
+    if getattr(cfg.training, "stream_layers", False):
+        from soup_cli.trainer.stream_setup import refuse_if_distributed_launch
+
+        try:
+            refuse_if_distributed_launch()
+        except ValueError as exc:
+            console.print(f"[red]{markup_escape(str(exc))}[/]")
+            raise typer.Exit(1) from exc
 
     # --- --push-as / --hf-resume validation ---
     if push_as:
@@ -1742,12 +2272,14 @@ def train(
     # --- Eval-gate shortcut: --gate <path> sets training.eval_gate ---
     if gate:
         from soup_cli.config.eval_gate_support import eval_gate_refusal
+        from soup_cli.config.loader import print_config_refusal
         from soup_cli.config.schema import EvalGateConfig
         from soup_cli.eval.gate import load_suite
 
         refusal = eval_gate_refusal(task=cfg.task, backend=cfg.backend)
         if refusal is not None:
-            console.print(f"[red]{for_terminal(refusal)}[/]")
+            # The lines the same gate gets when it is set in the config file.
+            print_config_refusal(refusal)
             raise typer.Exit(1)
 
         try:
@@ -1760,6 +2292,8 @@ def train(
         console.print(f"[green]Eval gate enabled[/] with suite: {gate}")
     else:
         _preflight_config_eval_gate(cfg)
+
+    show_destinations()
 
     # Honesty guard: these staged flags are accepted but not enforced mid-training in
     # this build. Their tuning knobs, forgetting_threshold included (#1814), are
@@ -1777,6 +2311,15 @@ def train(
 
     # --- Resolve resume checkpoint (fail fast before heavy operations) ---
     resume_from = _resolve_resume_or_exit(resume, cfg)
+
+    from soup_cli.utils.training_output import training_output_dir
+
+    run_output_dir = training_output_dir(
+        cfg.output,
+        cfg.experiment_name,
+        backend=cfg.backend,
+        task=cfg.task,
+    )
 
     # --- HF auto-resume: pull latest checkpoint branch into output dir ---
     if hf_resume and push_as and resume_from is None:
@@ -1796,7 +2339,7 @@ def train(
         else:
             local_ckpt = prepare_hf_resume(
                 repo_id=push_as,
-                output_dir=cfg.output,
+                output_dir=run_output_dir,
                 token=hf_token,
                 endpoint=hf_endpoint,
             )
@@ -2082,6 +2625,8 @@ def train(
 
     # Detect hardware with backend awareness
     device, device_name = detect_device(backend=cfg.backend)
+    if receipt is not None:
+        receipt.device(device_name)
     gpu_info = get_gpu_info(backend=cfg.backend)
 
     configure_mps_async_load(device)
@@ -2106,28 +2651,57 @@ def train(
     # outside its range, or a quantization with no memory model such as hqq:*)
     # it says the fit is not checked and why.
     sharding, sharded_processes = _preflight_sharding(fsdp, ds_config_path, num_gpus, nodes)
-    # A refusal of a run that pads to its longest row is held back until the data is loaded
-    # and its longest row is known (`_realised_length_verdict`, below); anything else the
-    # pre-flight decides here, as before.
     fit_identity = None
-    fit_deferred = _hardware_fit_preflight(
+    fit_deferred = None
+    # training.packed_lora prices its own run (the planner's estimate against the card).
+    packed_lora_runs = _packed_lora_preflight(
         cfg,
-        gpu_info,
         allow_oom_attempt=allow_oom_attempt,
-        sharding=sharding,
-        num_processes=sharded_processes,
-        defer_refusal_to_data=True,
+        trust_remote_code=trust_remote_code,
+        sharding=f"--fsdp {fsdp}" if fsdp else ("--deepspeed" if ds_config_path else None),
     )
+    if not packed_lora_runs:
+        # A refusal of a run that pads to its longest row is held back until the data is loaded
+        # and its longest row is known (`_realised_length_verdict`, below); anything else the
+        # pre-flight decides here, as before.
+        fit_deferred = _hardware_fit_preflight(
+            cfg,
+            gpu_info,
+            allow_oom_attempt=allow_oom_attempt,
+            sharding=sharding,
+            num_processes=sharded_processes,
+            defer_refusal_to_data=True,
+        )
 
     backend_label = cfg.backend
     if cfg.backend == "unsloth":
         backend_label = "unsloth [green](fast mode)[/]"
 
     quant_label = cfg.training.quantization
+    if quant_label == default_quantization:
+        quant_label += " (default)"
     if cfg.training.quantization_aware == "quest":
         quant_label = "mixed W4/A4+A16 (QuEST fake quant)"
     elif cfg.training.quantization_aware:
         quant_label += " + QAT"
+
+    lora_cfg = cfg.training.lora
+    rank_label = f"r={lora_cfg.r}"
+    alpha_label = f"alpha={lora_cfg.alpha}"
+    if lora_cfg.r == default_lora_values.get("r"):
+        rank_label += " (default)"
+    if lora_cfg.alpha == default_lora_values.get("alpha"):
+        alpha_label += " (default)"
+    lora_label = f"{rank_label}, {alpha_label}"
+    if lora_cfg.r > 0:
+        try:
+            lora_scale = lora_scaling_factor(
+                lora_cfg.r, lora_cfg.alpha, use_rslora=lora_cfg.use_rslora,
+            )
+        except OverflowError:
+            lora_label += ", scale=out of range"
+        else:
+            lora_label += f", scale={lora_scale:.6g}"
 
     # v0.53.2 review-fix: classifier-family tasks train a sequence-classification
     # head, not a causal-LM LoRA — render "head" instead of LoRA r/alpha.
@@ -2138,19 +2712,12 @@ def train(
             f"Head:    [bold]num_labels={cfg.training.num_labels}, "
             f"kind={cfg.training.classifier_kind}[/]"
         )
-        if getattr(cfg.training, "classifier_lora", False) and cfg.training.lora.r > 0:
-            peft_line = (
-                head_line
-                + f"\nLoRA:    [bold]r={cfg.training.lora.r}, "
-                + f"alpha={cfg.training.lora.alpha} (SEQ_CLS)[/]"
-            )
+        if getattr(cfg.training, "classifier_lora", False) and lora_cfg.r > 0:
+            peft_line = f"{head_line}\nLoRA:    [bold]{lora_label} (SEQ_CLS)[/]"
         else:
             peft_line = head_line
     else:
-        peft_line = (
-            f"LoRA:    [bold]r={cfg.training.lora.r}, "
-            f"alpha={cfg.training.lora.alpha}[/]"
-        )
+        peft_line = f"LoRA:    [bold]{lora_label}[/]"
     # #353 review-fix: a wrong seed is invisible, which is how `training.seed`
     # reaching one wrapper out of nineteen survived releases. Report the value
     # the run actually trains at, and say when it is the unset default, so
@@ -2369,10 +2936,23 @@ def train(
         console.print("[yellow]Dry run - validating data...[/]")
         if val_notice:
             console.print(f"[yellow]Note:[/] {val_notice}")
-        dataset = load_dataset(
-            data_config_for_task(run_data_config, cfg.task),
-            preserve_source_columns=task_preserves_source_columns(cfg.task),
-        )
+        if receipt is not None:
+            receipt.before_load(cfg)
+        try:
+            dataset = load_dataset(
+                data_config_for_task(run_data_config, cfg.task),
+                preserve_source_columns=task_preserves_source_columns(cfg.task),
+            )
+        except (OSError, ValueError, ImportError, CsvError):
+            if receipt is not None:
+                receipt.refuse("soup.data.invalid")
+            raise
+        if receipt is not None:
+            # Trainer setup opens the Arrow splits for pre-tokenized data.
+            if cfg.data.format == "pre_tokenized" and cfg.data.tokenized_path:
+                receipt.loaded(cfg, None, None)
+            else:
+                receipt.loaded(cfg, len(dataset.get("train", [])), len(dataset.get("val", [])))
         _validate_preference_dataset_if_applicable(cfg, dataset)
         _refuse_empty_train(cfg.data, dataset)
         _validate_classification_dataset_if_applicable(cfg, dataset)
@@ -2392,6 +2972,8 @@ def train(
         if "val" in dataset:
             console.print(f"[green]Val:[/] {len(dataset['val'])} samples")
         console.print("[green]Config valid. Ready to train![/]")
+        if receipt is not None:
+            receipt.complete()
         raise typer.Exit()
 
     # Capture the source before loading/transformation, never at verdict/registration time.
@@ -2434,6 +3016,8 @@ def train(
 
     # Start experiment tracking
     from soup_cli.experiment.tracker import ExperimentTracker
+    from soup_cli.utils.cost_history import cost_history_eligible
+    from soup_cli.utils.launcher import is_in_distributed
 
     tracker = ExperimentTracker()
     run_base = cfg.base
@@ -2445,6 +3029,15 @@ def train(
         gpu_info=gpu_info,
         experiment_name=experiment_name,
         run_id=os.environ.get("SOUP_MCP_RUN_ID") or None,
+        cost_history_eligible=cost_history_eligible(
+            task=cfg.task,
+            resume_from=resume_from,
+            device=device,
+            gpu_count=gpu_info.get("gpu_count"),
+            distributed=is_in_distributed(),
+            fsdp=fsdp,
+            ds_config_path=ds_config_path,
+        ),
     )
     # #764: without a pid, a SIGKILL'd or Ctrl+C'd run has no way for
     # _reconcile_orphaned_run to ever notice the process is gone — the
@@ -2559,6 +3152,7 @@ def train(
         base_identity = _base_identity_for_run(run_base, binding_supported, fit_identity)
         synchronize_base_revision(base_identity, cpu=device == "cpu")
         with base_revision_scope(base_identity):
+            _warn_existing_output_files(cfg, resume=resume, hf_resume=hf_resume)
             trainer_wrapper = build_trainer(cfg, **trainer_kwargs)
             trainer_wrapper.setup(dataset)
         confirm_distributed_base_revision(
@@ -2613,7 +3207,7 @@ def train(
             push_private = not push_public
             push_cb = build_push_callback(
                 repo_id=push_as,
-                output_dir=cfg.output,
+                output_dir=run_output_dir,
                 private=push_private,
             )
             hf_trainer = getattr(trainer_wrapper, "trainer", None)
@@ -2649,10 +3243,10 @@ def train(
         if profile_run:
             from soup_cli.utils.profiling import profile_training
 
-            profiler_ctx = profile_training(output_dir=Path(cfg.output), run_id=run_id)
+            profiler_ctx = profile_training(output_dir=Path(run_output_dir), run_id=run_id)
             console.print(
                 "[cyan]--profile:[/] writing torch.profiler trace to "
-                f"{cfg.output}/profiles/{run_id}.trace.json (early-steps window)"
+                f"{run_output_dir}/profiles/{run_id}.trace.json (early-steps window)"
             )
 
         # v0.71.3 #180 — optional codecarbon energy/CO2 measurement around the
@@ -2674,8 +3268,16 @@ def train(
         _record_run_failure(tracker, run_id, exc)
         raise
 
+    from soup_cli.monitoring.manual_save import capture_manual_stop
+    from soup_cli.utils.lisa import LisaResumeError
+
     try:
-        with profiler_ctx as profiler, energy_ctx, base_revision_scope(base_identity):
+        with (
+            profiler_ctx as profiler,
+            energy_ctx,
+            base_revision_scope(base_identity),
+            capture_manual_stop() as manual_stop,
+        ):
             if profile_run and profiler is not None:
                 from soup_cli.utils.profiling import attach_profile_callback
 
@@ -2694,19 +3296,23 @@ def train(
         confirm_distributed_base_revision(
             base_identity, model=getattr(trainer_wrapper, "model", None),
         )
+        run_status: Literal["completed", "stopped"] = (
+            "stopped" if manual_stop.stopped else "completed"
+        )
         tracker.record_base_revision(
             run_id, revision=base_identity.revision, source=base_identity.source,
         )
         # Only the saving rank writes portable metadata beside the final artifact.
         if _should_run_diagnose_gate_on_rank():
             metadata = base_identity.metadata(run_id)
+            if manual_stop.stopped:
+                metadata["status"] = run_status
             recorded_run = tracker.get_run(run_id)
             if isinstance(recorded_run, dict):
                 metadata["training_data_sha256"] = recorded_run.get("training_data_sha256")
             write_run_provenance(result["output_dir"], metadata)
 
-        # Save completion to tracker. A run that observed no loss stores NULL, not
-        # the trainer's 0.0 placeholder (stored_run_losses).
+        # Save the terminal status and summary. An unobserved loss remains NULL.
         initial_loss, final_loss = stored_run_losses(result)
         tracker.finish_run(
             run_id=run_id,
@@ -2716,6 +3322,7 @@ def train(
             duration_secs=result["duration_secs"],
             output_dir=result["output_dir"],
             loss_summary_kind=stored_loss_summary_kind(result),
+            status=run_status,
         )
 
         _run_auto_eval_after_training(
@@ -2724,6 +3331,10 @@ def train(
             run_id,
             trust_remote_code=trust_remote_code,
         )
+    except LisaResumeError as exc:
+        _record_run_failure(tracker, run_id, exc)
+        console.print(f"[red]{for_terminal(str(exc), single_line=True)}[/]")
+        raise typer.Exit(1) from None
     except Exception as exc:
         _record_run_failure(tracker, run_id, exc)
         # v0.34.0 Part D — write a .crash bundle next to the run for triage.
@@ -2752,29 +3363,53 @@ def train(
         raise
 
     # Report
-    merge_hint = (
+    backend_hint = " --backend mlx" if cfg.backend == "mlx" else ""
+    dequantize_hint = (
+        " --dequantize" if cfg.backend == "mlx" and cfg.training.quantization == "4bit" else ""
+    )
+    merge_note = (
         "Full fine-tuning output is a standalone model; no soup merge is needed"
         if cfg.backend == "mlx" and cfg.training.lora.r == 0
         else
         "ReLoRA output is already dense; no soup merge is needed"
         if cfg.training.relora_steps is not None
-        else f"[bold]Merge LoRA:[/]  soup merge --adapter {result['output_dir']}"
+        else None
     )
+    from soup_cli.utils.terminal import for_terminal as _for_terminal
+
+    if cfg.task == "reward_model" and cfg.backend == "mlx":
+        completion_commands = (
+            "Python scoring: [bold]soup_cli.utils.mlx_reward.load_reward_scorer[/] "
+            "and [bold]score_completions[/]"
+        )
+    elif cfg.backend == "mlx" and cfg.task == "embedding":
+        completion_commands = (
+            "Encode: [bold]load_embedding_encoder / encode_texts[/] (native Python API)"
+        )
+    else:
+        completion_commands = _completion_commands(
+            result["output_dir"],
+            merge_note,
+            backend_hint=backend_hint,
+            dequantize_hint=dequantize_hint,
+        )
+
+    if manual_stop.stopped:
+        title = "[bold yellow]Training Stopped — Ctrl+C[/]"
+    elif result.get("stop_reason") == "loss_watchdog":
+        title = "[bold yellow]Training Stopped — Loss watchdog[/]"
+    else:
+        title = "[bold green]Training Complete![/]"
 
     console.print(
         Panel(
             f"{_format_training_complete_loss(result)}\n"
             f"Duration: [bold]{_format_duration_display(result)}[/]\n"
-            f"Output: [bold]{result['output_dir']}[/]\n"
+            f"Output: [bold]{_for_terminal(result['output_dir'], single_line=True)}[/]\n"
             f"Run ID: [bold]{run_id}[/]\n\n"
-            f"Quick test:  [bold]soup chat --model {result['output_dir']}[/]\n"
-            f"Push to HF:  [bold]soup push --model {result['output_dir']}[/]\n"
-            f"{merge_hint}\n"
-            f"Export GGUF: [bold]soup export --model {result['output_dir']}[/]\n"
+            f"{completion_commands}\n"
             f"Run details: [bold]soup runs show {run_id}[/]",
-            title=("[bold yellow]Training Stopped — Loss watchdog[/]"
-                   if result.get("stop_reason") == "loss_watchdog"
-                   else "[bold green]Training Complete![/]"),
+            title=title,
         )
     )
 
@@ -3051,12 +3686,12 @@ def _write_energy_json(path: str, measurement: "EnergyMeasurement") -> None:
     atomic_write_text(payload, path, field="--energy-out")
 
 
-def _should_run_diagnose_gate_on_rank() -> bool:
+def _is_chief_worker() -> bool:
     """Return True only for the single chief worker in a distributed launch.
 
-    The diagnose gate (and the --annex-xi / --repro-receipt / capture hooks)
-    write one report and, on a shared filesystem, read one shared output dir
-    -- so they should fire exactly once per *cluster*, not once per node.
+    Work that must fire exactly once per *cluster*, not once per worker --
+    the diagnose gate and its report hooks, and the output-reuse warning,
+    which every worker reaches on a shared filesystem -- gates on this.
 
     Resolution (v0.71.15 #170 — fixes the v0.56.0 limitation where a shared-FS
     multi-node run fired the gate once per node):
@@ -3079,6 +3714,17 @@ def _should_run_diagnose_gate_on_rank() -> bool:
         return int(os.environ.get("LOCAL_RANK", "0")) == 0
     except ValueError:
         return True
+
+
+def _should_run_diagnose_gate_on_rank() -> bool:
+    """Return True only for the single chief worker in a distributed launch.
+
+    The diagnose gate (and the --annex-xi / --repro-receipt / capture hooks)
+    write one report and, on a shared filesystem, read one shared output dir
+    -- so they should fire exactly once per *cluster*, not once per node.
+    See :func:`_is_chief_worker` for how the chief is resolved.
+    """
+    return _is_chief_worker()
 
 
 def _run_diagnose_gate(
@@ -3489,6 +4135,9 @@ def _live_lr_sweep_from_config(
     # v0.40.1 Part C / G12 — fix broken `load_local` import that previously
     # made the live sweep fail every time. The actual exported symbol
     # is ``load_raw_data`` (path-only loader) — we use that.
+    if cfg.backend == "mlx" and cfg.task == "embedding":
+        raise ValueError("MLX embedding does not support --find-lr. Use the native trainer.")
+
     from pathlib import Path as _Path
 
     import torch

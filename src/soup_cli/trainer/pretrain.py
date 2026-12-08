@@ -9,6 +9,7 @@ from rich.console import Console
 from soup_cli.config.schema import SoupConfig
 from soup_cli.monitoring.manual_save import manual_save_context
 from soup_cli.trainer.loss_summary import summarize_training_loss
+from soup_cli.trainer.save_args import save_kwargs
 from soup_cli.utils.eval_schedule import training_eval_kwargs
 from soup_cli.utils.gpu import (
     bf16_fp16_flags,
@@ -23,6 +24,7 @@ from soup_cli.utils.mixed_precision import (
 )
 from soup_cli.utils.run_provenance import base_revision_kwargs
 from soup_cli.utils.seeding import apply_training_seed, training_seed_kwargs
+from soup_cli.utils.training_output import training_output_dir
 
 console = Console()
 
@@ -152,9 +154,7 @@ class PretrainTrainerWrapper:
                 eval_ds = Dataset.from_list(dataset["val"])
 
         # --- Output dir ---
-        output_dir = Path(cfg.output)
-        if cfg.experiment_name:
-            output_dir = output_dir / cfg.experiment_name
+        output_dir = Path(training_output_dir(cfg.output, cfg.experiment_name))
         output_dir.mkdir(parents=True, exist_ok=True)
 
         # --- Calculate warmup steps from ratio (#1431) ---
@@ -180,8 +180,7 @@ class PretrainTrainerWrapper:
             "optim": tcfg.optimizer,
             "lr_scheduler_type": tcfg.scheduler,
             "logging_steps": tcfg.logging_steps,
-            "save_steps": tcfg.save_steps,
-            "save_total_limit": 3,
+            **save_kwargs(tcfg),
             "bf16": _bf16,
             "fp16": _fp16,
             "report_to": self.report_to,
@@ -194,6 +193,10 @@ class PretrainTrainerWrapper:
         # FSDP2 — alternative to DeepSpeed
         if self.fsdp_config:
             training_kwargs.update(self.fsdp_config)
+
+        if tcfg.lisa_enabled and training_kwargs["gradient_checkpointing"]:
+            # LISA freezes decoder parameters after DDP registers them.
+            training_kwargs["ddp_find_unused_parameters"] = True
 
         # LoRA+ — different learning rates for A and B matrices. Not a
         # TrainingArguments field: the optimizer is built and attached after the
@@ -505,6 +508,9 @@ class PretrainTrainerWrapper:
                 "PretrainTrainerWrapper.train() called before setup(). "
                 "Call setup(dataset) first."
             )
+        from soup_cli.utils.peft_wiring import prepare_lisa_checkpoint
+
+        prepare_lisa_checkpoint(self.trainer, self.config.training, resume_from_checkpoint)
         start = time.time()
 
         # Add callback for live display and experiment tracking

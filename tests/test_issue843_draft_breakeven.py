@@ -199,6 +199,9 @@ class _FakeTok:
     def __init__(self, vocab_size):
         self.vocab_size = vocab_size
 
+    def get_vocab(self):
+        return {str(i): i for i in range(self.vocab_size)}
+
     def encode(self, text, add_special_tokens=False):
         return [ord(ch) % self.vocab_size for ch in text]
 
@@ -241,7 +244,7 @@ def _run(monkeypatch, tmp_path, throughput, extra=(), acceptance=(81, 100)):
             "cpu",
         ),
     )
-    monkeypatch.setattr(draft_cmd, "measure_acceptance", lambda *a, **k: acceptance)
+    monkeypatch.setattr(draft_cmd, "_score_draft_pair", lambda *a, **k: acceptance)
 
     def _throughput(model, tok, prompts, *, assistant_model=None, num_assistant_tokens=5,
                     **kw):
@@ -461,3 +464,48 @@ class TestSweepK:
 def test_isfinite_guard_used():
     """Sanity for the fixture numbers: all finite."""
     assert all(math.isfinite(x) for x in (_TARGET_TOK_S, _DRAFT_TOK_S, _ALPHA))
+
+
+# #2003: scoring bundles must stop before the first LM-consumer operation.
+@pytest.mark.parametrize("artifact_kind", ["root", "payload", "recorded-base"])
+@pytest.mark.parametrize(
+    "function_name, argument, first_work_line, list_input",
+    [
+        ("distill", "target", 'enforce_under_cwd_and_no_symlink(output, "output dir")', False),
+        ("distill", "draft_base", 'enforce_under_cwd_and_no_symlink(output, "output dir")', False),
+        ("measure", "target", "sweep_values: Optional[list[int]] = None", False),
+        ("measure", "draft", "sweep_values: Optional[list[int]] = None", False),
+    ],
+)
+def test_reward_bundle_refused_before_work(
+    tmp_path,
+    function_name,
+    argument,
+    first_work_line,
+    list_input,
+    artifact_kind,
+):
+    from importlib import import_module
+
+    from tests.reward_guard_helpers import assert_reward_guard
+
+    root = tmp_path / "reward"
+    root.mkdir()
+    if artifact_kind == "payload":
+        (root / "reward.safetensors").write_bytes(b"broken")
+    else:
+        (root / "reward_model.json").write_text("broken")
+    if artifact_kind == "recorded-base":
+        import json
+
+        adapter = tmp_path / "lm-adapter"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(
+            json.dumps({"base_model_name_or_path": str(root)})
+        )
+        root = adapter
+    function = getattr(import_module("soup_cli.commands.draft"), function_name)
+    value = [str(root)] if list_input else str(root)
+    kwargs = {}
+    kwargs[argument] = value
+    assert_reward_guard(function, kwargs, first_work_line)

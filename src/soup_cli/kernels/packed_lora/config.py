@@ -3,10 +3,9 @@
 # Written for Soup.
 """The settings of the packed-LoRA kernels, and which runs they cannot take.
 
-Internal to the package: nothing in ``config/schema.py`` refers to this module yet, so a
-``soup.yaml`` has no ``training.packed_lora`` key. The trainer wiring adds the key, with this
-model as its type and :func:`packed_lora_problem` as its cross-validator. Pure Python (pydantic
-only): no torch, no Triton.
+``PackedLoraConfig`` is the type of ``training.packed_lora`` in ``config/schema.py``, and
+:func:`packed_lora_problem` is the sentence of its cross-validator (``SoupConfig``). Pure Python
+(pydantic only): no torch, no Triton.
 
 Defaults when enabled: ``int8_backward: auto`` (the int8 MLP input gradient, kept on when a
 start-up gradient check passes) with ``int8_rounding: grad`` (stochastic rounding of the gradient
@@ -62,11 +61,13 @@ class PackedLoraConfig(BaseModel):
             "that fit stay on the GPU)."
         ),
     )
-    int8_backward: Literal["auto", "on", "stash", "off"] = Field(
+    int8_backward: Literal["auto", "auto_forward", "on", "stash", "off"] = Field(
         default="auto",
         description=(
             "The MLP input-gradient GEMMs of the backward in int8. 'auto' keeps them on "
-            "when a start-up gradient check passes, 'on' always, 'stash' only stores the "
+            "when a start-up gradient check passes, 'auto_forward' does that and also runs the "
+            "forward's gate and up products in int8 (approximate; meant for wide models, see the "
+            "docs), 'on' always, 'stash' only stores the "
             "gate/up activations as int8, 'off' is the exact mode (no int8 anywhere, about "
             "21-24% slower)."
         ),
@@ -112,8 +113,8 @@ class PackedLoraConfig(BaseModel):
             return "off"
         if not isinstance(v, str):
             raise ValueError(
-                "training.packed_lora.int8_backward must be one of 'auto', 'on', "
-                f"'stash', 'off'; got {type(v).__name__} {v!r}"
+                "training.packed_lora.int8_backward must be one of 'auto', "
+                f"'auto_forward', 'on', 'stash', 'off'; got {type(v).__name__} {v!r}"
             )
         return v
 
@@ -145,7 +146,7 @@ def packed_lora_problem(config, block):
 
     ``config``: a ``SoupConfig`` (or anything with its ``backend``, ``modality``, ``task``,
     ``data`` and ``training`` attributes); ``block``: the run's :class:`PackedLoraConfig`.
-    The kernels run one Qwen2 QLoRA SFT step; every other setting is refused with its
+    The kernels run one Qwen2 / Qwen3 QLoRA SFT step; every other setting is refused with its
     reason rather than left unpatched. One reason per message: the first setting that cannot
     be honoured. A block that is not enabled has nothing to refuse."""
     tcfg = config.training
@@ -184,6 +185,11 @@ def packed_lora_problem(config, block):
             f"peft gives every projection its own dropout, so q/k/v and gate/up "
             f"would no longer share the one input the kernels read."
         )
+    elif tcfg.batch_size == "auto":
+        reason = (
+            "needs an explicit training.batch_size; got 'auto'. The memory plan is made for "
+            "the batch size, which 'auto' only finds out while the run trains."
+        )
     else:
         for label, clash, why in (
             ("lora.use_dora", lora.use_dora, "the kernels compute plain LoRA"),
@@ -200,6 +206,17 @@ def packed_lora_problem(config, block):
              "the kernels already remove the padding inside each batch"),
             ("training.multipack", tcfg.multipack,
              "the kernels already remove the padding inside each batch"),
+            ("training.prefix_tree", getattr(tcfg, "prefix_tree", False),
+             "prefix-tree batches own the dataloader and the attention mask the kernels replace"),
+            ("training.loraplus_lr_ratio", tcfg.loraplus_lr_ratio is not None,
+             "LoRA+ builds its own optimizer parameter groups around the adapters the "
+             "kernels run"),
+            ("lora.rank_pattern", bool(lora.rank_pattern),
+             "the kernels are validated with one rank on every projection"),
+            ("lora.alpha_pattern", bool(lora.alpha_pattern),
+             "the kernels need one LoRA scaling on q, k and v, which a per-module alpha breaks"),
+            ("data.streaming", bool(getattr(config.data, "streaming", False)),
+             "a streamed dataset is not tested with the packed step"),
             ("training.neftune_alpha", tcfg.neftune_alpha is not None,
              "the kernels read the embedding table directly, around NEFTune's noise"),
             ("training.stream_layers", tcfg.stream_layers,

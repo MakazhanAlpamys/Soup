@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import re
+import sys
 from io import StringIO
 from pathlib import Path
 from typing import Callable, Dict, List
@@ -798,6 +799,28 @@ def test_a_text_field_exactly_at_its_limit_is_accepted():
                 "original": at_limit}
     (held_edit,) = parse_held_out(jsonl(held_row), "--held-out h.jsonl")
     assert (len(held_edit.edit_id), len(held_edit.prompt)) == (256, 20000)
+
+
+def test_a_json_integer_over_the_digit_limit_is_refused_by_file_and_line():
+    # The decoder raises a plain ValueError, not a JSONDecodeError, at the
+    # interpreter's integer digit limit; the row still names file and line.
+    previous = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        row = '{"edit_id":' + "9" * 641 + "}"
+        with pytest.raises(GateInputError) as raised:
+            parse_corrections(jsonl(GOOD_CORRECTION, row), "--corrections c.jsonl")
+        assert str(raised.value) == (
+            "--corrections c.jsonl line 2: invalid JSON: integer exceeds the digit limit"
+        )
+        held_row = '{"edit_id":' + "9" * 641 + "}"
+        with pytest.raises(GateInputError) as raised:
+            parse_held_out(jsonl(GOOD_HELD_OUT, held_row), "--held-out h.jsonl")
+        assert str(raised.value) == (
+            "--held-out h.jsonl line 2: invalid JSON: integer exceeds the digit limit"
+        )
+    finally:
+        sys.set_int_max_str_digits(previous)
 
 
 def test_too_many_rows_is_refused_at_the_row_over_the_limit(monkeypatch):
@@ -1673,21 +1696,6 @@ REFUSALS = {
     ),
     "held_out_without_gate": (
         ["--held-out", "held.jsonl"], "--held-out needs --gate loop-v2",
-    ),
-    "gate_with_evidence": (
-        ["--gate", "loop-v2", "--evidence", "ev.json"],
-        "--gate loop-v2 cannot be used with --evidence: offline evidence has no models to ask the "
-        "corrections and held-out questions (live run only)",
-    ),
-    "gate_with_emit_evidence": (
-        ["--gate", "loop-v2", "--emit-evidence", "emitted.json"],
-        "--gate loop-v2 cannot be used with --emit-evidence: evidence holds the scores only and "
-        "replays as the plain verdict, not the gate's (live run only)",
-    ),
-    "gate_with_require_provenance": (
-        ["--gate", "loop-v2", "--require-provenance"],
-        "--gate loop-v2 cannot be used with --require-provenance: it checks offline evidence "
-        "(live run only)",
     ),
     "corrections_missing_file": (
         ["--gate", "loop-v2", "--corrections", "nope.jsonl"],

@@ -52,6 +52,15 @@ base, a non-Hugging-Face source or a legacy adapter keeps its existing loading
 behavior and prints the revision as unknown; Soup does not query today's Hub
 head to fill missing training history.
 
+Standard Transformers merge and the shared live-evaluation loader reconstruct
+vocabulary-expanded PEFT adapters on unquantized bases. Keep the saved tokenizer
+and full embedding/head weights beside the adapter: Soup checks existing token
+IDs and tensor dimensions, resizes the base, then loads the saved weights.
+Incomplete or incompatible expanded artifacts fail before merged output is written.
+Quantized-base reconstruction is refused; it never falls back to a different
+precision. This support does not extend to `--low-memory`, native MLX (#3089),
+or the separate `chat`, `diff`, `infer`, `serve` and `export` loaders (#3425).
+
 `--low-memory` reads the base `.safetensors` files and writes the merged files
 one tensor at a time, so peak RAM is about one shard (the largest `.safetensors`
 file; a single-file model is memory-mapped as a whole, so it saves little). The
@@ -149,6 +158,13 @@ soup export --model ./output --format gguf --no-install-deps --verbose
 
 Supported quantizations: `q4_0`, `q4_k_m`, `q5_k_m`, `q8_0`, `f16`, `f32`
 
+When export merges a LoRA adapter, it checks the local base model's `config.json`
+and the adapter's `tokenizer_config.json` independently. TorchAO export of a full
+local checkpoint checks both files in that checkpoint. Export can use a native
+Transformers model config or tokenizer when local metadata includes an `auto_map`
+entry. A tokenizer that has only a custom mapping requires explicit
+`--trust-remote-code`.
+
 GGUF export prints phase lines for toolchain lookup, dependency checking, adapter
 merge when needed, conversion and quantization when needed. `--verbose` additionally
 streams the converter and quantizer's combined stdout/stderr as lines arrive; the
@@ -171,8 +187,26 @@ contain no `mtp.*` or `model.mtp.*` tensors, Soup passes `--no-mtp` to conversio
 including indexed shards, and leaves the model/config unchanged. Actual MTP tensors
 are preserved. Malformed or missing checkpoint metadata is refused rather than
 treated as absent weights. The selected converter must advertise `--no-mtp` in a
-successful `--help` probe; otherwise choose a compatible checkout with
-`--llama-cpp`. The default `b12423` pin advertises the flag (as the alias of
+successful `--help` probe (allowed 120 s, because the converter imports
+`transformers` before printing help); otherwise choose a compatible checkout with
+`--llama-cpp`.
+
+A merged LoRA adapter is the common case: `transformers` drops `mtp.*` tensors when it
+loads and saves the model, so the merge has none. LoRA does not train the MTP head, so
+the GGUF export copies the base model's head back into the temporary merge before
+conversion. The head is cast to the merged dtype, and the export reports `Kept the base
+model's MTP head (N tensors)`. The GGUF can then draft with `llama-server --spec-type
+draft-mtp`. The base is read from a local directory or the local Hugging Face cache,
+never downloaded. The graft is skipped, with a one-line reason, and `--no-mtp` applies
+when:
+- the adapter's `target_modules` name MTP modules (the trained head cannot be saved);
+- the base is not cached locally;
+- the base checkpoint cannot be read.
+
+Measured on Qwen3.5 with llama.cpp b12833 on CPU, f16 greedy outputs are identical with
+and without drafting. A grafted head drafts 53–57% of tokens after a Kazakh-instruction
+LoRA, against 43% for the untouched base. Drafting pays off from 2B up (+10–25% decode
+speed). On 0.8B the extra layer costs about as much as it saves. The default `b12423` pin advertises the flag (as the alias of
 `--no-nextn`); older pins do not support it.
 The shared safetensors header reader currently refuses unsupported dtypes such as
 `F8_E4M3`; this inspection can therefore refuse an FP8 checkpoint even when its MTP
@@ -290,7 +324,9 @@ soup export --model ./merged --format onnx --validate-onnx \
 ```
 
 The prompt file is UTF-8, one text per line, or `.jsonl` with one
-`{"prompt": "..."}` object per line. The check uses the same token IDs for the source
+`{"prompt": "..."}` object per line. Convert a JSON array to one of these formats.
+If you previously used a plain-text file named `prompts.json`, rename it to `prompts.txt`.
+The check uses the same token IDs for the source
 model and ONNX Runtime, compares **all logits**, and prints maximum absolute error,
 element-weighted mean absolute error, the tolerance and PASS/FAIL. It runs both models
 on CPU in float32, one prompt at a time, without a chat template, padding or truncation.
@@ -323,8 +359,9 @@ validation arguments print `ONNX validation input error` and exit 3; an unusable
 comparison prints `ONNX validation could not run` and exits 3. These existing export
 option-conflict codes are unchanged with or without the validation flag.
 
-A failed check leaves the exported files for inspection,
-does not print the completion panel and does not register the export. For an adapter,
+If the numerical check fails or cannot run after export, the diagnostic names the
+output directory and says validation did not pass. The exported files remain for
+inspection. The command skips the completion panel and registry attachment. For an adapter,
 the reference is its freshly merged model, checked before the temporary merge is removed.
 Without `--validate-onnx`, export behaviour is unchanged; `--prompts` and `--atol` require
 the flag.
@@ -500,7 +537,9 @@ rsLoRA scale), with dense or genuinely 4-bit MLX bases, and base-only generation
 Adapters trained with native linear RoPE scaling record `rope_scaling` in `adapter_config.json`,
 which is re-applied during generation and fusion for unquantized base models (quantized bases
 with RoPE scaling are refused). DoRA, full-finetune adapters, embedding/switch-layer targets
-and other quantized adapter targets are refused. This does not add MLX serving or adapter fusion.
+and other quantized adapter targets are refused.
+Native HTTP serving has its own dense-only [supported slice](#native-mlx-http-serving).
+See [native MLX adapter fusion](#native-mlx-adapter-fusion) for standalone checkpoints.
 Use the base tokenizer's chat template; rendered special tokens are encoded once.
 Temperature zero selects greedy decoding; positive temperature uses nucleus sampling
 with `top_p=0.9`, matching the Transformers inference default. `--max-tokens`
@@ -632,6 +671,17 @@ sent afterwards, and so is a request to a model whose generation config sets bea
 `"stream": true` follows the same rules (see [Anthropic Messages Endpoint](#anthropic-messages-endpoint)).
 Use `--backend vllm` for token streaming with speculative decoding.
 
+When serving a LoRA adapter with `--backend vllm`, Soup uses the `hub_commit`
+in the adapter's `soup_run.json` if its base ID matches the selected Hugging Face
+base and `adapter_config.json` has no conflicting revision. The commit pins
+the engine's model and tokenizer and Soup's base-tokenizer
+fallback for chat templates. An adapter-local tokenizer still has priority for
+the chat template. For an older adapter with no matching recorded commit, a local
+base, a different `--base` override, or a ModelScope base, startup reports the
+base revision as unknown and uses the existing loaders.
+If vLLM cannot load the recorded commit, server startup fails without retrying
+at the current Hub revision. Cache that exact commit before serving offline.
+
 Compatible with OpenAI SDK:
 ```python
 from openai import OpenAI
@@ -662,7 +712,84 @@ soup serve --model ./output --kv-cache-type bf16   # cache in the model compute 
 soup serve --model ./output --kv-cache-type q8_0   # 8-bit quantized cache (needs `hqq`)
 ```
 
-`bf16`/`f16` need no extra dependency; `q8_0` requires a quant backend (`hqq` / `optimum-quanto`) or the CLI exits with an install hint; `fp8` is Hopper-only. Full detail and the vLLM/SGLang status live in [Performance & Quantization → KV Cache Types](performance-and-quantization.md#kv-cache-types-v0530).
+`bf16` and `f16` need no extra dependency. Install `hqq` for `q8_0`. Soup currently
+refuses `fp8` on every serving backend. See
+[KV Cache Types](performance-and-quantization.md#kv-cache-types-v0530) for details.
+
+### Native MLX HTTP serving
+
+On Apple Silicon, install both extras and serve a local dense text causal model or
+an ordinary native Soup LoRA adapter:
+
+```bash
+pip install "soup-cli[mlx,serve]"
+cd /path/containing/your/models
+soup serve --backend mlx --model ./mlx-base
+# Or load the base named by a native adapter's metadata, once at startup:
+soup serve --backend mlx --model ./mlx-adapter
+```
+
+This uses the existing HTTP app and the shared MLX loader/template/generator. It
+supports `/health`, `/v1/models` and `/v1/chat/completions` only. There are no tool,
+adapter-switching, legacy completions, Anthropic messages or metrics routes. One
+fixed model and optional standard LoRA stay loaded for the process; the request's
+`model` must match `/v1/models` (or be omitted). There is no Transformers fallback.
+A missing MLX-LM dependency is refused by the public CLI with an installation hint
+before server startup. Readiness is reported only after successful native loading;
+startup failure stops the server. Quantized bases are currently refused by serving, although native batch
+inference retains its separately qualified 4-bit support.
+
+Generation is serialized on one native worker with at most **8 waiting requests**.
+An additional request receives **503** with `Retry-After: 1`. Each request has a fresh
+decode iterator, KV cache and private random seed. Disconnecting cancels queued work
+or stops an active decode at the next safe step, closes its iterator and releases the
+next request. A running native prefill/kernel is not interrupted mid-call. A slow
+stream reader buffers at most 8 native increments before applying backpressure.
+Each increment waits at most **30 seconds** for an output-queue slot
+(`OUTPUT_PUT_TIMEOUT_SECONDS`). On expiry, the job is cancelled, its iterator is
+closed and the worker proceeds to the next request. A streamed response blocked on
+ASGI send is also cancelled; it does not fabricate a successful finish or `[DONE]`.
+This is an output-backpressure deadline, not a total generation or kernel timeout.
+A warning names the configured put deadline when a stalled reader is cancelled.
+
+Messages accept text-only `system`, `user` and `assistant` roles. Supported controls
+are `temperature` (0–2; zero is greedy), `top_p` (greater than 0, at most 1),
+`max_tokens` (1–16384),
+`stream`, and `stop` (one string or up to four, each 1–256 characters). Stops can span
+increments and are excluded from content. Requests are capped at **1 MiB**, **128
+messages**, **65536 characters per message**, and **16384 input tokens**. These caps
+do not extend a checkpoint's context window. Invalid/extra fields, including tools,
+multimodal content, `n`, `seed`, logprobs, per-request adapters and `stream_options`,
+are refused rather than ignored. `top_p: 0` is refused: MLX-LM treats zero as
+disabled nucleus filtering, not a zero-mass nucleus. Model/adapter paths are operator startup inputs,
+not request parameters. Validation errors expose only location, message and error
+type, without echoing input or exception context. Local paths and their files must stay under the working
+directory without symlinks; a base Hub identity may come from adapter metadata.
+`--trust-remote-code` retains the shared default-deny policy.
+
+Streaming is incremental SSE: assistant role, content deltas, a terminal chunk with
+`finish_reason` and `usage`, then `[DONE]`. Usage counts actual prompt and sampled
+tokens, including a sampled EOS or a token containing a suppressed stop string.
+Nonstreamed responses use the same accounting. `stop` covers EOS and stop strings;
+`length` means the generation limit was reached. An error before the first increment
+returns an HTTP error; after headers it emits a sanitized SSE error and `[DONE]`.
+Among generation errors, only empty or over-limit tokenized prompts are 422;
+internal engine failures,
+including other `ValueError`s, are 500 errors. Client disconnects end quietly rather
+than being raised as ASGI task cancellations.
+
+The existing bind/token, CORS and browser-Origin policy is unchanged. In particular,
+generation routes do **not** authenticate bearer tokens, even on a non-loopback bind:
+the startup token requirement is not an inference access-control layer. Keep the
+loopback default or protect an exposed service at the proxy/network layer. A proxy
+Host is allowed on generation routes; a foreign browser Origin is refused.
+
+Omit `--device` (MLX selects its native device). Backend-specific flags such as
+tensor parallelism, speculative decoding, prefix caching, KV-cache overrides,
+structured output, steering, tracing, dashboards and non-HF hubs are refused.
+Runtime adapter loading (`--adapter-dir`) and feedback recording (`--feedback-log`)
+are also refused at startup.
+See the [native qualification and route review](../benchmarks/mlx-serve-2001.md).
 
 ### vLLM Backend (2-4x Faster Inference)
 
@@ -742,6 +869,14 @@ registered but never named, so every answer came from the base model while the
 response reported the adapter's name (#1724). A full model's requests name no
 adapter.
 
+When an adapter's recorded Hugging Face commit matches the selected base and
+the adapter config has no conflicting revision, SGLang uses that commit for the
+base and runtime tokenizer. Soup still checks the adapter-local tokenizer first
+and uses the recorded commit for the base fallback. The startup output reports
+the commit or an unknown revision. ModelScope keeps its existing resolution.
+If the recorded commit cannot be loaded, startup fails without retrying at the
+current Hub revision.
+
 It also honours `--trust-remote-code` like every other backend. **This changed:**
 the SGLang runtime and its tokenizer previously loaded with `trust_remote_code`
 hardcoded on, so a model's custom repo code executed whether or not you opted in
@@ -774,6 +909,13 @@ soup serve --model meta-llama/Llama-3.1-70B-Instruct --backend vllm --auto-spec
 `--auto-spec` handles Llama 3.1/3.3/4, Qwen 2.5/3, Mistral Large, Mixtral, DeepSeek V3/R1, and Gemma 2/3. Models without a known draft pairing (e.g. 8B-or-smaller targets where draft+target overhead outweighs the gain) print a yellow "no draft" note and fall back to standard decoding. A draft you trained yourself with `soup draft distill` is picked up **before** this built-in table.
 
 Cross-tokenizer speculative decoding is supported on the Transformers backend via Universal Assisted Decoding (UAD). When target and draft models use different tokenizers, Soup loads the draft tokenizer and routes through Transformers' cross-tokenizer candidate generator. This requires a `transformers` version supporting cross-tokenizer assisted decoding (Soup raises a clear error if the installed version lacks this capability). Same-tokenizer pairs continue using the native single-tokenizer assisted generation path.
+
+Soup compares the loaded tokenizer pair once at server startup. Both ordinary and streaming
+requests reuse that decision. Transformers may still read the vocabularies to initialize its
+own translation table on the first sampled cross-tokenizer request.
+Transformers 5.16.1 also checks the models' configured vocabulary sizes. With equal sizes it
+rejects a cross-tokenizer request even if token IDs differ. With different sizes it requires
+both tokenizers, even if they have identical token IDs.
 
 ### Train + measure your own draft (`soup draft`)
 
@@ -821,7 +963,9 @@ instead, add `--sweep-k 1,2,3,5,8` (at most 8 values). It times assisted generat
 reports the measured best k beside the modelled one. The numbers are a single greedy run, and
 `soup serve` samples at temperature 0.7 by default, so treat the best k as a starting point.
 
-*Note: For cross-tokenizer drafts, the measured acceptance rate is a strict lower bound. A token boundary merge between the prompt and the first generated token can cause the score to read up to `1/n_gen` lower than its true value, but it will never over-report.*
+For cross-tokenizer drafts, Soup credits complete target tokens covered by the matching prefix of
+each proposal round. A mismatch ends credit for that round. A target token whose alignment cannot
+be verified stays in the denominator and earns no credit.
 
 `distill` runs logit KD through the existing `task: distill` trainer and emits a **dense** model
 (a PEFT adapter directory cannot be loaded as an `assistant_model`). When draft and target share a
@@ -830,8 +974,15 @@ automatically routes through cross-tokenizer Universal Logit Distillation (`uld_
 A `soup shrink` output makes a good draft base: same tokenizer by construction.
 
 **Cross-tokenizer measurement.** When tokenizers differ, raw token IDs cannot be compared directly.
-`soup draft measure` automatically detects mismatched tokenizers and evaluates acceptance by aligning
-decoded character spans (`count_accepted_spans`). For both same-tokenizer and cross-tokenizer pairs,
+Soup compares raw IDs only when both tokenizers report the same base vocabulary size, the same
+token-to-ID map (including added tokens), and matching encodings on its five probe strings.
+`soup draft measure` checks the draft's decoded continuation from the verified target prefix.
+After a mismatch, later tokens can earn credit when proposed again from the corrected prefix.
+JSON reports identify the method in `scoring_method` (`cross_tokenizer_prefix_v1` or
+`shared_token_ids_v1`). Older reports without this field retain their recorded values.
+An older cross-tokenizer score can be higher than a rerun. To update a CI baseline, rerun
+the same model and tokenizer revisions with the same prompts and generation settings.
+For both same-tokenizer and cross-tokenizer pairs,
 target generation neutralizes only `repetition_penalty` with `repetition_penalty=1.0` (Refs #345) so that draft proposals
 and target continuations are evaluated under consistent argmax rules; other generation processors
 (`no_repeat_ngram_size`, `encoder_repetition_penalty`, `min_new_tokens`, `bad_words_ids`, `suppress_tokens`,
@@ -864,6 +1015,12 @@ Switch the active adapter at runtime without restarting the server:
 ```bash
 soup serve --model base-model --adapters chat=./chat-adapter --adapters code=./code-adapter
 ```
+
+`--adapters` needs a full model as `--model`: a request that selects no adapter
+runs that model with every adapter disabled. A LoRA adapter as `--model` together
+with `--adapters` exits 2 at startup, before any model loads; pass its base as
+`--model` and list the adapter in `--adapters` too, or merge it first with
+`soup merge` (#2729).
 
 ```bash
 # Activate an adapter
@@ -910,9 +1067,27 @@ curl -X POST http://localhost:8000/v1/adapters/load \
 - **The path must be inside `--adapter-dir`.** A relative path is resolved against the server's working directory; a `..` or a symlink that leaves the directory is refused with 403. At the 16-adapter cap the OLDEST loaded runtime adapter that is not in use is unloaded to make room (never the active one, nor what `loop.yaml` names as production, its rollback target or the canary); when every one is in use the load answers `409 runtime adapter limit reached (16)`. **Known limit:** after a server restart a promoted adapter is not loaded again by the server (`soup loop` does not replay `loop.yaml`), so the stable side is the base model until the loop deploys the next version or the adapter is loaded by hand with `POST /v1/adapters/load`. On Windows a UNC path (`\\host\share\x`) or a drive-relative one (`C:x`) is refused with 403 without being resolved. `--adapter-dir` itself may not be a filesystem root (`/`, a drive root, a share root): the server refuses to start (exit 2, naming the flag), as every path would be inside it. The directory must hold an `adapter_config.json` (400 otherwise). Adapters stored as pickle (`adapter_model.bin`) are refused: use safetensors.
 - **Loading does not activate.** The adapter shows up in `GET /v1/adapters`; select it with `POST /v1/adapters/activate/v2` or the `adapter` field of a request.
 - **Name rules:** the pattern above, at most 64 characters; a name that is already loaded (at startup or at runtime, or the `default` adapter of a `--model` that is itself an adapter) answers 409.
-- **At most 16 adapters** are loaded this way at once per server process (adapters given with `--adapters` do not count). The 17th load unloads the oldest unused one first (see the cap rule under the path check above) and answers 409 only when none can be unloaded: every loaded adapter is the active one, production, its rollback target or the canary, the unload fails, or `loop.yaml` cannot be read.
-- A load that fails answers 400 `adapter could not be loaded` (the cause goes to the server log) and leaves the server as it was.
+- **At most 16 adapters** are loaded this way at once per server process (adapters given with `--adapters` do not count). The 17th load unloads the oldest unused one first (see the cap rule under the path check above) and answers 409 when none can be unloaded: every loaded adapter is reserved by a queued/running request or is the active one, production, its rollback target or the canary, the unload fails, or `loop.yaml` cannot be read. A busy-cache refusal names queued/running reservations; retry after requests finish or keep fewer adapters loaded.
+- A load that fails answers 400 `adapter could not be loaded` (the cause goes to the server log). The failed name is not published; at the cap, an unused victim may already have been evicted. Reserved adapters remain loaded.
 - **Transformers backend only.** `--adapter-dir` with `--backend vllm`, `sglang` or `mii`, or together with `--mole`, is refused at startup (exit 2); on a server started with `--bank` the route answers 409.
+
+Each request captures its adapter once, including an automatic canary or active-adapter
+choice. Runtime adapters remain reserved through queuing and generation, so subsequent
+activation or canary changes apply to later requests. The internal stable-base sentinel
+reserves nothing; an omitted or empty public `adapter` field keeps normal routing.
+Startup `--adapters` names are never runtime eviction candidates.
+
+If the captured adapter is unavailable, the server refuses before generation: HTTP 409
+before headers, or an SSE error after streaming headers, with
+`Selected adapter is no longer available; retry with a loaded adapter`. OpenAI streams
+close without `[DONE]`; Anthropic streams send an `error` event without `message_stop`.
+No conversation record or canary outcome is written for this refusal. Retry with an
+adapter listed by `GET /v1/adapters`. Other generation errors retain their existing
+`Internal server error` message. A token-stream disconnect preserves its partial
+conversation record only if generation started, and keeps the reservation until the
+worker exits; cancelling before generation starts leaves no conversation record.
+Activation is ordered with eviction: activation that completes first protects the name;
+activation after its eviction receives the existing unknown-adapter 404.
 
 ### Multi-Tenant Vector Bank (`soup serve --bank`)
 
@@ -977,6 +1152,8 @@ soup serve --model ./output --structured-output regex --regex-pattern '\d{3}-\d{
 ```
 
 The `validate_json_schema` helper caps serialised size at 64KB and requires a top-level `type` field so malformed schemas fail fast at server startup, not per-request.
+
+Structured output, `--reasoning-parser`, `--trace-log` and `--record-thumbs` are applied on `--backend transformers` only. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused with exit 2, naming the flag, instead of serving unconstrained, unparsed, untraced responses (#1811).
 
 ### Continuous-Batching Dashboard + `/metrics`
 
@@ -1053,7 +1230,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 181 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 188 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1062,7 +1239,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (181 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (188 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false
@@ -1157,10 +1334,11 @@ curl http://localhost:8000/v1/feedback -H "Content-Type: application/json" -d '{
 - **Refused:** a body that breaks the schema gets `400 {"detail": "Invalid request: <field>"}` (`body`, `response_id`, `kind`, `value`, `edited_text`, `comment` or `user_ref`) and writes nothing. A body over 64 KiB gets `413`. A `response_id` this server process did not issue gets `404 unknown response_id`: the server remembers the last 100000 ids it handed out, in memory, so after a restart feedback for an answer given before it is refused. A request that carries an `Origin` header is refused with `403` unless that origin is the server's own (a page served by this server); a request without one (curl, an SDK, a desktop app) is allowed. A line that cannot be written (disk full, file removed) gets `500`, never `ok`.
 - **Not enabled:** without `--feedback-log` the route answers `404 feedback recording not enabled; start soup serve with --feedback-log`.
 - **Access:** the `Host`/`Origin` check of `POST /v1/thumbs`, plus the own-origin rule above, then `Authorization: Bearer <token>` when `--tool-auth-token` is set (and always on a non-loopback bind, which needs the token).
+- **Feedback text is training data.** `soup loop` trains on what `POST /v1/feedback` records: an `edit` becomes the answer the model is trained to give (sft) or the preferred answer (dpo), and it is also what the loop-v2 gate checks the candidate against. Whoever can post to this route steers the next model. On a loopback server started without `--tool-auth-token` that is every user and process on the machine (the Host and Origin checks keep out web pages, not local programs), so on a shared machine start `soup serve` with `--tool-auth-token` and give the token only to the application that collects feedback. The loop checks the size and shape of each record, drops secrets, and counts at most 3 rated answers per conversation on a side of a canary; it does not judge whether an edit is right or well meant, so review the feedback log before you rely on it, and keep `soup loop rollback` in reach.
 - **Ids:** the id is checked against the ids this process issued, not against the trace log (which is not read per request), so it works with or without `--trace-log`. The loop's own internal check (`X-Soup-Internal`) issues no id.
 - `POST /v1/thumbs` and `--record-thumbs` are unchanged.
 
-`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang` or `mii` they are refused at startup (exit 2, naming the flag) instead of being ignored.
+`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused at startup (exit 2, naming the flag) instead of being ignored.
 
 
 ## Internal Calls (`X-Soup-Internal`)
@@ -1204,6 +1382,8 @@ soup quantize ./out --to onnx -o ./out-onnx
 ```
 
 Prints the equivalent `soup export …` invocation (escaped via `shlex.quote`) for copy-paste. Intentionally does NOT in-process call `soup export` — Typer commands aren't safe to re-enter.
+
+Under `--to gguf`, `--bits` maps widths to `soup export --quant` defaults (`4` → `q4_k_m`, `5` → `q5_k_m`, `8` → `q8_0`, `16` → `f16`) and exits `2` for other widths; pass `q4_0` or `f32` directly to `soup export --quant` when needed. For `--to onnx` and `--to tensorrt`, `--bits` retains the `[1, 16]` check.
 
 
 ## Llama.cpp Proxy
@@ -1296,7 +1476,7 @@ Pure-Python converters between OpenAI chat-completions and Anthropic Messages pa
 from soup_cli.utils.anthropic_messages import to_anthropic, from_anthropic
 
 anthropic_payload = to_anthropic({
-    "model": "claude-3-5-sonnet",
+    "model": "claude-haiku-5-5",
     "messages": [
         {"role": "system", "content": "you are helpful"},
         {"role": "user", "content": "hi"},
@@ -1391,7 +1571,10 @@ Three POST routes are now available on `soup serve`:
   Returns the real stdout, stderr, exit code, and timeout state. A timeout returns
   `timed_out: true` and `exit_code: 124`; an output overflow returns
   `timed_out: false` and `exit_code: 1`. Other process failures retain their exit
-  code and report `timed_out: false`. The combined stdout/stderr cap is 10 KB.
+  code and report `timed_out: false`. The combined stdout/stderr cap is 10 KB. When a
+  run times out, overflows or ends, every process it started that is still in its process
+  group (Linux, macOS) or its job (Windows) is ended with it; a Windows host that does not
+  allow job objects ends the direct child only.
   The code is compiled under the file name `<code>`, so a traceback gives the caller's
   own line numbers (`File "<code>", line 2` for an error on the second line). Tool
   authentication failures return HTTP 401 with `WWW-Authenticate: Bearer`.

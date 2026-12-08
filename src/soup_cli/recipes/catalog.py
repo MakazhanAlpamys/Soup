@@ -69,7 +69,7 @@ def search_recipes(
 
 
 # ---------------------------------------------------------------------------
-# Recipe catalog (181 recipes)
+# Recipe catalog (188 recipes)
 # ---------------------------------------------------------------------------
 
 RECIPES: Dict[str, RecipeMeta] = {
@@ -3737,6 +3737,36 @@ training:
 output: ./output
 """,
     ),
+    "qwen3.5-0.8b-pretrain": RecipeMeta(
+        model="Qwen/Qwen3.5-0.8B-Base",
+        task="pretrain",
+        size="0.8B",
+        tags=("qwen", "qwen3.5", "pretrain", "continued", "domain"),
+        description="Qwen 3.5 0.8B Base continued pre-training (Apache-2.0)",
+        yaml_str="""\
+base: Qwen/Qwen3.5-0.8B-Base
+task: pretrain
+modality: text
+
+data:
+  train: ./data/corpus.jsonl
+  format: plaintext
+  max_length: 4096
+
+training:
+  epochs: 1
+  lr: 1e-4
+  batch_size: auto
+  gradient_accumulation_steps: 8
+  lora:
+    r: 32
+    alpha: 64
+    target_modules: auto
+  quantization: 4bit
+
+output: ./output
+""",
+    ),
     "qwen3.5-2b-sft": RecipeMeta(
         model="Qwen/Qwen3.5-2B",
         task="sft",
@@ -4312,6 +4342,40 @@ training:
 output: ./output
 """,
     ),
+    "qwen3.5-35b-a3b-pretrain": RecipeMeta(
+        model="Qwen/Qwen3.5-35B-A3B-Base",
+        task="pretrain",
+        size="35B",
+        tags=("qwen", "qwen3.5", "pretrain", "continued", "domain", "moe", "mixture-of-experts"),
+        description=(
+            "Qwen 3.5 35B-A3B Base MoE continued pre-training (Apache-2.0, 3B active)"
+        ),
+        yaml_str="""\
+base: Qwen/Qwen3.5-35B-A3B-Base
+task: pretrain
+modality: text
+
+data:
+  train: ./data/corpus.jsonl
+  format: plaintext
+  max_length: 4096
+
+training:
+  epochs: 1
+  lr: 1e-4
+  batch_size: auto
+  gradient_accumulation_steps: 8
+  lora:
+    dropout: 0.0        # peft's ParamWrapper refuses dropout on fused MoE experts (#798)
+    r: 32
+    alpha: 64
+    target_modules: auto
+  quantization: 4bit
+  moe_lora: true
+
+output: ./output
+""",
+    ),
     "qwen3.5-122b-a10b-sft": RecipeMeta(
         model="Qwen/Qwen3.5-122B-A10B",
         task="sft",
@@ -4460,6 +4524,40 @@ training:
   moe_lora: true
   moe_aux_loss_coeff: 0.01
   gradient_checkpointing: true
+
+output: ./output
+""",
+    ),
+    "qwen3.5-397b-a17b-dpo": RecipeMeta(
+        model="Qwen/Qwen3.5-397B-A17B",
+        task="dpo",
+        size="397B",
+        tags=("qwen", "qwen3.5", "dpo", "alignment", "preference", "moe", "large", "multi-gpu"),
+        description="Qwen 3.5 397B-A17B text MoE DPO starting configuration (Apache-2.0)",
+        yaml_str="""\
+base: Qwen/Qwen3.5-397B-A17B
+task: dpo
+modality: text
+
+data:
+  train: ./data/preference_train.jsonl
+  format: dpo
+  max_length: 4096
+
+training:
+  epochs: 1
+  lr: 5e-6
+  batch_size: 1
+  gradient_accumulation_steps: 32
+  lora:
+    dropout: 0.0        # peft's ParamWrapper refuses dropout on fused MoE experts (#798)
+    r: 32
+    alpha: 64
+    target_modules: auto
+  quantization: 4bit
+  gradient_checkpointing: true
+  dpo_beta: 0.1
+  moe_lora: true
 
 output: ./output
 """,
@@ -4732,6 +4830,71 @@ training:
 output: ./output
 """,
     ),
+    "qwen3.8-27b-dpo": RecipeMeta(
+        model="Qwen/Qwen3.8-27B",
+        task="dpo",
+        size="27B",
+        tags=("qwen", "qwen3.8", "dpo", "alignment", "preference", "text", "large"),
+        description="Qwen 3.8 27B text DPO alignment (Apache-2.0)",
+        yaml_str="""\
+base: Qwen/Qwen3.8-27B
+task: dpo
+modality: text
+
+data:
+  train: ./data/preference_train.jsonl
+  format: dpo
+  max_length: 4096
+
+training:
+  epochs: 3
+  lr: 5e-6
+  batch_size: auto
+  gradient_accumulation_steps: 8
+  lora:
+    r: 16
+    alpha: 32
+    target_modules: auto
+  quantization: 4bit
+  dpo_beta: 0.1
+
+output: ./output
+""",
+    ),
+    "qwen3.8-27b-grpo": RecipeMeta(
+        model="Qwen/Qwen3.8-27B",
+        task="grpo",
+        size="27B",
+        tags=("qwen", "qwen3.8", "grpo", "reasoning", "thinking", "text", "large"),
+        description="Qwen 3.8 27B text GRPO reasoning training (Apache-2.0)",
+        yaml_str="""\
+base: Qwen/Qwen3.8-27B
+task: grpo
+modality: text
+
+data:
+  train: ./data/reasoning_train.jsonl
+  format: auto
+  max_length: 4096
+
+training:
+  epochs: 3
+  lr: 1e-5
+  batch_size: auto
+  gradient_accumulation_steps: 8
+  lora:
+    r: 16
+    alpha: 32
+    target_modules: auto
+  quantization: 4bit
+  gradient_checkpointing: true
+  grpo_beta: 0.1
+  num_generations: 4
+  reward_fn: accuracy
+
+output: ./output
+""",
+    ),
     "deepseek-v4-flash-sft": RecipeMeta(
         model="deepseek-ai/DeepSeek-V4-Flash",
         task="sft",
@@ -4996,6 +5159,41 @@ training:
 output: ./output
 """,
     ),
+    "glm-5-dpo": RecipeMeta(
+        model="zai-org/GLM-5",
+        task="dpo",
+        size="744B",
+        tags=("glm", "zai-org", "dpo", "alignment", "preference", "moe", "large", "multi-gpu"),
+        description="Text DPO for the original GLM-5 (744B MoE, MIT), using GLM-5.1 DPO settings.",
+        yaml_str="""\
+# Model config checked at Hub revision c183ef8c61faee82855eca1ed9bb3a9a7ce3b0b2.
+base: zai-org/GLM-5
+task: dpo
+
+data:
+  train: ./data/preference_train.jsonl
+  format: dpo
+  max_length: 8192
+
+training:
+  epochs: 1
+  lr: 5e-6
+  batch_size: 1
+  gradient_accumulation_steps: 16
+  lora:
+    dropout: 0.0
+    r: 32
+    alpha: 64
+    target_modules: auto
+  # The fused routed-expert weights stay floating point (see docs/models.md).
+  quantization: 4bit
+  dpo_beta: 0.1
+  moe_lora: true
+  gradient_checkpointing: true
+
+output: ./output
+""",
+    ),
     "glm-5.1-dpo": RecipeMeta(
         model="zai-org/GLM-5.1",
         task="dpo",
@@ -5025,6 +5223,45 @@ training:
     target_modules: auto
   quantization: 4bit
   dpo_beta: 0.1
+  moe_lora: true
+  moe_aux_loss_coeff: 0.01
+  gradient_checkpointing: true
+
+output: ./output
+""",
+    ),
+    "glm-5-grpo": RecipeMeta(
+        model="zai-org/GLM-5",
+        task="grpo",
+        size="744B",
+        tags=("glm", "zai-org", "grpo", "reasoning", "moe", "large", "multi-gpu"),
+        description=(
+            "GLM-5 MoE GRPO reasoning (MIT, 744B), using the GLM-5.1 recipe settings. "
+            "Multi-GPU / multi-node recommended."
+        ),
+        yaml_str="""\
+base: zai-org/GLM-5
+task: grpo
+
+data:
+  train: ./data/reasoning_train.jsonl
+  format: auto
+  max_length: 8192
+
+training:
+  epochs: 3
+  lr: 1e-5
+  batch_size: 1
+  gradient_accumulation_steps: 16
+  lora:
+    dropout: 0.0
+    r: 32
+    alpha: 64
+    target_modules: auto
+  quantization: 4bit
+  grpo_beta: 0.1
+  num_generations: 4
+  reward_fn: accuracy
   moe_lora: true
   moe_aux_loss_coeff: 0.01
   gradient_checkpointing: true

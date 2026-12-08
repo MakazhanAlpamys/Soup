@@ -26,13 +26,14 @@ and offline smokes inject behaviour without a GPU or a network:
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import logging
 import os
 import re
 import sqlite3
-import sys
+import stat
 import time
 import uuid
 from datetime import datetime, timezone
@@ -66,9 +67,10 @@ from soup_cli.utils.loop_holdout import (
     read_ledger,
     waiting_note,
 )
+from soup_cli.utils.loop_quantization import NOTE_PREFIX as QUANTIZATION_NOTE_PREFIX
 from soup_cli.utils.loop_quantization import resolve_sft_quantization
 from soup_cli.utils.loop_retry import hold_reason, train_inputs_fingerprint
-from soup_cli.utils.loop_spawn import child_popen_kwargs, describe_exit
+from soup_cli.utils.loop_spawn import child_popen_kwargs, describe_exit, python_child_argv
 from soup_cli.utils.loop_state import VERIFY_METHODS, LoopState
 from soup_cli.utils.net_guard import LOOPBACK_HOSTS as _LOOPBACK_HOSTS
 from soup_cli.utils.net_guard import parse_ip_literal
@@ -84,6 +86,100 @@ _LOG = logging.getLogger(__name__)
 
 _PAIRS_DIR = ".soup-loops/pairs"
 _ADAPTERS_DIR = ".soup-loops/adapters"
+
+
+def ensure_adapters_dir() -> Optional[str]:
+    """Create the ``.soup-loops/adapters`` directory owner-only (#3034).
+
+    The loop deploys through ``soup serve --adapter-dir .soup-loops/adapters``,
+    and serve refuses a missing directory, so ``soup loop init`` creates it up
+    front, and the train stage creates it through this same helper instead of
+    plain ``mkdir`` (which made it group-writable under umask 002). Only the
+    adapters directory itself is owner-only: the parent is an ordinary loop
+    directory other commands already create with plain ``mkdir`` (and may
+    already exist group-writable from an earlier run), so it is made with
+    ``makedirs``.
+
+    Returns a one-line note when a folder this account owns was kept and
+    tightened to owner-only, and ``None`` when nothing changed. Raises
+    :class:`OwnerOnlyError` when the directory cannot be created or made
+    owner-only; a link, a file, or another owner's folder at the path is
+    refused with the fix named, and the caller refuses the run.
+    """
+    from soup_cli.utils.owner_only_dir import OwnerOnlyError, ensure_owner_only_dir
+    from soup_cli.utils.paths import refuse_linked_dirs
+
+    parent = os.path.dirname(_ADAPTERS_DIR)
+    try:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        raise OwnerOnlyError(f"could not create {parent} ({exc})") from exc
+    try:
+        # Only the adapters component itself is inspected (stop_at is its parent):
+        # a link there must not be followed, on Windows as on POSIX.
+        refuse_linked_dirs(_ADAPTERS_DIR, stop_at=parent)
+    except OSError as exc:
+        if exc.errno != errno.ELOOP:
+            raise
+        raise OwnerOnlyError(
+            f"{_ADAPTERS_DIR} is a link; remove the link and re-run init "
+            "so the loop owns its adapter directory"
+        ) from exc
+    if os.path.lexists(_ADAPTERS_DIR) and not os.path.isdir(_ADAPTERS_DIR):
+        raise OwnerOnlyError(
+            f"{_ADAPTERS_DIR} is a file, not a directory; remove it and re-run init"
+        )
+    if os.path.isdir(_ADAPTERS_DIR) and os.name != "nt":
+        return _tighten_adapters_dir()
+    try:
+        ensure_owner_only_dir(_ADAPTERS_DIR)
+    except OwnerOnlyError as exc:
+        if os.name == "nt":
+            raise OwnerOnlyError(
+                f"{exc}; remove {_ADAPTERS_DIR} or change its owner, then re-run init"
+            ) from exc
+        raise
+    return None
+
+
+def _tighten_adapters_dir() -> Optional[str]:
+    """Tighten an existing ``.soup-loops/adapters`` to owner-only (POSIX).
+
+    The train stage used to create this folder with plain ``mkdir``, so a loop
+    that already trained has a group-writable one. It belongs to this account,
+    so it is kept and restricted instead of refused. Returns a one-line note
+    saying what changed and why when the mode moved, and ``None`` when it was
+    already owner-only. Raises :class:`OwnerOnlyError` for a folder another
+    account owns (with the fix named) or one that cannot be opened as a real
+    folder.
+    """
+    from soup_cli.utils.owner_only_dir import OwnerOnlyError
+    from soup_cli.utils.paths import open_no_follow
+
+    try:
+        fd = open_no_follow(_ADAPTERS_DIR, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError as exc:
+        raise OwnerOnlyError(f"{_ADAPTERS_DIR} cannot be opened as a real folder ({exc})") from exc
+    try:
+        info = os.fstat(fd)
+        uid = os.geteuid()
+        if info.st_uid != uid:
+            raise OwnerOnlyError(
+                f"{_ADAPTERS_DIR} belongs to another user (uid {info.st_uid}, not {uid}); "
+                "remove it or change its owner, then re-run init"
+            )
+        mode = stat.S_IMODE(info.st_mode)
+        if mode == 0o700:
+            return None
+        os.fchmod(fd, 0o700)
+    finally:
+        os.close(fd)
+    return (
+        f"tightened {_ADAPTERS_DIR} to owner-only (was mode {mode:o}); "
+        "only the loop owner may write the adapters it serves"
+    )
+
+
 #: The trace directory read when neither SOUP_LOOP_TRACE_DIR nor trace_dir is set.
 DEFAULT_TRACE_DIR = ".soup-loops/traces"
 #: The feedback log read when neither SOUP_LOOP_FEEDBACK_LOG nor feedback_log is set.
@@ -874,8 +970,9 @@ def train_dpo_from_pairs(
     one), ``kto`` or ``sft``; ``_render_train_yaml`` writes the matching config. Returns
     ``{run_id, skipped, adapter_path}``, plus a ``notes`` entry when an sft recipe's
     ``quantization: auto`` was resolved (``sft quantization auto: none (need 3.0 GB, free
-    7.1 GB)``) and, before training starts, a ``paraphrases: 12 new for 6 edits, 3 dropped
-    (...)`` entry (see ``_paraphrase_step``). Skips (no run) when the
+    7.1 GB)``; the same text is ``quantization_note``) and, before training starts, a
+    ``paraphrases: 12 new for 6 edits, 3 dropped (...)`` entry (see ``_paraphrase_step``).
+    Skips (no run) when the
     harvest produced no rows, or not enough is NEW since the data cursor (see
     ``harvest_from_traces``): fewer new rows than ``state.min_new_pairs``, or, for an sft loop
     whose harvest reports the ``edits_or_rated`` rule (it has a feedback log), fewer than
@@ -944,22 +1041,28 @@ def train_dpo_from_pairs(
         rendered = _render_train_yaml(state, str(pairs_path), output_dir, notes=train_notes)
     except ValueError as exc:
         return {**skip, "notes": f"base_model_unknown: {exc}; training skipped"}
+    # The quantization choice also goes on the train stage's progress line (the daemon's
+    # ``_emit_train_end``), so a person watching sees it, not only the iteration record.
+    quantization = [n for n in train_notes if n.startswith(QUANTIZATION_NOTE_PREFIX)]
     train_notes.extend(_paraphrase_step(state, ctx))
-    decided = {"notes": "; ".join(train_notes)} if train_notes else {}
+    decided: dict = {"notes": "; ".join(train_notes)} if train_notes else {}
+    if quantization:
+        decided["quantization_note"] = quantization[0]
     yaml_dir = Path(_ADAPTERS_DIR)
-    yaml_dir.mkdir(parents=True, exist_ok=True)
+    tightened = ensure_adapters_dir()
+    if tightened is not None:
+        _LOG.info(tightened)
     yaml_path = str(yaml_dir / f"{run_id}.yaml")
     atomic_write_text(rendered, yaml_path, field="train yaml")
 
-    argv = [
-        sys.executable,
+    argv = python_child_argv(
         "-m",
         "soup_cli.cli",
         "train",
         "--config",
         yaml_path,
         "--yes",
-    ]
+    )
     runner = _TRAIN_RUNNER
     if runner is None:
         import subprocess  # noqa: S404 — argv list mode, no shell
@@ -1200,19 +1303,109 @@ def _iteration_lines_of(name: str) -> "list[dict]":
     return list(latest.values())
 
 
+def _matches_adapter_root(path: str, root: str) -> bool:
+    if path == root:
+        return True
+    try:
+        return os.path.samefile(path, root)
+    except FileNotFoundError:
+        # Preserve lookup by path for a removed adapter tree on Windows.
+        return (
+            os.path.normcase(path) == os.path.normcase(root)
+            and not os.path.lexists(path)
+            and not os.path.lexists(root)
+        )
+    except OSError:
+        return False
+
+
+def _is_direct_checkpoint(path: str) -> bool:
+    name = os.path.basename(path)
+    canonical = name.lower()
+    if re.fullmatch(r"checkpoint-[0-9]+", canonical) is None or not os.path.isdir(path):
+        return False
+    if name == canonical:
+        return True
+    try:
+        return os.path.samefile(path, os.path.join(os.path.dirname(path), canonical))
+    except OSError:
+        return False
+
+
+def _adapter_dir_entry_name(argument: str) -> Optional[str]:
+    """The adapter name for an adapter directory or its direct checkpoint directory.
+
+    The path is resolved first (``realpath``: ``..``, ``.``, a trailing separator, a symlink or a
+    junction). A case-folded ``commonpath`` rules out unrelated paths without assuming that
+    the filesystem folds case. The adapter root and a differently cased checkpoint are then
+    checked by directory identity.
+    Only a direct adapter entry or an existing ``checkpoint-N`` directory immediately under it
+    is recognised.
+    """
+    try:
+        entry = os.path.realpath(argument)
+        adapters = os.path.realpath(_ADAPTERS_DIR)
+        inside = os.path.commonpath([entry.casefold(), adapters.casefold()])
+    except (OSError, ValueError):  # a NUL byte, or another drive (commonpath refuses to compare)
+        return None
+    if inside != adapters.casefold():
+        return None
+    parent = os.path.dirname(entry)
+    if not _matches_adapter_root(parent, adapters):
+        if (
+            not _matches_adapter_root(os.path.dirname(parent), adapters)
+            or not _is_direct_checkpoint(entry)
+        ):
+            return None
+        entry = parent
+    name = os.path.basename(entry)
+    return name if _ADAPTER_NAME_RE.fullmatch(name) is not None else None
+
+
+def _adapter_name_on_disk(name: str) -> str:
+    """Use the actual spelling only when the filesystem resolves both names to the same entry."""
+    path = os.path.join(_ADAPTERS_DIR, name)
+    if not os.path.isdir(path):
+        return name
+    try:
+        entries = os.listdir(_ADAPTERS_DIR)
+        if name in entries:
+            return name
+        for entry in entries:
+            if (
+                _ADAPTER_NAME_RE.fullmatch(entry)
+                and entry.lower() == name.lower()
+                and os.path.samefile(path, os.path.join(_ADAPTERS_DIR, entry))
+            ):
+                return entry
+    except OSError:
+        pass
+    return name
+
+
 def known_dont_ship(name: str) -> Optional[str]:
     """Why the loop knows adapter ``name`` must not be canaried, or ``None``.
 
-    The newest iteration that trained ``name`` decides: a verdict of DON'T SHIP on an iteration
-    that ended ``skipped`` (the loop did not deploy it) is a "no". An iteration that went on to a
-    canary (the check found nothing to verify and the canary's ratings decide), was promoted or
-    withdrawn, or held a SHIP, is not. With no such iteration, a verdict file
+    ``name`` is an adapter name, a path to its directory directly inside ``.soup-loops/adapters``,
+    or a path to its immediate checkpoint directory. Bare names follow the filesystem's case
+    rules. Both verdict sources use the same name after that lookup. A path anywhere else is
+    some other adapter and reads nothing.
+
+    The newest iteration that trained the adapter decides: a verdict of DON'T SHIP on an
+    iteration that ended ``skipped`` (the loop did not deploy it) is a "no". An iteration that
+    went on to a canary (the check found nothing to verify and the canary's ratings decide), was
+    promoted or withdrawn, or held a SHIP, is not. With no such iteration, a verdict file
     ``.soup-loops/verdicts/<name>.json`` (the name the loop gives its own; a hand-run
     ``soup ship --output`` can use it too) that says DON'T SHIP is a "no". The text names where
     the verdict is recorded.
     """
-    if not isinstance(name, str) or _ADAPTER_NAME_RE.fullmatch(name) is None:
+    if not isinstance(name, str):
         return None
+    if _ADAPTER_NAME_RE.fullmatch(name) is None:
+        name = _adapter_dir_entry_name(name)
+        if name is None:
+            return None
+    name = _adapter_name_on_disk(name)
     lines = _iteration_lines_of(name)
     if lines:
         newest = lines[-1]
@@ -1312,13 +1505,13 @@ def verify_with_ship(
             **common,
             **_verdict_skipped(f"the gate files could not be written ({_short(exc)})"),
         }
-    argv = [
-        sys.executable, "-m", "soup_cli.cli", "ship",
+    argv = python_child_argv(
+        "-m", "soup_cli.cli", "ship",
         "--base", base,
         "--adapter", str(adapter_path),
         "--task-eval", state.eval_suite,
         "--output", out_path,
-    ]
+    )
     if state.production_adapter:
         argv.extend(["--base-adapter", state.production_adapter])
     # The loop's verdict: did the candidate learn the corrections, and keep the edits held out?
@@ -1677,11 +1870,18 @@ def deploy_to_canary(
         }
     raw_endpoint = os.environ.get("SOUP_LOOP_SERVE_ENDPOINT")
     if not raw_endpoint:
-        return {
+        missing: dict[str, object] = {
             "deployed": False,
             "canary_verdict": None,
             "notes": "no SOUP_LOOP_SERVE_ENDPOINT configured",
         }
+        if state.pending_deploy is not None:
+            missing.update(
+                deferred=True,
+                notes="deploy waiting: no SOUP_LOOP_SERVE_ENDPOINT configured; "
+                "restore it to retry the saved candidate",
+            )
+        return missing
     from soup_cli.utils.drift_alarm import validate_webhook_url
 
     try:

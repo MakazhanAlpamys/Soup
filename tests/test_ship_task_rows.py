@@ -152,6 +152,19 @@ def test_an_anchor_that_cannot_carry_the_rows_file_is_refused_with_a_named_reaso
         task_rows_path(anchor)
 
 
+@pytest.mark.parametrize(("control", "escaped"), [("\x7f", "\\x7f"), ("\x85", "\\x85")])
+def test_del_and_c1_in_the_derived_file_name_are_named_safely(control, escaped):
+    with pytest.raises(ValueError) as exc_info:
+        task_rows_path(f"verdict{control}.json")
+
+    message = _plain(str(exc_info.value))
+    assert message == (
+        f"the task-rows file name for 'verdict{escaped}.json' has a control character; "
+        "use a plain --output name"
+    )
+    assert control not in message
+
+
 @pytest.mark.skipif(os.name == "nt", reason="a backslash is a path separator on Windows")
 def test_on_posix_a_backslash_in_the_file_name_cannot_be_named_by_the_pointer():
     with pytest.raises(ValueError, match="path separator.*use a plain --output name"):
@@ -802,6 +815,47 @@ def test_the_file_is_found_through_the_pointer_of_a_verdict_or_of_evidence(tmp_p
     assert len(loaded.rows) == 3
 
 
+@pytest.mark.parametrize("key", ["task_win", "task"])
+@pytest.mark.parametrize("equal", [False, True], ids=["different", "equal"])
+@pytest.mark.parametrize("location", ["pointer", "count", "unused"])
+def test_parent_json_refuses_repeated_keys_at_any_depth(tmp_path, key, equal, location):
+    path = Path(_write_pair(tmp_path, key=key, n=1))
+    text = path.read_text(encoding="utf-8")
+    if location == "pointer":
+        first = "v.task-rows.jsonl" if equal else "missing.task-rows.jsonl"
+        text = text.replace('"task_rows":', f'"task_rows": "{first}", "task_rows":')
+    elif location == "count":
+        first = 1 if equal else 2
+        text = text.replace('"n": 1', f'"n": {first}, "n": 1')
+    else:
+        first = 1 if equal else 2
+        text = text.replace('{"' + key + '"', f'{{"unused": [{{"secret": {first}, '
+                            f'"secret": 1}}], "{key}"')
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc:
+        load_task_rows_for(str(path))
+    assert _plain(str(exc.value)) == "the verdict or evidence file repeats a key"
+
+
+@pytest.mark.parametrize("key", ["task_win", "task"])
+def test_parent_json_unique_keys_still_load_and_wrong_count_is_named(tmp_path, key):
+    path = Path(_write_pair(tmp_path, key=key, n=1))
+    assert len(load_task_rows_for(str(path)).rows) == 1
+    text = path.read_text(encoding="utf-8").replace('"n": 1', '"n": 2')
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError) as exc:
+        load_task_rows_for(str(path))
+    assert _plain(str(exc.value)) == "task-rows has 1 rows but the evidence says n = 2"
+
+
+def test_parent_json_non_finite_number_remains_invalid_json(tmp_path):
+    path = tmp_path / "verdict.json"
+    path.write_text('{"unused": NaN}', encoding="utf-8")
+    with pytest.raises(ValueError) as exc:
+        load_task_rows_for(str(path))
+    assert _plain(str(exc.value)) == "the verdict or evidence file is not valid JSON"
+
+
 def test_a_pointer_that_names_nothing_or_nothing_in_this_directory_is_refused(tmp_path):
     with pytest.raises(ValueError, match="names no task-rows file"):
         load_task_rows_for(_write_pair(tmp_path, pointer=None))
@@ -1219,6 +1273,93 @@ def test_cli_a_failed_generation_is_flagged_in_its_row(monkeypatch):
         "generation_failures"]["tuned"]
 
 
+@pytest.mark.parametrize(("filename", "key"), [("out.json", "task_win"), ("ev.json", "task")])
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        ("base flag", r"generation_failures\.base: recorded 1, task-rows file has 0"),
+        ("tuned flag", r"generation_failures\.tuned: recorded 2, task-rows file has 1"),
+        ("both flags", r"generation_failures\.base: recorded 1, task-rows file has 0"),
+        ("high", r"generation_failures\.base: recorded 2, task-rows file has 1"),
+        ("low", r"generation_failures\.tuned: recorded 1, task-rows file has 2"),
+        ("n", r"generation_failures\.n: recorded 9, task-rows file has 8"),
+        ("bool", r"generation_failures\.base must be an integer"),
+        ("float", r"generation_failures\.base must be an integer"),
+        ("missing", r"generation_failures\.tuned must be an integer"),
+        ("malformed", "generation_failures must be an object"),
+    ],
+)
+def test_cli_task_rows_reject_inconsistent_failure_counts(
+    monkeypatch, tmp_path, filename, key, change, message
+):
+    base = _scripted(_answers(correct={0}), fail={"q2"})
+    tuned = _scripted(_answers(correct={0, 1, 2}), fail={"q3", "q4"})
+    run = _run(monkeypatch, _tasks(), base, tuned)
+    assert run.result.exit_code == 0, run.result.output
+    summary = run.json(filename)
+    failures = summary[key]["generation_failures"]
+    assert failures == {"base": 1, "tuned": 2, "n": 8}
+
+    summary_path = tmp_path / filename
+    rows_path = tmp_path / "out.task-rows.jsonl"
+    summary_path.write_bytes(run.files[filename])
+    rows_path.write_bytes(run.files[rows_path.name])
+    assert len(load_task_rows_for(str(summary_path)).rows) == 8
+
+    if change in ("base flag", "tuned flag", "both flags"):
+        rows = run.rows()
+        sides = ("base", "tuned") if change == "both flags" else (change.split()[0],)
+        for side in sides:
+            flag = f"{side}_failed"
+            next(row for row in rows if row[flag])[flag] = False
+        rows_path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    elif change == "high":
+        failures["base"] += 1
+    elif change == "low":
+        failures["tuned"] -= 1
+    elif change == "n":
+        failures["n"] += 1
+    elif change == "bool":
+        failures["base"] = True
+    elif change == "float":
+        failures["base"] = 1.0
+    elif change == "missing":
+        del failures["tuned"]
+    else:
+        summary[key]["generation_failures"] = []
+
+    summary_path.write_text(json.dumps(summary), encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_task_rows_for(str(summary_path))
+
+
+def test_null_failure_counts_do_not_require_a_measurement(tmp_path):
+    path = Path(_write_pair(tmp_path, mode="judge_score"))
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    summary["task_win"]["generation_failures"] = None
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    assert len(load_task_rows_for(str(path)).rows) == 3
+
+
+@pytest.mark.parametrize("key", ["task_win", "task"])
+@pytest.mark.parametrize("mode", ["metric", "judge_score", "pairwise", "reward"])
+def test_supplied_failure_counts_are_checked_in_every_mode(tmp_path, key, mode):
+    path = Path(_write_pair(tmp_path, key=key, mode=mode))
+    summary = json.loads(path.read_text(encoding="utf-8"))
+    assert len(load_task_rows_for(str(path)).rows) == 3
+
+    counts = {"base": 0, "tuned": 0, "n": 3}
+    summary[key]["generation_failures"] = counts
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    assert len(load_task_rows_for(str(path)).rows) == 3
+
+    counts["tuned"] = 1
+    path.write_text(json.dumps(summary), encoding="utf-8")
+    message = r"generation_failures\.tuned: recorded 1, task-rows file has 0"
+    with pytest.raises(ValueError, match=message):
+        load_task_rows_for(str(path))
+
+
 def test_cli_a_semantic_row_is_scored_by_matched_not_by_similarity(monkeypatch):
     tasks = [{"prompt": f"r{i}", "expected": "alpha beta gamma delta", "scoring": "semantic"}
              for i in range(3)]
@@ -1586,9 +1727,8 @@ def test_cli_a_run_that_writes_no_rows_is_not_asked_about_the_rows_path(monkeypa
     assert run.json("out.json")["task_rows"] is None
 
 
-# the write fails: the verdict stands, a SHIP becomes exit 1 (the spec: the file is part of the
-# evidence, as the judge rows are), a DON'T SHIP keeps its exit 2, and nothing is claimed that was
-# not written
+# a requested file write fails: attempt the other outputs, report every failure, and preserve the
+# verdict's exit priority (a SHIP becomes exit 1; a DON'T SHIP keeps exit 2)
 
 
 @pytest.mark.parametrize(("correct", "code"), [({0, 1, 2}, 1), (set(), 2)])
@@ -1610,6 +1750,120 @@ def test_cli_a_failed_write_is_reported_after_the_verdict_and_the_evidence_are_w
     assert verdict["decision"] in ("SHIP", "DON'T SHIP") and verdict["task_rows"] is None
     assert "task_rows" not in run.json("ev.json")  # evidence never names a file that is not there
     assert "out.task-rows.jsonl" not in run.files
+
+
+@pytest.mark.parametrize(("correct", "code"), [({0, 1, 2}, 1), (set(), 2)])
+def test_cli_output_failure_reports_all_errors_and_still_attempts_evidence_and_push(
+    monkeypatch, correct, code
+):
+    from soup_cli.utils import adapter_pr
+
+    posted = []
+    monkeypatch.setattr(
+        adapter_pr, "post_pr_comment", lambda target, body: posted.append(body) or "https://x/1"
+    )
+
+    def broken_rows(rows, anchor):
+        raise OSError("rows disk full")
+
+    write_text = ship_cmd.atomic_write_text
+
+    def broken_verdict(text, path, **kwargs):
+        if kwargs.get("field") == "output":
+            raise OSError("verdict disk full")
+        return write_text(text, path, **kwargs)
+
+    monkeypatch.setattr(ship_cmd, "write_task_rows", broken_rows)
+    monkeypatch.setattr(ship_cmd, "atomic_write_text", broken_verdict)
+    base = _scripted(_answers(correct={0}))
+    tuned = _scripted(_answers(correct=correct))
+    run = _run(monkeypatch, _tasks(), base, tuned, "--push", "owner/repo#42")
+
+    assert run.result.exit_code == code, (run.result.output, repr(run.result.exception))
+    assert "out.json" not in run.files
+    assert "ev.json" in run.files
+    assert len(posted) == 1
+    assert "cannot write --output: OSError: verdict disk full" in run.plain
+    assert "cannot write the task rows next to --output: OSError: rows disk full" in run.plain
+
+
+@pytest.mark.parametrize(("correct", "code"), [({0, 1, 2}, 1), (set(), 2)])
+def test_cli_evidence_failure_still_posts_pr_comment_after_writing_verdict(
+    monkeypatch, correct, code
+):
+    from soup_cli.utils import adapter_pr
+
+    posted = []
+    monkeypatch.setattr(
+        adapter_pr, "post_pr_comment", lambda target, body: posted.append(body) or "https://x/1"
+    )
+    write_text = ship_cmd.atomic_write_text
+
+    def broken_evidence(text, path, **kwargs):
+        if kwargs.get("field") == "emit-evidence":
+            raise OSError("evidence disk full")
+        return write_text(text, path, **kwargs)
+
+    monkeypatch.setattr(ship_cmd, "atomic_write_text", broken_evidence)
+    base = _scripted(_answers(correct={0}))
+    tuned = _scripted(_answers(correct=correct))
+    run = _run(monkeypatch, _tasks(), base, tuned, "--push", "owner/repo#42")
+
+    assert run.result.exit_code == code
+    assert "out.json" in run.files and "ev.json" not in run.files
+    assert len(posted) == 1
+    assert "cannot write --emit-evidence: OSError: evidence disk full" in run.plain
+
+
+@pytest.mark.parametrize(("correct", "code"), [({0, 1, 2}, 1), (set(), 2)])
+def test_cli_all_write_failures_are_reported_in_attempt_order(monkeypatch, correct, code):
+    from soup_cli.utils import adapter_pr
+
+    posted = []
+    monkeypatch.setattr(
+        adapter_pr, "post_pr_comment", lambda target, body: posted.append(body) or "https://x/1"
+    )
+
+    def broken_rows(rows, anchor):
+        raise OSError("rows disk full")
+
+    def broken_write(text, path, **kwargs):
+        raise OSError(f"{kwargs['field']} disk full")
+
+    monkeypatch.setattr(ship_cmd, "write_task_rows", broken_rows)
+    monkeypatch.setattr(ship_cmd, "atomic_write_text", broken_write)
+    base = _scripted(_answers(correct={0}))
+    tuned = _scripted(_answers(correct=correct))
+    run = _run(monkeypatch, _tasks(), base, tuned, "--push", "owner/repo#42")
+
+    assert run.result.exit_code == code, (run.result.output, repr(run.result.exception))
+    assert len(posted) == 1
+    messages = [
+        "cannot write the task rows next to --output: OSError: rows disk full",
+        "cannot write --output: OSError: output disk full",
+        "cannot write --emit-evidence: OSError: emit-evidence disk full",
+    ]
+    positions = [run.plain.index(message) for message in messages]
+    assert positions == sorted(positions)
+
+
+def test_cli_write_errors_are_reported_before_an_escaping_push_oserror(monkeypatch):
+    from soup_cli.utils import adapter_pr
+
+    def broken_rows(rows, anchor):
+        raise OSError("rows disk full")
+
+    def broken_push(target, body):
+        raise OSError("network down")
+
+    monkeypatch.setattr(ship_cmd, "write_task_rows", broken_rows)
+    monkeypatch.setattr(adapter_pr, "post_pr_comment", broken_push)
+    base = _scripted(_answers(correct={0}))
+    tuned = _scripted(_answers(correct={0, 1, 2}))
+    run = _run(monkeypatch, _tasks(), base, tuned, "--push", "owner/repo#42")
+
+    assert isinstance(run.result.exception, OSError)
+    assert "cannot write the task rows next to --output: OSError: rows disk full" in run.plain
 
 
 def test_cli_a_failed_write_changes_neither_the_decision_nor_the_numbers(monkeypatch):

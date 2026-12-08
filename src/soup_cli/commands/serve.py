@@ -67,6 +67,9 @@ def _parse_adapters(adapters: Optional[List[str]]) -> Dict[str, str]:
                 f"Invalid adapter format: '{item}'. Expected key=path format."
             )
         name, path = item.split("=", 1)
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        refuse_reward_artifact(path.strip())
         result[name.strip()] = path.strip()
     return result
 
@@ -113,12 +116,12 @@ def serve(
     max_tokens_default: int = typer.Option(
         512,
         "--max-tokens",
-        help="Default max tokens for generation",
+        help="Default max tokens for generation (1 to 16384)",
     ),
     backend: str = typer.Option(
         "transformers",
         "--backend",
-        help="Inference backend: transformers (default), vllm, sglang, or mii",
+        help="Inference backend: transformers (default), vllm, sglang, mii, or mlx",
     ),
     tensor_parallel: int = typer.Option(
         1,
@@ -318,10 +321,10 @@ def serve(
         None,
         "--kv-cache-type",
         help=(
-            "KV-cache type for decoding: q8_0 (8-bit quantized, needs hqq) / "
-            "bf16 / f16 (cache dtype) / fp8 (vLLM+Hopper only). Transformers "
-            "backend only — vLLM / SGLang routing is in the blocked tail. "
-            "v0.71.14 (#140)."
+            "KV-cache type for decoding, on --backend transformers only: q8_0 "
+            "(8-bit quantized cache, needs hqq), bf16 or f16 (cache dtype). fp8 is "
+            "refused on every backend, Hopper GPUs included, and every other "
+            "backend refuses this option. v0.71.14 (#140)."
         ),
     ),
     tool_auth_token: Optional[str] = typer.Option(
@@ -340,6 +343,16 @@ def serve(
     ),
 ):
     """Start a local inference server with OpenAI-compatible API."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model, base_model, speculative_model):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     # The token rule `soup ui` and `soup mcp serve` apply, checked before anything
     # else on every bind. An empty value is no token: the bind check below says so.
     if tool_auth_token:
@@ -355,9 +368,64 @@ def serve(
             "tool endpoints (/v1/tools/bash, /v1/tools/python)."
         )
         raise typer.Exit(code=2)
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model, base_model)
+
     # The token that check asks for does not cover every route: say which.
     for _notice in _non_loopback_notices(host, backend):
         console.print(f"[yellow]Note:[/] {_notice}")
+    # #2730 — every backend uses --max-tokens for a request that omits
+    # max_tokens. 0 or a negative value let the server start and then fail each
+    # such request with a 500; a value above 16384 gave such a request more than
+    # the per-request cap (``ChatCompletionRequest.max_tokens``, le=16384) lets
+    # a request ask for. Refused here, before any backend branch or model load,
+    # so the message reads the same on every backend. Checked in the body rather
+    # than with ``min=``/``max=``, for the --help width reason given at
+    # --max-model-len. Exit 2, as for the other bad option values here.
+    if not 1 <= max_tokens_default <= 16384:
+        console.print(
+            f"[red]--max-tokens:[/] must be between 1 and 16384 (got {max_tokens_default})."
+        )
+        raise typer.Exit(2)
+
+    if backend.lower() == "mlx":
+        from soup_cli.utils.mlx_serve import validate_serve_options, validate_serve_paths
+
+        try:
+            validate_serve_options({
+                "--device": (device, None), "--hub": (hub, "hf"),
+                "--tensor-parallel": (tensor_parallel, 1),
+                "--gpu-memory": (gpu_memory_utilization, 0.9),
+                "--max-model-len": (max_model_len, None),
+                "--speculative-decoding": (speculative_model, None),
+                "--num-speculative-tokens": (num_speculative_tokens, 5),
+                "--adapters": (adapters, None), "--adapter-dir": (adapter_dir, None),
+                "--prefix-cache": (prefix_cache, False),
+                "--auto-spec": (auto_spec, False),
+                "--structured-output": (structured_output, "off"),
+                "--json-schema": (json_schema, None), "--regex-pattern": (regex_pattern, None),
+                "--dashboard": (dashboard, False), "--trace": (trace, False),
+                "--trace-endpoint": (trace_endpoint, None), "--auto-quant": (auto_quant, False),
+                "--trace-log": (trace_log, None), "--trace-log-cap-mb": (trace_log_cap_mb, 100),
+                "--record-thumbs": (record_thumbs, None), "--feedback-log": (feedback_log, None),
+                "--reasoning-parser": (reasoning_parser, None), "--steer": (steer, None),
+                "--steer-strength": (steer_strength, 1.0), "--bank": (bank, None),
+                "--bank-strength": (bank_strength, 1.0), "--mole": (mole, None),
+                "--kv-cache-type": (kv_cache_type, None),
+            })
+            validate_serve_paths(model, base_model)
+        except ValueError as exc:
+            console.print(f"[red]{for_terminal(str(exc))}[/]")
+            raise typer.Exit(2) from exc
+        from importlib.util import find_spec
+
+        if find_spec("mlx_lm") is None:
+            console.print(
+                '[red]Native MLX serving requires MLX-LM on Apple Silicon.[/]\n'
+                'Install with: [bold]pip install "soup-cli\\[mlx,serve]"[/]'
+            )
+            raise typer.Exit(1)
     # v0.71.12 #221 — validate `--bank` up front (path containment + backend)
     # so a typo / bad path surfaces before backend init.
     if bank is not None:
@@ -554,24 +622,35 @@ def serve(
 
     # Validate backend
     backend = backend.lower()
-    if backend not in ("transformers", "vllm", "sglang", "mii"):
+    if backend not in ("transformers", "vllm", "sglang", "mii", "mlx"):
         console.print(
             f"[red]Unknown backend: {backend}[/]\n"
             "Supported backends: [bold]transformers[/], [bold]vllm[/], "
-            "[bold]sglang[/], [bold]mii[/]"
+            "[bold]sglang[/], [bold]mii[/], [bold]mlx[/]"
         )
         raise typer.Exit(1)
 
-    # The conversation log, the thumbs database and the feedback log live in the
-    # transformers app. The vLLM, SGLang and MII apps never receive them, so the
-    # flags used to be accepted and then do nothing: refuse instead.
+    # #1811 — the conversation log, the thumbs database, the feedback log,
+    # the structured-output constraint, the reasoning parser and the trace
+    # writer live in the transformers app. The vLLM, SGLang and MII apps never
+    # receive them, so the flags used to be accepted and then do nothing:
+    # refuse instead. ``structured_output`` is compared stripped and lowered,
+    # like ``validate_mode`` does, so ``off``, ``OFF`` and `` Off `` all mean
+    # "no constraint" and are not refused.
     if backend != "transformers":
-        for _flag, _value in (
-            ("--trace-log", trace_log),
-            ("--record-thumbs", record_thumbs),
-            ("--feedback-log", feedback_log),
+        for _flag, _given in (
+            (
+                "--structured-output",
+                (structured_output or "off").strip().lower() != "off",
+            ),
+            ("--json-schema", json_schema is not None),
+            ("--regex-pattern", regex_pattern is not None),
+            ("--reasoning-parser", reasoning_parser is not None),
+            ("--trace-log", trace_log is not None),
+            ("--record-thumbs", record_thumbs is not None),
+            ("--feedback-log", feedback_log is not None),
         ):
-            if _value is not None:
+            if _given:
                 console.print(
                     f"[red]{_flag} requires --backend transformers[/] "
                     f"(the {for_terminal(backend)} backend does not support it, so the "
@@ -613,20 +692,6 @@ def serve(
                 "[yellow]Warning:[/] --max-model-len applies to "
                 f"--backend vllm only; ignored for the {backend} backend."
             )
-
-    # #2730 — every backend uses --max-tokens for a request that omits
-    # max_tokens. 0 or a negative value let the server start and then fail each
-    # such request with a 500; a value above 16384 gave such a request more than
-    # the per-request cap (``ChatCompletionRequest.max_tokens``, le=16384) lets
-    # a request ask for. Refused here, before any backend branch or model load,
-    # so the message reads the same on every backend. Checked in the body rather
-    # than with ``min=``/``max=``, for the --help width reason given at
-    # --max-model-len. Exit 2, as for the other bad option values here.
-    if not 1 <= max_tokens_default <= 16384:
-        console.print(
-            f"[red]--max-tokens:[/] must be between 1 and 16384 (got {max_tokens_default})."
-        )
-        raise typer.Exit(2)
 
     # DeepSpeed-MII v0.27.0: dependency check only — live pipeline wiring
     # ships in v0.27.1 once we stabilize the OpenAI-compat shim. We exit
@@ -774,8 +839,26 @@ def serve(
     adapter_config_path = model_path / "adapter_config.json"
     is_adapter = adapter_config_path.exists()
 
+    # #2729 — named --adapters are served on top of a plain model: a request that
+    # selects none runs the base with every adapter disabled. With a LoRA adapter
+    # as --model, that silently answered with the bare base instead of the
+    # adapter being served, and PEFT's "default" adapter could not be selected.
+    if adapter_map and is_adapter:
+        console.print(
+            "[red]--adapters needs a full model as --model[/], but "
+            f"{for_terminal(str(model_path))} is a LoRA adapter. Pass its base as "
+            "--model and list this adapter in --adapters too, or merge it first "
+            "(soup merge).",
+            emoji=False,
+        )
+        raise typer.Exit(2)
+
     # Resolve base model
-    if is_adapter and not base_model:
+    if is_adapter and backend == "mlx":
+        from soup_cli.utils.mlx_generation import read_native_adapter
+
+        base_model = read_native_adapter(model_path, base_model)["model"]
+    elif is_adapter and not base_model:
         base_model = _detect_base_model(adapter_config_path)
         if not base_model:
             console.print(
@@ -789,6 +872,8 @@ def serve(
         from soup_cli.utils.gpu import detect_device
 
         device, _ = detect_device()
+    elif backend == "mlx":
+        device = "mlx"
     elif not device:
         device = "cuda"
 
@@ -868,13 +953,18 @@ def serve(
     )
 
     _trust_probe_target = base_model or str(model_path)
-    _trust_requires = model_requires_trust_remote_code(str(model_path)) or False
-    resolved_trust = resolve_trust_remote_code(
-        _trust_probe_target,
-        requested=trust_remote_code,
-        console=console,
-        requires_remote_code=_trust_requires,
-    )
+    if backend == "mlx":
+        # The shared native loader resolves the actual metadata base and applies
+        # the same default-deny policy on the worker, before optional model loading.
+        resolved_trust = trust_remote_code
+    else:
+        _trust_requires = model_requires_trust_remote_code(str(model_path)) or False
+        resolved_trust = resolve_trust_remote_code(
+            _trust_probe_target,
+            requested=trust_remote_code,
+            console=console,
+            requires_remote_code=_trust_requires,
+        )
 
     if backend == "vllm":
         if speculative_model:
@@ -910,6 +1000,16 @@ def serve(
             gpu_memory_utilization=gpu_memory_utilization,
             trust_remote_code=resolved_trust,
             host=host,
+        )
+    elif backend == "mlx":
+        from soup_cli.utils.mlx_serve import NativeServerRuntime
+
+        app = _create_app(
+            None, None, device="mlx", model_name=model_path.name,
+            max_tokens_default=max_tokens_default, auth_token=tool_auth_token, host=host,
+            native_runtime=NativeServerRuntime(
+                str(model_path), base_model, trust_remote_code=resolved_trust,
+            ),
         )
     else:
         # Transformers backend (original). ``resolved_trust`` was computed
@@ -1038,6 +1138,7 @@ def serve(
         # Load draft model for speculative decoding (transformers backend)
         draft_model = None
         draft_tokenizer = None
+        draft_uses_uad = False
         if speculative_model:
             from rich.markup import escape as _esc
 
@@ -1058,20 +1159,12 @@ def serve(
                 speculative_model, trust_remote_code=resolved_trust
             )
 
-            from soup_cli.utils.draft import (
-                same_tokenizer,
-                supports_universal_assisted_decoding,
-            )
-
-            if draft_tokenizer is not None and not same_tokenizer(tokenizer, draft_tokenizer):
-                if not supports_universal_assisted_decoding():
-                    console.print(
-                        "[red]Error: Target model and draft model have different tokenizers, "
-                        "which requires Universal Assisted Decoding. "
-                        "The installed transformers version does not support cross-tokenizer "
-                        "speculative decoding. Please upgrade transformers.[/]"
-                    )
-                    raise typer.Exit(1)
+            try:
+                draft_uses_uad = _draft_uses_uad(tokenizer, draft_tokenizer)
+            except RuntimeError as exc:
+                console.print(f"[red]Error: {_esc(str(exc))}[/]")
+                raise typer.Exit(1) from exc
+            if draft_uses_uad:
                 console.print(
                     f"[green]Cross-tokenizer speculative decoding enabled:[/] "
                     f"draft={_spec_display}, tokens={num_speculative_tokens} "
@@ -1203,6 +1296,7 @@ def serve(
             max_tokens_default=max_tokens_default,
             draft_model=draft_model,
             draft_tokenizer=draft_tokenizer,
+            draft_uses_uad=draft_uses_uad,
             num_speculative_tokens=num_speculative_tokens,
             adapter_map=adapter_map if adapter_map else None,
             peft_adapter_names=peft_adapter_names,
@@ -1238,13 +1332,29 @@ def serve(
             f'"messages": [{{"role": "user", "content": "Hello!"}}]'
             f"}}'\n\n"
             f"Press [bold]Ctrl+C[/] to stop.",
-            title="[bold green]Server Ready[/]",
+            title="Starting server" if backend == "mlx" else "[bold green]Server Ready[/]",
         )
     )
 
     import uvicorn
 
     uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
+def _recorded_serve_base_revision(model_path: Path, base_model: str) -> str | None:
+    from soup_cli.utils.run_provenance import recorded_adapter_base, recorded_base_kwargs
+
+    adapter = str(model_path)
+    if recorded_adapter_base(adapter) != base_model:
+        return None
+    return recorded_base_kwargs(adapter, base_model).get("revision")
+
+
+def _report_serve_base_revision(revision: str | None) -> None:
+    if revision is None:
+        console.print("[dim]Base revision: unknown (legacy, local source or base override)[/]")
+    else:
+        console.print(f"[dim]Base revision: {revision} (recorded run)[/]")
 
 
 def _serve_vllm(
@@ -1269,6 +1379,16 @@ def _serve_vllm(
     """
     from soup_cli.utils.vllm import create_vllm_app, create_vllm_engine
 
+    base_revision = None
+    if is_adapter and base_model:
+        base_revision = _recorded_serve_base_revision(model_path, base_model)
+        if base_revision is not None:
+            from vllm import envs
+
+            if envs.VLLM_USE_MODELSCOPE:
+                base_revision = None
+        _report_serve_base_revision(base_revision)
+
     console.print("[dim]Initializing vLLM engine...[/]")
     engine, engine_model_name = create_vllm_engine(
         model_path=str(model_path),
@@ -1282,6 +1402,7 @@ def _serve_vllm(
         quantization=quantization,
         trust_remote_code=trust_remote_code,
         max_model_len=max_model_len,
+        base_revision=base_revision,
     )
     console.print("[bold green]vLLM engine ready![/]")
 
@@ -1295,6 +1416,7 @@ def _serve_vllm(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     if tokenizer is None:
         console.print(
@@ -1328,6 +1450,8 @@ def _load_serve_tokenizer(
     model_path: Path,
     base_model: Optional[str],
     trust_remote_code: bool = False,
+    *,
+    base_revision: Optional[str] = None,
 ):
     """Load the tokenizer whose chat template the vLLM backend applies (#332).
 
@@ -1342,8 +1466,12 @@ def _load_serve_tokenizer(
 
     for candidate in candidates:
         try:
+            revision_kwargs = (
+                {"revision": base_revision}
+                if base_revision is not None and candidate != str(model_path) else {}
+            )
             return AutoTokenizer.from_pretrained(
-                candidate, trust_remote_code=trust_remote_code
+                candidate, trust_remote_code=trust_remote_code, **revision_kwargs
             )
         except Exception as exc:  # noqa: BLE001 — any load failure is a fallback
             logger.debug("tokenizer load failed for %s: %s", candidate, exc)
@@ -1510,6 +1638,14 @@ def _serve_sglang(
     """
     from soup_cli.utils.sglang import create_sglang_app, create_sglang_runtime
 
+    base_revision = None
+    if is_adapter and base_model:
+        # Cover ModelScope settings recognized by the old loader and the newer server args.
+        use_modelscope = os.getenv("SGLANG_USE_MODELSCOPE", "").lower() in ("true", "1", "yes", "y")
+        if not use_modelscope:
+            base_revision = _recorded_serve_base_revision(model_path, base_model)
+        _report_serve_base_revision(base_revision)
+
     if trust_remote_code:
         console.print(
             Panel(
@@ -1541,6 +1677,7 @@ def _serve_sglang(
         tensor_parallel_size=tensor_parallel,
         mem_fraction_static=gpu_memory_utilization,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
     console.print("[bold green]SGLang runtime ready![/]")
 
@@ -1555,6 +1692,7 @@ def _serve_sglang(
         model_path=model_path,
         base_model=base_model,
         trust_remote_code=trust_remote_code,
+        base_revision=base_revision,
     )
 
     # A failure here is announced, never silent -- the same three-branch
@@ -1595,7 +1733,12 @@ def _detect_base_model(adapter_config_path: Path) -> Optional[str]:
     try:
         with open(adapter_config_path, encoding="utf-8") as f:
             config = json.load(f)
-        return config.get("base_model_name_or_path")
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        base = config.get("base_model_name_or_path")
+        if isinstance(base, str):
+            refuse_reward_artifact(base)
+        return base
     except (json.JSONDecodeError, OSError):
         return None
 
@@ -1616,6 +1759,11 @@ def _load_model(
     bf16/f16 ``kv_cache_type`` values map here; q8_0 uses
     a quantized cache via generate kwargs and leaves the model dtype unchanged.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
@@ -1813,9 +1961,97 @@ def _load_runtime_adapter(model_obj, path: str, name: str):
     return model_obj
 
 
+_ADAPTER_UNAVAILABLE = "Selected adapter is no longer available; retry with a loaded adapter"
+
+
+class _AdapterUnavailableError(RuntimeError):
+    """The captured selection cannot be applied; this is not a canary outcome."""
+
+
+class _StreamDisconnectedError(Exception):
+    """Wake a blocked token iterator without waiting for its generation worker."""
+
+
+class _AdapterReservation:
+    """One admitted choice, owned by the response until generation claims it."""
+
+    def __init__(self, name, lock, counts, adapter_map, names, *, pinned=False):
+        self.name = name
+        self.applied = None
+        self.started = False
+        self._lock = lock
+        self._counts = counts
+        self._adapter_map = adapter_map
+        self._names = names
+        self._pinned = pinned
+        self._state = "pending"
+        self.stop_event = threading.Event()
+        self._disconnected = False
+        self._wakeup = None
+        if pinned:
+            counts[name] = counts.get(name, 0) + 1
+
+    def _release(self):
+        if self._pinned:
+            remaining = self._counts[self.name] - 1
+            if remaining:
+                self._counts[self.name] = remaining
+            else:
+                del self._counts[self.name]
+        self._state = "released"
+
+    def cancel_pending(self):
+        with self._lock:
+            if self._state == "pending":
+                self._release()
+
+    def disconnect(self):
+        with self._lock:
+            self._disconnected = True
+            if self._state == "pending":
+                self._release()
+            wakeup = self._wakeup
+        self.stop_event.set()
+        if wakeup is not None:
+            wakeup()
+
+    def set_wakeup(self, wakeup):
+        with self._lock:
+            self._wakeup = wakeup
+            disconnected = self._disconnected
+        if disconnected and wakeup is not None:
+            wakeup()
+
+    @contextlib.contextmanager
+    def generation(self):
+        with self._lock:
+            if self._state != "pending":
+                raise _AdapterUnavailableError(_ADAPTER_UNAVAILABLE)
+            self._state = "generation"
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._release()
+
+    def validate(self):
+        with self._lock:
+            if self.name and (
+                self.name not in self._adapter_map or self.name not in self._names
+            ):
+                raise _AdapterUnavailableError(_ADAPTER_UNAVAILABLE)
+
+    def start_generation(self):
+        with self._lock:
+            if self._disconnected:
+                raise _AdapterUnavailableError(_ADAPTER_UNAVAILABLE)
+            self.started = True
+
+
 @contextlib.contextmanager
 def _adapter_scope(
-    model, lock, names, requested, active, *, always_lock=False, model_getter=None
+    model, lock, names, requested, active, *, always_lock=False, model_getter=None,
+    reservation=None,
 ):
     """Select the LoRA adapter for one generation, serialized by ``lock``.
 
@@ -1829,7 +2065,8 @@ def _adapter_scope(
     PeftModel under that lock at any moment, and a generation running
     outside it would see the model half wrapped. ``model_getter`` re-reads
     the model once the lock is held: a request that queued behind that first
-    load holds the unwrapped object, which has no ``disable_adapter``.
+    load holds the unwrapped object, which has no ``disable_adapter``. The scope
+    yields the effective model for the caller to generate with.
 
     The lock spans the whole generation because the PeftModel is process-global
     and ``set_adapter`` mutates shared state — two concurrent requests on
@@ -1838,38 +2075,30 @@ def _adapter_scope(
     on its worker thread, so the lock is held for exactly the length of the
     generation and released by the thread that took it, however the client leaves.
     """
-    if lock is None or (not names and not always_lock):
-        yield
-        return
-    # An explicit empty string is the internal sentinel for the unadapted base.
-    # Test identity rather than truthiness so it overrides a manual full cutover.
-    name = active if requested is None else requested
-    with lock:
-        if model_getter is not None:
-            model = model_getter()
-        if name and name in names and hasattr(model, "set_adapter"):
-            model.set_adapter(name)
-            yield
-        elif hasattr(model, "disable_adapter"):
-            # No (or unknown) adapter selected → base model for this request.
-            with model.disable_adapter():
-                yield
-        else:
-            yield
-
-
-def _effective_adapter(model, names, requested, active) -> Optional[str]:
-    """The adapter :func:`_adapter_scope` runs a generation with, or ``None`` for the base.
-
-    Mirrors its selection (same arguments, same rule) so the trace record names what
-    produced the answer. ``None`` also when no named adapters were loaded.
-    """
-    if not names:
-        return None
-    name = active if requested is None else requested
-    if name and name in names and hasattr(model, "set_adapter"):
-        return name
-    return None
+    ownership = reservation.generation() if reservation else contextlib.nullcontext()
+    with ownership:
+        if lock is None or (
+            not names and not always_lock and (reservation is None or not reservation.name)
+        ):
+            yield model
+            return
+        # A reservation freezes admission's choice, including the explicit base sentinel.
+        name = reservation.name if reservation else (active if requested is None else requested)
+        with lock:
+            if model_getter is not None:
+                model = model_getter()
+            if reservation is not None:
+                reservation.validate()
+            if name and name in names and hasattr(model, "set_adapter"):
+                model.set_adapter(name)
+                if reservation is not None:
+                    reservation.applied = name
+                yield model
+            elif hasattr(model, "disable_adapter"):
+                with model.disable_adapter():
+                    yield model
+            else:
+                yield model
 
 
 def _write_conversation_record(
@@ -2073,6 +2302,23 @@ class _ClientInputError(ValueError):
     """
 
 
+def _draft_uses_uad(tokenizer, draft_tokenizer) -> bool:
+    """Resolve whether a loaded pair needs Universal Assisted Decoding."""
+    if draft_tokenizer is None:
+        return False
+    from soup_cli.utils.draft import same_tokenizer, supports_universal_assisted_decoding
+
+    if same_tokenizer(tokenizer, draft_tokenizer):
+        return False
+    if not supports_universal_assisted_decoding():
+        raise RuntimeError(
+            "Target model and draft model have different tokenizers, which requires "
+            "Universal Assisted Decoding. The installed transformers version does not "
+            "support cross-tokenizer speculative decoding. Please upgrade transformers."
+        )
+    return True
+
+
 def _generate_response(
     model,
     tokenizer,
@@ -2090,6 +2336,7 @@ def _generate_response(
     streamer: Any = None,
     stop_event: Any = None,
     stop_strings: Any = (),
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Generate a response from the model.
 
@@ -2138,20 +2385,11 @@ def _generate_response(
         if assistant_model is not None:
             gen_kwargs["assistant_model"] = assistant_model
             gen_kwargs["num_assistant_tokens"] = num_assistant_tokens
-            if assistant_tokenizer is not None:
-                from soup_cli.utils.draft import (
-                    same_tokenizer,
-                    supports_universal_assisted_decoding,
-                )
-
-                if not same_tokenizer(tokenizer, assistant_tokenizer):
-                    if not supports_universal_assisted_decoding():
-                        raise RuntimeError(
-                            "Universal Assisted Decoding (cross-tokenizer speculative decoding) "
-                            "requires transformers with cross-tokenizer support."
-                        )
-                    gen_kwargs["tokenizer"] = tokenizer
-                    gen_kwargs["assistant_tokenizer"] = assistant_tokenizer
+            if draft_uses_uad is None:
+                draft_uses_uad = _draft_uses_uad(tokenizer, assistant_tokenizer)
+            if draft_uses_uad:
+                gen_kwargs["tokenizer"] = tokenizer
+                gen_kwargs["assistant_tokenizer"] = assistant_tokenizer
         # v0.33.0 #53 — structured-output LogitsProcessor list (may be empty).
         if logits_processor:
             gen_kwargs["logits_processor"] = logits_processor
@@ -2234,6 +2472,8 @@ def _create_app(
     canary_stats_path: Optional[str] = None,
     adapter_dir: Optional[str] = None,
     feedback_log_writer=None,
+    native_runtime: Any = None,
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Create the FastAPI application with OpenAI-compatible endpoints.
 
@@ -2272,6 +2512,10 @@ def _create_app(
         check_local_request,
         check_own_origin,
     )
+
+    # Direct app construction also resolves the pair once, before accepting requests.
+    if draft_uses_uad is None:
+        draft_uses_uad = draft_model is not None and _draft_uses_uad(tokenizer, draft_tokenizer)
 
     def _check_local_request(request: Request) -> None:
         """Refuse tool / state-changing calls whose Host or Origin names another site."""
@@ -2378,12 +2622,18 @@ def _create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
+            if native_runtime is not None:
+                await native_runtime.start()
             yield
         finally:
             try:
-                canary_outcomes.close()
-            except (OSError, TypeError, ValueError):
-                logger.warning("canary shutdown flush failed", exc_info=True)
+                if native_runtime is not None:
+                    await native_runtime.aclose()
+            finally:
+                try:
+                    canary_outcomes.close()
+                except (OSError, TypeError, ValueError):
+                    logger.warning("canary shutdown flush failed", exc_info=True)
 
     app = FastAPI(title="Soup Inference Server", version="1.0.0", lifespan=lifespan)
     app.state.canary_outcomes = canary_outcomes
@@ -2411,6 +2661,16 @@ def _create_app(
         # A page on localhost can only read this response header if it is exposed.
         expose_headers=[_RESPONSE_ID_HEADER],
     )
+
+    if native_runtime is not None:
+        from soup_cli.utils.mlx_serve import install_native_routes
+
+        app.state.native_runtime = native_runtime
+        install_native_routes(
+            app, native_runtime, model_name=model_name, max_tokens_default=max_tokens_default,
+            browser_guard=_check_browser_origin,
+        )
+        return app
 
     # Shared metrics bucket — always created so /metrics works whether or
     # not --dashboard is enabled.
@@ -2471,6 +2731,40 @@ def _create_app(
     _adapter_root = os.path.realpath(adapter_dir) if adapter_dir else None
     _runtime_adapters: List[str] = []
     _adapter_load_lock = threading.Lock()
+    _reservation_lock = threading.Lock()
+    _adapter_reservations: Dict[str, int] = {}
+
+    class _ReservedStreamingResponse(StreamingResponse):
+        def __init__(self, content, *, reservation, **kwargs):
+            super().__init__(content, **kwargs)
+            self.reservation = reservation
+            self._reply_iterator = content
+
+        async def __call__(self, scope, receive, send):
+            import anyio
+
+            try:
+                # Always watch receive, including ASGI 2.4. Cancellation must wake
+                # a shielded next() before the task group can wait for it to exit.
+                async with anyio.create_task_group() as group:
+                    async def stream():
+                        try:
+                            await self.stream_response(send)
+                        finally:
+                            group.cancel_scope.cancel()
+
+                    try:
+                        group.start_soon(stream)
+                        await self.listen_for_disconnect(receive)
+                    finally:
+                        self.reservation.disconnect()
+                        group.cancel_scope.cancel()
+            finally:
+                # Close the sync body explicitly, including send failures after a yield.
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(self._reply_iterator.close)
+            if self.background is not None:
+                await self.background()
 
     # --- Endpoints ---
 
@@ -2520,6 +2814,31 @@ def _create_app(
         # selection makes _adapter_scope disable adapters even if a manual
         # full-cutover adapter is active.
         return "", (policy, decision.bucket, state.canary_rollout_id)
+
+    def _reserve_adapter(requested, conversation_id, internal):
+        with _reservation_lock:
+            if requested and requested not in _adapter_map and requested not in _peft_adapter_names:
+                raise HTTPException(
+                    status_code=404,
+                    detail=(
+                        "Unknown adapter. Use GET /v1/adapters to list available adapters."
+                        if _adapter_map else "No adapters loaded."
+                    ),
+                )
+            tracking = None
+            if requested is None and not internal:
+                routed, tracking = _canary_adapter(conversation_id)
+                if tracking is not None:
+                    requested = routed
+            active = _active_snapshot()
+            name = active if requested is None else requested
+            if name and (name not in _adapter_map or name not in _peft_adapter_names):
+                raise HTTPException(status_code=409, detail=_ADAPTER_UNAVAILABLE)
+            reservation = _AdapterReservation(
+                name, _reservation_lock, _adapter_reservations, _adapter_map, _peft_adapter_names,
+                pinned=name in _runtime_adapters,
+            )
+            return reservation, tracking, active
 
     def _record_canary_outcome(tracking, ok: bool) -> None:
         if tracking is None:
@@ -2573,17 +2892,18 @@ def _create_app(
         # Before the 404s: an unauthenticated caller must not learn which
         # adapter names are loaded by reading "unknown adapter" off a probe.
         _check_tool_auth(authorization)
-        if not _adapter_map:
-            raise HTTPException(
-                status_code=404, detail="No adapters loaded."
-            )
-        if name not in _adapter_map:
-            raise HTTPException(
-                status_code=404,
-                detail="Unknown adapter. Use GET /v1/adapters to list available adapters.",
-            )
-        with active_lock:
-            active_state["active"] = name
+        with _reservation_lock:
+            if not _adapter_map:
+                raise HTTPException(
+                    status_code=404, detail="No adapters loaded."
+                )
+            if name not in _adapter_map:
+                raise HTTPException(
+                    status_code=404,
+                    detail="Unknown adapter. Use GET /v1/adapters to list available adapters.",
+                )
+            with active_lock:
+                active_state["active"] = name
         return {"active": name, "status": "ok"}
 
     @app.post("/v1/adapters/deactivate", dependencies=[Depends(_check_local_request)])
@@ -2611,13 +2931,23 @@ def _create_app(
                 state.canary_active, state.production_name, state.previous_production_name,
             })
         for candidate in _runtime_adapters:
-            if candidate not in protected:
+            if candidate not in protected and not _adapter_reservations.get(candidate):
                 return candidate
         return None
 
-    def _evict_runtime_adapter(victim: str) -> None:
-        """Unload ``victim`` (the caller holds ``_adapter_load_lock``)."""
-        with _generation_lock:
+    def _evict_runtime_adapter() -> None:
+        """Choose and unload under load → generation → reservation locks."""
+        with _reservation_lock:
+            victim = _evictable_runtime_adapter()
+            if victim is None:
+                raise HTTPException(
+                    status_code=409,
+                    detail=(
+                        f"runtime adapter limit reached ({_MAX_RUNTIME_ADAPTERS}); every "
+                        "loaded adapter is reserved by queued/running requests, active, "
+                        "production, its rollback target or the canary"
+                    ),
+                )
             try:
                 model_obj.delete_adapter(victim)
             except Exception:
@@ -2639,6 +2969,17 @@ def _create_app(
         resolved = _resolve_inside(path, _adapter_root)
         if resolved is None:
             raise HTTPException(status_code=403, detail="adapter path is outside --adapter-dir")
+        from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+        from soup_cli.utils.mlx_reward import SCORING_ONLY, refuse_reward_artifact
+
+        try:
+            refuse_embedding_artifact(resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        try:
+            refuse_reward_artifact(resolved)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=SCORING_ONLY) from exc
         if not os.path.isfile(os.path.join(resolved, "adapter_config.json")):
             raise HTTPException(status_code=400, detail="not a LoRA adapter directory")
         with _adapter_load_lock:
@@ -2657,22 +2998,11 @@ def _create_app(
                         status_code=409,
                         detail=f"runtime adapter loading is not supported with {feature}",
                     )
-            if len(_runtime_adapters) >= _MAX_RUNTIME_ADAPTERS:
-                # At the cap the OLDEST runtime adapter that is not in use is unloaded to make
-                # room (never the active one, production, its rollback target or the canary).
-                victim = _evictable_runtime_adapter()
-                if victim is None:
-                    raise HTTPException(
-                        status_code=409,
-                        detail=(
-                            f"runtime adapter limit reached ({_MAX_RUNTIME_ADAPTERS}); every "
-                            "loaded adapter is the active one, production, its rollback target "
-                            "or the canary"
-                        ),
-                    )
-                _evict_runtime_adapter(victim)
-            # The model is process-global: the load takes the lock a generation holds.
+            # Check the victim only after taking the generation lock: admission and
+            # activation may have changed its protection while this load was queued.
             with _generation_lock:
+                if len(_runtime_adapters) >= _MAX_RUNTIME_ADAPTERS:
+                    _evict_runtime_adapter()
                 try:
                     loaded = _load_runtime_adapter(model_obj, resolved, name)
                 except Exception:
@@ -2684,13 +3014,12 @@ def _create_app(
                     raise HTTPException(
                         status_code=400, detail="adapter could not be loaded"
                     ) from None
-                # Only now does anything change. The model first (a wrapped base is a new
-                # object every handler must use from here on), the map last: it is what
-                # makes the adapter selectable.
-                model_obj = loaded
-                _peft_adapter_names.add(name)
-                _adapter_map[name] = resolved
-                _runtime_adapters.append(name)
+                # Publish together only after load succeeds; a wrapped base is a new object.
+                with _reservation_lock:
+                    model_obj = loaded
+                    _peft_adapter_names.add(name)
+                    _adapter_map[name] = resolved
+                    _runtime_adapters.append(name)
         return {"name": name, "status": "loaded"}
 
     @app.post("/v1/adapters/load", dependencies=[Depends(_check_local_request)])
@@ -2791,40 +3120,6 @@ def _create_app(
         except StopStringError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
-        # Check adapter selection (from request body)
-        # Treat an empty public request value like an omitted adapter. The
-        # empty string is reserved internally as the explicit base-model
-        # sentinel used by keyed stable canary traffic.
-        requested_adapter = request.adapter or None
-        if requested_adapter and _adapter_map:
-            if requested_adapter not in _adapter_map:
-                raise HTTPException(
-                    status_code=404,
-                    detail="Unknown adapter. Use GET /v1/adapters to list available adapters.",
-                )
-        elif requested_adapter and not _adapter_map:
-            raise HTTPException(
-                status_code=404,
-                detail="No adapters loaded.",
-            )
-        conversation_id = request.conversation_id or x_conversation_id
-        canary_tracking = None
-        if requested_adapter is None and not internal:
-            routed_adapter, canary_tracking = _canary_adapter(conversation_id)
-            if canary_tracking is not None:
-                requested_adapter = routed_adapter
-        # What the trace record says produced the answer: the same selection
-        # `_adapter_scope` makes, from the same inputs (MoLE blends, it has no one adapter).
-        active_adapter = _active_snapshot()
-        used_adapter = (
-            None
-            if _mole_runtime is not None
-            else _effective_adapter(
-                model_obj, _peft_adapter_names, requested_adapter, active_adapter
-            )
-        )
-        canary_bucket = canary_tracking[1] if canary_tracking is not None else None
-
         # v0.71.12 #221 — select the active VeRA / VB-LoRA user for this
         # request. set_active_user(None) (or an unknown id) self-clears, so
         # a request without the X-User-Id header never inherits the previous
@@ -2835,56 +3130,72 @@ def _create_app(
         messages = [{"role": msg.role, "content": msg.content} for msg in request.messages]
         max_tokens = request.max_tokens or max_tokens_default
 
+        # Public empty values mean omitted; the router's empty sentinel means base.
+        requested_adapter = request.adapter or None
+        conversation_id = request.conversation_id or x_conversation_id
+        reservation, canary_tracking, active_adapter = _reserve_adapter(
+            requested_adapter, conversation_id, internal
+        )
+        canary_bucket = canary_tracking[1] if canary_tracking is not None else None
         if request.stream:
-            if not internal:
-                issued_response_ids.add(response_id)
-            stream_started = time.perf_counter()
-            from soup_cli.utils.structured_output import (
-                build_logits_processors,
-            )
-            processors = build_logits_processors(
-                output_constraint, tokenizer,
-            )
-            return StreamingResponse(
-                _stream_response(
-                    model_obj, tokenizer, messages,
-                    max_tokens=max_tokens,
-                    temperature=request.temperature,
-                    top_p=request.top_p,
-                    model_name=model_name,
-                    assistant_model=draft_model,
-                    assistant_tokenizer=draft_tokenizer,
-                    num_assistant_tokens=num_speculative_tokens,
-                    trace_log_writer=record_writer,
-                    started=stream_started,
-                    kv_cache_generate_kwargs=kv_cache_generate_kwargs,
-                    mole_runtime=_mole_runtime,
-                    loaded_bank=_loaded_bank,
-                    x_user_id=x_user_id,
-                    adapter_lock=_generation_lock,
-                    adapter_names=_peft_adapter_names,
-                    always_lock=_adapter_root is not None,
-                    requested_adapter=requested_adapter,
-                    active_adapter=active_adapter,
-                    canary_outcome=(
-                        lambda ok: _record_canary_outcome(canary_tracking, ok)
+            try:
+                if not internal:
+                    issued_response_ids.add(response_id)
+                stream_started = time.perf_counter()
+                from soup_cli.utils.structured_output import (
+                    build_logits_processors,
+                )
+                processors = build_logits_processors(
+                    output_constraint, tokenizer,
+                )
+                reply = _ReservedStreamingResponse(
+                    _stream_response(
+                        model_obj, tokenizer, messages,
+                        max_tokens=max_tokens,
+                        temperature=request.temperature,
+                        top_p=request.top_p,
+                        model_name=model_name,
+                        assistant_model=draft_model,
+                        assistant_tokenizer=draft_tokenizer,
+                        draft_uses_uad=draft_uses_uad,
+                        num_assistant_tokens=num_speculative_tokens,
+                        trace_log_writer=record_writer,
+                        started=stream_started,
+                        kv_cache_generate_kwargs=kv_cache_generate_kwargs,
+                        mole_runtime=_mole_runtime,
+                        loaded_bank=_loaded_bank,
+                        x_user_id=x_user_id,
+                        adapter_lock=_generation_lock,
+                        adapter_names=_peft_adapter_names,
+                        always_lock=_adapter_root is not None,
+                        model_getter=lambda: model_obj,
+                        requested_adapter=requested_adapter,
+                        active_adapter=active_adapter,
+                        canary_outcome=(
+                            lambda ok: _record_canary_outcome(canary_tracking, ok)
+                        ),
+                        logits_processor=processors or None,
+                        ngram_config=ngram_config,
+                        reasoning_parser=reasoning_parser,
+                        response_id=response_id,
+                        conversation_id=conversation_id,
+                        reservation=reservation,
+                        canary_bucket=canary_bucket,
+                        stop=stops,
+                        frames=frames_factory(response_id) if frames_factory else None,
                     ),
-                    logits_processor=processors or None,
-                    ngram_config=ngram_config,
-                    reasoning_parser=reasoning_parser,
-                    response_id=response_id,
-                    conversation_id=conversation_id,
-                    trace_adapter=used_adapter,
-                    canary_bucket=canary_bucket,
-                    stop=stops,
-                    frames=frames_factory(response_id) if frames_factory else None,
-                ),
-                media_type="text/event-stream",
-                headers={
-                    _RESPONSE_ID_HEADER: response_id,
-                    **({_INTERNAL_HEADER: _INTERNAL_LOOP_CHECK} if internal else {}),
-                },
-            ), response_id
+                    reservation=reservation,
+                    media_type="text/event-stream",
+                    headers={
+                        _RESPONSE_ID_HEADER: response_id,
+                        **({_INTERNAL_HEADER: _INTERNAL_LOOP_CHECK} if internal else {}),
+                    },
+                )
+                return reply, response_id
+
+            except BaseException:
+                reservation.cancel_pending()
+                raise
 
         import contextlib as _contextlib
 
@@ -2893,6 +3204,7 @@ def _create_app(
         # Use ExitStack so tracer span + track_request both get correct
         # exception propagation (__exit__ sees exc info, span marked error).
         with _contextlib.ExitStack() as stack:
+            stack.callback(reservation.cancel_pending)
             stack.enter_context(metrics.track_request())
             if tracer is not None:
                 stack.enter_context(tracer.start_as_current_span("chat.completion"))
@@ -2929,19 +3241,22 @@ def _create_app(
                             requested_adapter, active_adapter,
                             always_lock=_adapter_root is not None,
                             model_getter=lambda: model_obj,
-                        ):
+                            reservation=reservation,
+                        ) as selected_model:
+                            reservation.start_generation()
                             (
                                 response_text,
                                 prompt_tokens,
                                 completion_tokens,
                                 finish_reason,
                             ) = _generate_response(
-                                model_obj, tokenizer, messages,
+                                selected_model, tokenizer, messages,
                                 max_tokens=max_tokens,
                                 temperature=request.temperature,
                                 top_p=request.top_p,
                                 assistant_model=draft_model,
                                 assistant_tokenizer=draft_tokenizer,
+                                draft_uses_uad=draft_uses_uad,
                                 num_assistant_tokens=num_speculative_tokens,
                                 logits_processor=processors or None,
                                 ngram_config=ngram_config,
@@ -2950,6 +3265,8 @@ def _create_app(
                                 # stop string is looked for after that, not mid-generation.
                                 stop_strings=stops if reasoning_parser is None else (),
                             )
+                except _AdapterUnavailableError:
+                    raise HTTPException(status_code=409, detail=_ADAPTER_UNAVAILABLE) from None
                 except _ClientInputError as exc:
                     # The client's input, not a server fault: no canary failure is recorded.
                     logger.info("request refused: %s", exc)
@@ -2997,7 +3314,7 @@ def _create_app(
                     started=started,
                     prompt_tokens=prompt_tokens,
                     completion_tokens=completion_tokens,
-                    adapter=used_adapter,
+                    adapter=reservation.applied,
                     canary_bucket=canary_bucket,
                 )
 
@@ -3501,8 +3818,8 @@ class _OpenAIStreamFrames:
     def text(self, text: str) -> str:
         return self._chunk({"content": text}, None)
 
-    def error(self) -> str:
-        return 'data: {"error": "Internal server error"}\n\n'
+    def error(self, message="Internal server error") -> str:
+        return f"data: {json.dumps({'error': message})}\n\n"
 
     def end(
         self, finish_reason: Optional[str], completion_tokens: int, stop_sequence: Optional[str]
@@ -3567,12 +3884,12 @@ class _AnthropicStreamFrames:
             },
         )
 
-    def error(self) -> str:
+    def error(self, message="Internal server error") -> str:
         return self._frame(
             "error",
             {
                 "type": "error",
-                "error": {"type": "api_error", "message": "Internal server error"},
+                "error": {"type": "api_error", "message": message},
             },
         )
 
@@ -3690,7 +4007,7 @@ class _StripEmitter:
         return body
 
 
-def _iter_generated_text(tokenizer, generate, outcome: dict, stop_event=None):
+def _iter_generated_text(tokenizer, generate, outcome: dict, stop_event=None, reservation=None):
     """Run ``generate`` on a worker thread and yield its text as it is produced.
 
     ``generate(streamer=..., stop_event=...)`` is called on a new thread, in a copy
@@ -3734,10 +4051,15 @@ def _iter_generated_text(tokenizer, generate, outcome: dict, stop_event=None):
         # A generate() that never returns must not keep the interpreter from exiting.
         daemon=True,
     )
-    thread.start()
+    disconnected = object()
+    if reservation is not None:
+        reservation.set_wakeup(lambda: streamer.text_queue.put(disconnected))
     try:
+        thread.start()
         while True:
             piece = streamer.text_queue.get()
+            if piece is disconnected:
+                raise _StreamDisconnectedError
             if piece is streamer.stop_signal:
                 break
             yield piece
@@ -3748,6 +4070,9 @@ def _iter_generated_text(tokenizer, generate, outcome: dict, stop_event=None):
         # lock on its own thread.
         stop_event.set()
         raise
+    finally:
+        if reservation is not None:
+            reservation.set_wakeup(None)
     stop_event.set()
     thread.join(_STREAM_JOIN_SECONDS)
     if thread.is_alive():
@@ -3781,6 +4106,9 @@ def _stream_response(
     trace_adapter=None, canary_bucket=None,
     stop=(),
     frames=None,
+    model_getter=None,
+    reservation=None,
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Generator that yields SSE chunks for streaming responses.
 
@@ -3860,14 +4188,19 @@ def _stream_response(
                     model, adapter_lock, adapter_names,
                     requested_adapter, active_adapter,
                     always_lock=always_lock,
-                ):
+                    model_getter=model_getter,
+                    reservation=reservation,
+                ) as selected_model:
+                    if reservation is not None:
+                        reservation.start_generation()
                     return _generate_response(
-                        model, tokenizer, messages,
+                        selected_model, tokenizer, messages,
                         max_tokens=max_tokens,
                         temperature=temperature,
                         top_p=top_p,
                         assistant_model=assistant_model,
                         assistant_tokenizer=assistant_tokenizer,
+                        draft_uses_uad=draft_uses_uad,
                         num_assistant_tokens=num_assistant_tokens,
                         logits_processor=logits_processor,
                         ngram_config=ngram_config,
@@ -3882,8 +4215,10 @@ def _stream_response(
                 and _can_stream(model)
             ):
                 outcome: dict = {}
-                stop_event = threading.Event()
-                pieces = _iter_generated_text(tokenizer, generate, outcome, stop_event)
+                stop_event = reservation.stop_event if reservation else threading.Event()
+                pieces = _iter_generated_text(
+                    tokenizer, generate, outcome, stop_event, reservation=reservation,
+                )
                 emitter = _StripEmitter()
                 try:
                     for piece in pieces:
@@ -3895,11 +4230,11 @@ def _stream_response(
                             yield frames.text(text)
                         if stopper.matched is not None:
                             stop_event.set()
-                except GeneratorExit:
+                except (GeneratorExit, _StreamDisconnectedError) as exc:
                     # Client gone mid-stream: stop generate() first, then leave the record
                     # its response_id refers to, holding the text it was actually sent.
                     pieces.close()
-                    if started is not None:
+                    if started is not None and (reservation is None or reservation.started):
                         _write_conversation_record(
                             trace_log_writer,
                             response_id=response_id,
@@ -3911,10 +4246,14 @@ def _stream_response(
                             started=started,
                             prompt_tokens=None,
                             completion_tokens=None,
-                            adapter=trace_adapter,
+                            adapter=(
+                                reservation.applied if reservation is not None else trace_adapter
+                            ),
                             canary_bucket=canary_bucket,
                         )
-                    raise
+                    if isinstance(exc, GeneratorExit):
+                        raise
+                    return
                 finally:
                     # Client gone (GeneratorExit): close the text iterator now, which
                     # sets the stop event for generate(). It does not wait for the worker.
@@ -3926,6 +4265,9 @@ def _stream_response(
                 (
                     response_text, prompt_tokens_for_log, completion_tokens_for_log, finish_reason,
                 ) = generate()
+    except _AdapterUnavailableError:
+        yield frames.error(_ADAPTER_UNAVAILABLE)
+        return
     except _ClientInputError as exc:
         # The client's input, not a server fault: the stream ends in an error frame, and no
         # canary failure is recorded.
@@ -3977,7 +4319,7 @@ def _stream_response(
             started=started,
             prompt_tokens=prompt_tokens_for_log,
             completion_tokens=completion_tokens_for_log,
-            adapter=trace_adapter,
+            adapter=reservation.applied if reservation is not None else trace_adapter,
             canary_bucket=canary_bucket,
         )
 

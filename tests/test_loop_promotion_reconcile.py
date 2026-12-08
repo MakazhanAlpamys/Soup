@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import re
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 from typer.testing import CliRunner
@@ -308,6 +309,38 @@ class TestKilledBetweenTwoWrites:
         assert sentences == ["text (loop.yaml changed meanwhile: not touched)"]
         assert world.state().canary_active == "other" and world.state().production_version == 1
 
+    def test_a_newer_version_with_the_same_canary_is_not_overwritten(self, world, monkeypatch):
+        world.start_canary()
+        found = reconcile.Mismatch("yaml_behind", 2, "text", adapter="cand")
+        update_state(lambda fresh: replace(fresh, latest_version=3), world.path)
+        monkeypatch.setattr(reconcile, "detect", lambda state, log=None: found)
+
+        sentences = reconcile.finish(world.path, world.log())
+
+        state = world.state()
+        assert sentences == ["text (loop.yaml changed meanwhile: not touched)"]
+        assert state.canary_active == "cand"
+        assert state.production_version == 1 and state.latest_version == 3
+
+    def test_a_log_two_versions_ahead_with_the_running_canary_is_unexplained(self, world):
+        world.start_canary()
+        world.log().version({
+            "schema_version": 1, "id": "v-3", "ts": "2026-11-16T23:41:57+00:00",
+            "from_version": 2, "to_version": 3, "cause": "promote", "actor": "loop",
+            "iteration_id": None, "served_as": "cand", "alias": None, "reason": "x",
+            "source": "soup-loop",
+        })
+        state_before = open(world.path, "rb").read()
+        log_before = open(world.log().path("version"), "rb").read()
+
+        found = reconcile.detect(world.state(), world.log())
+        sentences = reconcile.finish(world.path, world.log())
+
+        assert found.kind == "unexplained"
+        assert sentences == [found.text]
+        assert open(world.path, "rb").read() == state_before
+        assert open(world.log().path("version"), "rb").read() == log_before
+
 
 class TestStatusNamesTheMismatch:
     def _status(self, world):
@@ -459,3 +492,33 @@ class TestTheServerServesAVersionLoopYamlDoesNotName:
 
         assert result.exit_code == 0, (result.output, repr(result.exception))
         assert "unfinished promotion" in _plain(result.output)
+
+
+def test_reconcile_reads_the_latest_iteration_line_back(cwd):
+    """The loop DOES read iteration lines back at startup (docs/loop-formats.md:319).
+
+    A missing ``schema_version`` on a conversation line is version 0 and a
+    missing one on a feedback line is the current version; both are already
+    pinned in ``test_loop_feedback_datasets.py``. This pins the third code
+    side: reconciliation reads an iteration line, and the latest one wins.
+    """
+    logs = cwd / ".soup-loops"
+    logs.mkdir()
+    log = LoopLog(str(logs))
+    path = Path(log.path("iteration"))
+    path.write_text(
+        "".join(
+            json.dumps(line) + "\n"
+            for line in (
+                {"iteration_id": "i-1", "outcome": "canary", "schema_version": 1},
+                {"iteration_id": "i-1", "outcome": "promoted", "schema_version": 1},
+                {"iteration_id": "i-2", "outcome": "canary", "schema_version": 1},
+            )
+        ),
+        encoding="utf-8",
+    )
+
+    assert reconcile._latest_iteration_line(log, "i-1")["outcome"] == "promoted"
+    assert reconcile._latest_iteration_line(log, "i-2")["outcome"] == "canary"
+    assert reconcile._latest_iteration_line(log, "missing") is None
+    assert reconcile._latest_iteration_line(log, None) is None

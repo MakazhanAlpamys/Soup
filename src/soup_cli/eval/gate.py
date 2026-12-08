@@ -13,7 +13,6 @@ import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Literal, Mapping, Optional
-from urllib.parse import urlparse
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -21,6 +20,7 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 from soup_cli import __version__
 from soup_cli.eval.results import newest_eval_rows
 from soup_cli.utils.paths import atomic_write_text, is_under_cwd
+from soup_cli.utils.redaction import parse_url_with_safe_error, url_without_userinfo
 from soup_cli.utils.yaml_limits import (
     MAX_CONFIG_BYTES,
     duplicate_keys_in_sequence_mappings,
@@ -55,6 +55,11 @@ class GateResult:
     task_results: list[GateTaskResult]
 
 
+_THRESHOLD_MIN = 0.0
+_THRESHOLD_MAX = 1000.0
+_VALID_SCORERS = ("exact", "contains", "answer", "regex", "semantic")
+
+
 class GateTask(BaseModel):
     """One gate task — e.g. a custom eval + threshold."""
 
@@ -63,14 +68,14 @@ class GateTask(BaseModel):
     )
     name: str = Field(description="Task name (used as baseline key)")
     threshold: float = Field(
-        ge=0.0, le=1000.0,
+        ge=_THRESHOLD_MIN, le=_THRESHOLD_MAX,
         description="Minimum score to pass (scale depends on scorer)",
     )
     # type=custom
     tasks: Optional[str] = Field(
         default=None, description="JSONL file of custom eval tasks",
     )
-    scorer: Optional[Literal["exact", "contains", "answer", "regex", "semantic"]] = Field(
+    scorer: Optional[Literal[*_VALID_SCORERS]] = Field(
         default=None, description="Scorer for type=custom",
     )
     # type=judge
@@ -92,6 +97,16 @@ class GateTask(BaseModel):
             raise ValueError("threshold must be a number, not a boolean")
         return value
 
+    @field_validator("name")
+    @classmethod
+    def _valid_name(cls, value: str) -> str:
+        # Same rule as the baseline writer (stamp_baseline_scores) so a
+        # suite that could never be stored under --write-baseline is
+        # refused at load time, before any model setup (#3122).
+        if not value or "\x00" in value:
+            raise ValueError("task name must be non-empty and null-free")
+        return value
+
     @field_validator("tasks", "prompts")
     @classmethod
     def _clean_path_fields(cls, value: Optional[str]) -> Optional[str]:
@@ -106,27 +121,40 @@ class GateTask(BaseModel):
     def _valid_judge_url(cls, value: Optional[str]) -> Optional[str]:
         if value is None:
             return None
-        # Allowlist of schemes — SSRF hardening consistent with the project.
-        from soup_cli.utils.net_guard import LOOPBACK_HOSTS, refuse_private_ip_literal
+        # A private IP literal is refused when the suite is parsed, so a
+        # suite file cannot name one any more than --judge-model can.
+        # (Kept inline here: the net-guard contract test requires this
+        # validator itself to call the shared refusal.)
+        from soup_cli.utils.net_guard import refuse_private_ip_literal
 
-        parsed = urlparse(value)
-
-        if parsed.scheme == "ollama":
-            return value
-
+        parsed = parse_url_with_safe_error(value, label="judge_model URL")
         if parsed.scheme == "https":
-            # A private IP literal is refused when the suite is parsed, so a
-            # suite file cannot name one any more than --judge-model can.
             refuse_private_ip_literal(parsed.hostname, label="judge_model URL")
-            return value
+        return _check_judge_model_url(value)
 
-        if parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS:
-            return value
 
-        raise ValueError(
-            f"judge_model URL '{value}' uses disallowed scheme - "
-            "use ollama://, https://, or http://localhost"
-        )
+def _check_judge_model_url(value: Optional[str]) -> Optional[str]:
+    # Allowlist of schemes — SSRF hardening consistent with the project.
+    from soup_cli.utils.net_guard import LOOPBACK_HOSTS, refuse_private_ip_literal
+
+    parsed = parse_url_with_safe_error(value, label="judge_model URL")
+
+    if parsed.scheme == "ollama":
+        return value
+
+    if parsed.scheme == "https":
+        # A private IP literal is refused when the suite is parsed, so a
+        # suite file cannot name one any more than --judge-model can.
+        refuse_private_ip_literal(parsed.hostname, label="judge_model URL")
+        return value
+
+    if parsed.scheme == "http" and parsed.hostname in LOOPBACK_HOSTS:
+        return value
+
+    raise ValueError(
+        f"judge_model URL '{url_without_userinfo(value)}' uses disallowed scheme - "
+        "use ollama://, https://, or http://localhost"
+    )
 
 
 class EvalSuite(BaseModel):
@@ -140,18 +168,54 @@ class MalformedSuiteError(ValueError):
     """Invalid YAML syntax, root shape or top-level key that must abort training setup."""
 
 
+class JudgeJSONLError(ValueError):
+    """Judge prompts JSONL could not be parsed (coordinates included)."""
+
+
 def _require_gate_tasks(suite: EvalSuite) -> None:
     if not suite.tasks:
         raise ValueError(
             f"eval-gate suite {suite.suite!r} field 'tasks' must contain at least one task"
         )
     names: set[str] = set()
-    for task in suite.tasks:
+    for index, task in enumerate(suite.tasks):
+        if not isinstance(task.name, str) or not task.name or "\x00" in task.name:
+            raise ValueError(
+                f"eval-gate suite {suite.suite!r} field tasks[{index}].name "
+                "must be a non-empty, null-free string"
+            )
+        # Same bounds as GateTask, for values assigned after load (#3170).
+        threshold = task.threshold
+        try:
+            finite = not isinstance(threshold, bool) and math.isfinite(threshold)
+        except (TypeError, OverflowError):
+            finite = False
+        if not finite or not _THRESHOLD_MIN <= threshold <= _THRESHOLD_MAX:
+            try:
+                shown = repr(threshold)
+            except ValueError:
+                # repr of a very large int refuses past 4300 digits.
+                shown = f"<{type(threshold).__name__} too large to display>"
+            raise ValueError(
+                f"eval-gate suite {suite.suite!r} task {task.name!r} threshold "
+                f"{shown} must be a finite number within "
+                f"{_THRESHOLD_MIN}-{_THRESHOLD_MAX}"
+            )
+        if task.scorer is not None and task.scorer not in _VALID_SCORERS:
+            raise ValueError(
+                f"eval-gate suite {suite.suite!r} task {task.name!r} scorer "
+                f"{task.scorer!r} must be one of "
+                + ", ".join(repr(name) for name in _VALID_SCORERS)
+            )
         if task.name in names:
             raise ValueError(
                 f"eval-gate suite {suite.suite!r} repeats task name {task.name!r}"
             )
         names.add(task.name)
+        # #3241: a judge_model assigned after the suite is parsed is re-checked
+        # with the load-time rule, before any generator call in run_gate.
+        if task.judge_model is not None:
+            _check_judge_model_url(task.judge_model)
 
 
 def _suite_error_location(loc: tuple[object, ...]) -> str:
@@ -326,6 +390,15 @@ def write_baseline_file(path: str, scores: Mapping[str, float]) -> str:
     )
 
 
+def _unique_baseline_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"invalid JSON in baseline file: duplicate JSON object key {key!r}")
+        obj[key] = value
+    return obj
+
+
 def _coerce_score_map(raw: Mapping[object, object], *, context: str) -> dict[str, float]:
     out: dict[str, float] = {}
     for key, value in raw.items():
@@ -493,7 +566,10 @@ def resolve_baseline(
     if not baseline_path.exists():
         raise FileNotFoundError(f"baseline file not found: {spec}")
     try:
-        data = json.loads(baseline_path.read_text(encoding="utf-8"))
+        data = json.loads(
+            baseline_path.read_text(encoding="utf-8"),
+            object_pairs_hook=_unique_baseline_object,
+        )
     except json.JSONDecodeError as exc:
         raise ValueError(f"invalid JSON in baseline file: {exc}") from exc
     if not isinstance(data, dict):
@@ -536,6 +612,36 @@ def resolve_baseline(
     return scores
 
 
+def lost_baseline_coverage(
+    scores: Mapping[str, float],
+    *,
+    required: set[str],
+    reference: Mapping[str, float],
+    output: str,
+) -> list[str]:
+    """Tasks whose baseline coverage this write would drop (#2951).
+
+    ``reference`` is the map the run compared against (a ``--baseline`` file or
+    ``registry://`` entry), and ``output`` is the file about to be replaced. A
+    task the suite still runs that either source already covers, but this run
+    could not score, must not disappear from the baseline: the next run would
+    have nothing to compare it with, so a regression there would pass.
+
+    The output path is read with the same rules as ``--baseline``; an absent or
+    unreadable file counts as no prior coverage, so a corrupt baseline can still
+    be replaced.
+    """
+    if not scores:
+        return []
+    prior = {name for name in reference if name in required}
+    try:
+        previous = resolve_baseline(output, warn=lambda _message: None)
+    except (FileNotFoundError, ValueError, OSError):
+        previous = {}
+    prior.update(name for name in previous if name in required)
+    return sorted(prior - set(scores))
+
+
 def _parse_judge_url(judge_model: str) -> tuple[str, str, Optional[str]]:
     """Split a ``judge_model`` URL into ``(provider, model, api_base)``.
 
@@ -546,7 +652,8 @@ def _parse_judge_url(judge_model: str) -> tuple[str, str, Optional[str]]:
       ``https://judge.example.com/m`` -> ("server", "m", "https://judge.example.com")
     """
 
-    parsed = urlparse(judge_model)
+    parsed = parse_url_with_safe_error(judge_model)
+    shown = url_without_userinfo(judge_model)
 
     if parsed.scheme == "ollama":
         return ("ollama", judge_model[len("ollama://"):], None)
@@ -568,21 +675,33 @@ def _parse_judge_url(judge_model: str) -> tuple[str, str, Optional[str]]:
         and parsed.hostname in LOOPBACK_HOSTS
     ):
         default_provider = "server"
-    else:
+    elif parsed.scheme == "http":
+        # #2190 — http itself is accepted; what is refused is cleartext to a remote host.
         raise ValueError(
-            f"judge_model '{judge_model}' uses unsupported scheme"
+            f"judge_model '{shown}' uses http to a host that is not loopback; "
+            f"http is accepted for a loopback host only ({', '.join(sorted(LOOPBACK_HOSTS))}). "
+            "Use https://, ollama:// or a loopback http:// URL instead"
+        )
+    else:
+        # In a bare credential spelling, urllib interprets the username as a scheme.
+        scheme = parsed.scheme
+        if shown != judge_model and not shown.lstrip().lower().startswith(f"{scheme}:/"):
+            scheme = ""
+        raise ValueError(
+            f"judge_model '{shown}' uses unsupported scheme '{scheme}'; "
+            "accepted: https://, ollama:// or http:// to a loopback host"
         )
 
     try:
         base, model = judge_model.rsplit("/", 1)
     except ValueError as exc:
         raise ValueError(
-            f"judge_model '{judge_model}' missing model id"
+            f"judge_model '{shown}' missing model id"
         ) from exc
 
     if not model:
         raise ValueError(
-            f"judge_model '{judge_model}' missing model id"
+            f"judge_model '{shown}' missing model id"
         )
 
     return (default_provider, model, base)
@@ -614,15 +733,23 @@ def _run_judge_task(
 
     validated_rows: list[tuple[str, str]] = []
     with prompts_path.open("r", encoding="utf-8") as fh:
-        for line_number, line in enumerate(fh, start=1):
-            line = line.strip()
-            if not line:
+        for line_number, raw_line in enumerate(fh, start=1):
+            row_text = raw_line.rstrip("\r\n")
+            stripped = row_text.strip()
+            if not stripped:
                 continue
             try:
-                row = json.loads(line)
+                # Keep the base behavior of parsing surrounding whitespace
+                # (including NBSP and other unicode blanks) away, but feed the
+                # decoder the content padded back to the same width with ASCII
+                # spaces so its column coordinates match the physical row.
+                leading = len(row_text) - len(row_text.lstrip())
+                trailing = len(row_text) - len(stripped) - leading
+                row = json.loads(" " * leading + stripped + " " * trailing)
             except json.JSONDecodeError as exc:
-                raise ValueError(
-                    f"invalid JSONL in {task.prompts}: {exc}"
+                raise JudgeJSONLError(
+                    f"judge task {task.name!r} file {task.prompts!r} "
+                    f"line {line_number} column {exc.colno}: {exc.msg}"
                 ) from exc
             if not isinstance(row, dict):
                 raise ValueError(
@@ -636,6 +763,11 @@ def _run_judge_task(
                     f"field 'prompt' must be a string, got {type(prompt).__name__}"
                 )
             category = row.get("category", "default")
+            if not isinstance(category, str):
+                raise ValueError(
+                    f"judge task {task.name!r} file {task.prompts!r} line {line_number}: "
+                    f"field 'category' must be a string, got {type(category).__name__}"
+                )
             validated_rows.append((prompt, category))
 
     if not validated_rows:
@@ -684,10 +816,16 @@ def _run_benchmark_task(
         )
     from soup_cli.eval.forgetting import ForgettingDetector
 
-    score = ForgettingDetector(
+    detector = ForgettingDetector(
         generate_fn=generate_fn,
         benchmark=task.benchmark,
-    ).run_baseline()
+    )
+    score = detector.run_baseline()
+    if detector.failed_generations == len(detector.benchmark):
+        raise ValueError(
+            f"Task {task.name!r} has no successful generations for benchmark "
+            f"{task.benchmark!r} ({detector.failed_generations} failed)"
+        )
     return max(0.0, min(1.0, float(score)))
 
 
@@ -701,7 +839,17 @@ def _run_custom_task(
 
     if not task.tasks:
         raise ValueError(f"task '{task.name}' is type=custom but 'tasks' is missing")
-    tasks = load_eval_tasks(task.tasks)
+    # #3189: same containment rule as the suite file, baseline and judge
+    # prompts — a custom tasks file outside the working directory is refused
+    # here, at run time, so a value assigned after load is refused too.
+    tasks_path = Path(task.tasks)
+    if not is_under_cwd(tasks_path):
+        raise ValueError(
+            f"task '{task.name}' tasks file '{task.tasks}' "
+            "is outside cwd - refusing to load"
+        )
+    # The loader only takes the scorer as a hint; the override and its checks are here.
+    tasks = load_eval_tasks(task.tasks, graded_by=task.scorer)
     if not tasks:
         return 0.0
     # Override scoring if the suite specified one (EvalTask.scoring field)
@@ -770,6 +918,9 @@ def run_gate(
                 # Pydantic Literal already restricts task.type, so this is a
                 # belt-and-braces fallthrough.
                 raise ValueError(f"unknown task type: {task.type}")
+        except JudgeJSONLError as exc:
+            score = None
+            error = f"invalid JSONL: {exc}"
         except (ValueError, FileNotFoundError, OSError, RuntimeError) as exc:
             score = None
             error = str(exc)

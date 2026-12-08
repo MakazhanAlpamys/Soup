@@ -9,9 +9,12 @@ serve`` writes the other two). Each is an append-only JSONL file under ``.soup-l
 - ``versions.jsonl``: one line each time the active version changes;
 - ``progress.jsonl``: stage events, so a person watching sees the loop work.
 
-Other programs (a desktop application) may append to the same files, so a line is never
-read back to decide anything and no lock is taken: every line is written by ONE ``write``
-call on a file opened in append mode, and an earlier line is never touched. The state the
+Other programs (a desktop application) may append to the same files, so no line is read
+back while the loop decides anything and no lock is taken: every line is written by ONE
+``write`` call on a file opened in append mode, and an earlier line is never touched.
+The readers are the reconcile pass in ``loop_reconcile.py`` (``finish`` when
+``loop watch`` starts, to repair a ``loop.yaml`` a killed run left behind) and
+``loop_reconcile.detect`` for ``soup loop status`` (read-only). The state the
 loop decides from lives in ``.soup/loop.yaml``.
 
 A failing write never stops the loop: :class:`LoopLog` logs a warning and keeps a short note
@@ -27,8 +30,9 @@ import logging
 import math
 import os
 import posixpath
+import stat
 import uuid
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
@@ -50,8 +54,77 @@ LOG_FILES: Mapping[str, str] = {
 #: Largest line written, in bytes. A line is one ``write`` call; this keeps it small enough
 #: that an append is not split by the filesystem.
 MAX_LINE_BYTES = 1024 * 1024
+_INDEX_READ_BYTES = 64 * 1024
+_INDEX_ANCHOR_BYTES = 64
 
 _FIELD = "loop log"
+
+
+@dataclass
+class _IdempotencyIndex:
+    """Per-process keys and read position for one append-only JSONL log."""
+
+    identity: tuple[int, int]
+    offset: int = 0
+    mtime_ns: Optional[int] = None
+    ctime_ns: Optional[int] = None
+    pending: bytes = b""
+    discarding_line: bool = False
+    anchor: bytes = b""
+    keys: set[tuple] = field(default_factory=set)
+    unhashable_keys: list[tuple] = field(default_factory=list)
+
+
+def _index_jsonl_record(index: _IdempotencyIndex, raw: bytes, keys: tuple[str, ...]) -> None:
+    try:
+        record = json.loads(raw)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return
+    if not isinstance(record, dict):
+        return
+    key = tuple(record.get(name) for name in keys)
+    try:
+        index.keys.add(key)
+    except TypeError:
+        # JSON fields are normally scalars. Preserve Python's tuple equality for malformed or
+        # future nested keys too, without making those uncommon values block valid appends.
+        if key not in index.unhashable_keys:
+            index.unhashable_keys.append(key)
+
+
+def _index_jsonl_chunk(index: _IdempotencyIndex, chunk: bytes, keys: tuple[str, ...]) -> None:
+    data = index.pending + chunk
+    index.pending = b""
+    while data:
+        if index.discarding_line:
+            newline = data.find(b"\n")
+            if newline < 0:
+                return
+            data = data[newline + 1 :]
+            index.discarding_line = False
+            continue
+
+        newline = data.find(b"\n")
+        if newline < 0:
+            if len(data) > MAX_LINE_BYTES:
+                index.discarding_line = True
+            else:
+                index.pending = data
+            return
+
+        raw = data[:newline]
+        if len(raw) <= MAX_LINE_BYTES:
+            _index_jsonl_record(index, raw, keys)
+        data = data[newline + 1 :]
+
+
+def _idempotency_key_present(index: _IdempotencyIndex, wanted: tuple) -> bool:
+    try:
+        if wanted in index.keys:
+            return True
+    except TypeError:
+        pass
+    return any(key == wanted for key in index.unhashable_keys)
 
 
 # ---------------------------------------------------------------------------
@@ -83,6 +156,30 @@ def _ends_mid_line(fd: int) -> bool:
     return os.read(fd, 1) != b"\n"
 
 
+#: Permission bits of a loop log: the owner alone reads and writes it. ``paraphrases.jsonl`` holds
+#: rewrites of the user's prompts and the iteration lines hold failure tails, so on a POSIX host
+#: another local user must not read them (the serve trace and feedback logs are 0600 too). Windows
+#: ignores the mode: access follows the folder's permissions there.
+LOG_FILE_MODE = 0o600
+
+
+def _tighten_to_owner(fd: int, *, posix: Optional[bool] = None) -> None:
+    """POSIX: bring a log that already exists, with wider bits than 0600, down to 0600.
+
+    ``open`` applies the mode only to a file it creates, so a log written by an older version
+    (0644) is tightened the next time it is opened for an append. A file this process may not
+    ``chmod`` (another user's) is left as it is: the append still goes through. On Windows the
+    mode is not used and nothing is done. ``posix`` replaces the platform test (tests).
+    """
+    if not (os.name != "nt" if posix is None else posix):
+        return
+    try:
+        if stat.S_IMODE(os.fstat(fd).st_mode) & 0o077:
+            os.fchmod(fd, LOG_FILE_MODE)
+    except OSError:
+        return  # not ours to change; nothing is lost by leaving it
+
+
 def append_json_line(path: str, record: Mapping[str, Any]) -> None:
     """Append ``record`` to the JSONL file ``path`` as one line, in one ``write`` call.
 
@@ -90,15 +187,16 @@ def append_json_line(path: str, record: Mapping[str, Any]) -> None:
     never overwritten, and a line another writer left without its ``\\n`` (a crash) does not
     swallow this one: it is preceded by a newline in the same write. ``path`` must stay under
     the working directory and neither it nor a parent directory may be a symlink, junction or
-    hard link. Raises ``ValueError`` / ``TypeError`` for a bad path or record and ``OSError``
-    when the file cannot be written; nothing is written then.
+    hard link. A new file is created ``0600`` and an older, wider one is brought down to ``0600``
+    (POSIX; see ``_tighten_to_owner``). Raises ``ValueError`` / ``TypeError`` for a bad path or
+    record and ``OSError`` when the file cannot be written; nothing is written then.
     """
     enforce_under_cwd_and_no_symlink(path, _FIELD)
     data = _encode_line(record)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     flags = os.O_RDWR | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     try:
-        fd = open_no_follow(path, flags, 0o644, check_parent=True, refuse_hardlink=True)
+        fd = open_no_follow(path, flags, LOG_FILE_MODE, check_parent=True, refuse_hardlink=True)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
             raise ValueError(
@@ -108,6 +206,7 @@ def append_json_line(path: str, record: Mapping[str, Any]) -> None:
             raise ValueError(f"{_FIELD} must not be a hard link") from exc
         raise
     try:
+        _tighten_to_owner(fd)
         if _ends_mid_line(fd):
             data = b"\n" + data
         view = memoryview(data)
@@ -132,6 +231,7 @@ class LoopLog:
         self._dir = LOG_DIR if base_dir is None else base_dir
         self._enabled = enabled
         self._failures: list[str] = []
+        self._idempotency_indexes: dict[tuple[str, tuple[str, ...]], _IdempotencyIndex] = {}
 
     @property
     def enabled(self) -> bool:
@@ -177,18 +277,77 @@ class LoopLog:
         return self._append(kind, line)
 
     def _has_line(self, kind: str, keys: "tuple[str, ...]", wanted: tuple) -> bool:
+        """Check an append-only log using a one-time index plus only the appended tail.
+
+        The first check after process start indexes the existing file. Later checks read only
+        bytes added since that check, so the common append path does not grow with log length.
+        The small anchor detects in-place edits near the previous end; replacement, truncation,
+        and same-size rewrites also invalidate the index. The log contract is append-only.
+        """
+        path = self.path(kind)
+        cache_key = (path, keys)
+        index = self._idempotency_indexes.get(cache_key)
         try:
-            with open(self.path(kind), "rb") as handle:
-                for raw in handle:
-                    try:
-                        record = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if isinstance(record, dict) and tuple(record.get(k) for k in keys) == wanted:
-                        return True
+            fd = open_no_follow(
+                path,
+                os.O_RDONLY | getattr(os, "O_BINARY", 0),
+                check_parent=True,
+                refuse_hardlink=True,
+            )
         except OSError:
             return False
-        return False
+        try:
+            file_stat = os.fstat(fd)
+            identity = (file_stat.st_dev, file_stat.st_ino)
+            mtime_ns = file_stat.st_mtime_ns
+            ctime_ns = file_stat.st_ctime_ns
+            if (
+                index is None
+                or index.identity != identity
+                or file_stat.st_size < index.offset
+                or (
+                    file_stat.st_size == index.offset
+                    and (index.mtime_ns != mtime_ns or index.ctime_ns != ctime_ns)
+                )
+            ):
+                index = _IdempotencyIndex(identity=identity)
+                self._idempotency_indexes[cache_key] = index
+            elif index.anchor and file_stat.st_size > index.offset:
+                anchor_start = index.offset - len(index.anchor)
+                os.lseek(fd, anchor_start, os.SEEK_SET)
+                current_anchor = os.read(fd, len(index.anchor))
+                if current_anchor != index.anchor:
+                    index = _IdempotencyIndex(identity=identity)
+                    self._idempotency_indexes[cache_key] = index
+
+            os.lseek(fd, index.offset, os.SEEK_SET)
+            while True:
+                chunk = os.read(fd, _INDEX_READ_BYTES)
+                if not chunk:
+                    break
+                index.offset += len(chunk)
+                _index_jsonl_chunk(index, chunk, keys)
+
+            # The old line-by-line reader also considered a valid final JSON object without a
+            # newline. Keep that behavior while retaining the bytes as a pending tail in case a
+            # later append completes the line or inserts the separator for a torn write.
+            if index.pending and not index.discarding_line:
+                _index_jsonl_record(index, index.pending, keys)
+
+            end_stat = os.fstat(fd)
+            index.mtime_ns = end_stat.st_mtime_ns
+            index.ctime_ns = end_stat.st_ctime_ns
+            anchor_size = min(index.offset, _INDEX_ANCHOR_BYTES)
+            if anchor_size:
+                os.lseek(fd, index.offset - anchor_size, os.SEEK_SET)
+                index.anchor = os.read(fd, anchor_size)
+            else:
+                index.anchor = b""
+            return _idempotency_key_present(index, wanted)
+        except OSError:
+            return False
+        finally:
+            os.close(fd)
 
     def _append(self, kind: str, line: Mapping[str, Any]) -> bool:
         if not self._enabled:
@@ -452,15 +611,15 @@ def iteration_from_record(
     traffic), and ``harvest`` / ``train`` / ``gate`` / ``deploy`` what the stages returned.
     Everything the record holds comes from the record, so the manifest written from the same
     object says the same. Anything the stages did not report is null or left out, never made
-    up. The outcome is ``canary`` when a canary started, ``failed`` when the train or deploy
-    stage reported that it failed, and ``skipped`` otherwise (nothing to train, a verdict of
+    up. The outcome is ``canary`` when a canary started, ``failed`` when the train, gate or
+    deploy stage reported that it failed, and ``skipped`` otherwise (nothing to train, a verdict of
     DON'T SHIP or none at all, a deploy that was not attempted).
     """
     trained = record.run_id is not None and not train.get("skipped")
     canary_name = deploy.get("canary_active") if record.shipped else None
     if canary_name:
         outcome = "canary"
-    elif train.get("failed") or deploy.get("failed"):
+    elif train.get("failed") or gate.get("failed") or deploy.get("failed"):
         outcome = "failed"
     else:
         outcome = "skipped"

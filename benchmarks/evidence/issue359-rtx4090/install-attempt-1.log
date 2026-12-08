@@ -1,0 +1,25 @@
+Using CPython 3.11.15 interpreter at: <SOUP_WORKSPACE>/envs/soup-5090/bin/python
+Creating virtual environment at: venv
+Activate with: source venv/bin/activate
+Using Python 3.11.15 environment at: venv
+Resolved 29 packages in 3m 00s
+Downloading sympy (6.0MiB)
+Downloading networkx (2.0MiB)
+Downloading cuda-bindings (7.3MiB)
+ Downloaded networkx
+ Downloaded sympy
+ Downloaded cuda-bindings
+Downloading setuptools (1.2MiB)
+ Downloaded setuptools
+Downloading torch (804.6MiB)
+Downloading triton (188.0MiB)
+error: Failed to download `nvidia-cusparselt-cu12==0.7.1`
+  cause: Request failed after 4 retries in 59.8s
+  cause: Failed to fetch:
+         https://pypi.nvidia.com/nvidia-cusparselt-cu12/nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl
+  cause: error sending request for url
+         (https://pypi.nvidia.com/nvidia-cusparselt-cu12/nvidia_cusparselt_cu12-0.7.1-py3-none-manylinux2014_x86_64.whl)
+  cause: client error (Connect)
+  cause: operation timed out
+
+hint: `nvidia-cusparselt-cu12` (v0.7.1) was included because `torch` (v2.13.0+cu126) depends on `nvidia-cusparselt-cu12`

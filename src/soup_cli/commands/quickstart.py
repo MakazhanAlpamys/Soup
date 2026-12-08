@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from typing import Optional
 
@@ -11,7 +12,8 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.paths import is_under_cwd, paste_arg
+from soup_cli.utils.terminal import for_terminal, terminal_text
 
 console = Console()
 
@@ -114,6 +116,26 @@ output: ./quickstart_output
 """
 
 
+def _dry_run_train_hint(
+    config_path: object,
+    *,
+    windows_separators: bool | None = None,
+) -> Text:
+    """Format the dry-run training command hint as one portable argument or prose."""
+    if windows_separators is None:
+        windows_separators = os.sep == "\\"
+    spelled = paste_arg(config_path, windows_separators=windows_separators)
+    if spelled is None:
+        return Text(
+            "To train: pass the config path above as --config to soup train. "
+            "Quote it for your shell."
+        )
+    return Text.assemble(
+        "To train: ",
+        terminal_text(f"soup train --config {spelled}", "bold"),
+    )
+
+
 def quickstart(
     yes: bool = typer.Option(
         False,
@@ -137,10 +159,6 @@ def quickstart(
     ),
 ):
     """Run a complete demo: create sample data, config, and train."""
-    import os
-
-    from soup_cli.utils.paths import is_under_cwd
-
     model_id, advisory = _pick_quickstart_model()
     if advisory:
         console.print(f"[yellow]{advisory}[/]")
@@ -199,17 +217,28 @@ def quickstart(
     config_path = out_dir / "quickstart_soup.yaml"
     if config_path.exists():
         console.print(
-            f"[yellow]Config file already exists:[/] {for_terminal(config_path)}", emoji=False
+            f"[yellow]Config file already exists:[/] {for_terminal(config_path, single_line=True)}",
+            emoji=False,
         )
     else:
         rendered = DEMO_CONFIG.replace(_DEFAULT_MODEL, model_id)
         # When --output is set, retarget data + run dirs into that dir.
         if output is not None:
+            import yaml
+
+            train_scalar, output_scalar = (
+                yaml.safe_dump(
+                    str(path), default_style='"', allow_unicode=False, width=float("inf")
+                ).removesuffix("\n")
+                for path in (data_path, out_dir / "quickstart_output")
+            )
             rendered = rendered.replace(
-                "./quickstart_data.jsonl", str(data_path)
-            ).replace("./quickstart_output", str(out_dir / "quickstart_output"))
+                "  train: ./quickstart_data.jsonl\n", f"  train: {train_scalar}\n"
+            ).replace("\noutput: ./quickstart_output\n", f"\noutput: {output_scalar}\n")
         config_path.write_text(rendered, encoding="utf-8")
-        console.print(f"[green]Created:[/] {for_terminal(config_path)}", emoji=False)
+        console.print(
+            f"[green]Created:[/] {for_terminal(config_path, single_line=True)}", emoji=False
+        )
     # Also write a `soup.yaml` symlink-style alias for tools that look for it.
     soup_yaml = out_dir / "soup.yaml"
     if not soup_yaml.exists() and output is not None:
@@ -222,9 +251,7 @@ def quickstart(
 
     if dry_run:
         console.print("\n[yellow]Dry run - files created, skipping training.[/]")
-        console.print(
-            f"To train: [bold]soup train --config {for_terminal(config_path)}[/]", emoji=False
-        )
+        console.print(_dry_run_train_hint(config_path), soft_wrap=True)
         raise typer.Exit()
 
     # 3. Train — invoke via subprocess so Typer resolves defaults properly

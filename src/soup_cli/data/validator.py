@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
 
+from soup_cli.data.answer_checks import count_empty_assistant_turns
 from soup_cli.data.formats import (
     _DROP_EXCEPTIONS,
     VALID_FORMATS,
     _dispatch_conversion,
 )
+from soup_cli.utils.row_text import _extract_field_text_or_messages
 
 # How many per-row drop reasons to surface in `issues`. Enough to make
 # `validate` actionable ("which rows and why") without flooding the output on a
@@ -48,6 +50,20 @@ def _row_signature(row: dict) -> tuple:
     )
 
 
+def _list_text_length(values: list) -> int:
+    """Text length of a list value, from its extracted text parts, never its repr.
+
+    The parts are joined with one separator character between them, the same
+    convention `_compute_row_text_length` uses between top-level values.
+    A list with no extractable text (an embedding vector, a nested list)
+    contributes 0.
+    """
+    parts = _extract_field_text_or_messages(values)
+    if not parts:
+        return 0
+    return sum(len(part) for part in parts) + len(parts) - 1
+
+
 def _compute_row_text_length(row: dict) -> tuple[int, int]:
     """Compute text length and count empty/None fields without intermediate string joins."""
     parts_len = 0
@@ -57,16 +73,30 @@ def _compute_row_text_length(row: dict) -> tuple[int, int]:
         if v is None:
             empty_count += 1
         elif v:
-            v_str = v if isinstance(v, str) else str(v)
-            parts_len += len(v_str)
+            if isinstance(v, list):
+                text_len = _list_text_length(v)
+                if text_len == 0:
+                    continue
+                parts_len += text_len
+            else:
+                v_str = v if isinstance(v, str) else str(v)
+                parts_len += len(v_str)
             parts_count += 1
 
     char_len = parts_len + (parts_count - 1 if parts_count > 0 else 0)
     return char_len, empty_count
 
 
-def validate_and_stats(data: list[dict], expected_format: Optional[str] = None) -> dict:
-    """Compute stats and validate dataset."""
+def validate_and_stats(
+    data: list[dict],
+    expected_format: Optional[str] = None,
+    *,
+    row_numbers: Sequence[int] | None = None,
+) -> dict:
+    """Compute stats and validate dataset.
+
+    When supplied, ``row_numbers`` maps retained rows to their source positions.
+    """
     if not data:
         return {
             "total": 0,
@@ -84,7 +114,8 @@ def validate_and_stats(data: list[dict], expected_format: Optional[str] = None) 
 
     empty_count = 0
     short_count = 0
-    seen_rows: set[tuple] = set()
+    seen_flat: set[tuple] = set()
+    seen_typed: set[tuple] = set()
     dup_count = 0
     total_length = 0
     min_length = float("inf")
@@ -93,55 +124,52 @@ def validate_and_stats(data: list[dict], expected_format: Optional[str] = None) 
     invalid_count = 0
     sample_reasons: list[str] = []
     check_format = bool(expected_format and expected_format in VALID_FORMATS)
-
-    # Probe whether the dataset values are all strings/None (flat rows).
-    # Real JSONL datasets are homogeneous — if row 0 is flat, all rows are.
-    # The fast path avoids the _to_hashable type-tagging overhead entirely.
-    # Guard with try/except for heterogeneous datasets (mixed formats).
-    _flat_values = all(
-        isinstance(v, str) or v is None for v in data[0].values()
-    )
+    empty_answer_rows = empty_answer_turns = 0
+    empty_answer_examples: list[int] = []
 
     for idx, row in enumerate(data):
-        # 1. Duplicate detection — fast path for flat rows (3x faster),
-        # type-tagged fallback for rows with non-string values (nested
-        # dicts/lists, ints, bools) where Python equality conflates types
-        # (e.g. 1 == True, 1 == 1.0).
-        if _flat_values:
-            try:
-                sig = tuple(sorted(row.items()))
-                if sig in seen_rows:
-                    dup_count += 1
-                else:
-                    seen_rows.add(sig)
-            except TypeError:
-                # Heterogeneous dataset: this row has unhashable values
-                # even though row 0 didn't. Fall back for this row.
-                sig = _row_signature(row)
-                if sig in seen_rows:
-                    dup_count += 1
-                else:
-                    seen_rows.add(sig)
-        else:
-            sig = _row_signature(row)
-            if sig in seen_rows:
+        # 1. Duplicate detection - fast path for flat rows (str keys with
+        # str/None values), type-tagged fallback for rows with any other value
+        # type (ints, floats, bools, nested containers) where Python equality
+        # conflates types (e.g. 1 == True == 1.0). Checked per row so a flat
+        # row 0 cannot route later typed rows through the untyped path, and
+        # kept in separate sets so flat tuples and _row_signature tuples never
+        # collide.
+        if all(
+            isinstance(k, str) and (isinstance(v, str) or v is None)
+            for k, v in row.items()
+        ):
+            sig = tuple(sorted(row.items()))
+            if sig in seen_flat:
                 dup_count += 1
             else:
-                seen_rows.add(sig)
+                seen_flat.add(sig)
+        else:
+            sig = _row_signature(row)
+            if sig in seen_typed:
+                dup_count += 1
+            else:
+                seen_typed.add(sig)
 
         # 2. Format validation using real converter path (#712).
         # Inlined from format_to_messages_with_reason: we already validated
         # expected_format ∈ VALID_FORMATS above, so skip the per-row check.
         if check_format:
             try:
-                _dispatch_conversion(row, expected_format)
-                reason = None
+                converted = _dispatch_conversion(row, expected_format)
             except _DROP_EXCEPTIONS as exc:
-                reason = str(exc)
-            if reason is not None:
                 invalid_count += 1
                 if len(sample_reasons) < _MAX_REASON_SAMPLES:
-                    sample_reasons.append(f"row {idx}: {reason}")
+                    sample_reasons.append(f"row {idx}: {exc}")
+            else:
+                empty_turns = count_empty_assistant_turns(converted)
+                if empty_turns:
+                    empty_answer_rows += 1
+                    empty_answer_turns += empty_turns
+                    if len(empty_answer_examples) < _MAX_REASON_SAMPLES:
+                        empty_answer_examples.append(
+                            row_numbers[idx] if row_numbers is not None else idx + 1
+                        )
 
         # 3. Shared text length & empty field calculation
         char_len, empty_fields_in_row = _compute_row_text_length(row)
@@ -166,6 +194,12 @@ def validate_and_stats(data: list[dict], expected_format: Optional[str] = None) 
         if invalid_count > len(sample_reasons):
             issues.append(f"... and {invalid_count - len(sample_reasons)} more")
 
+    if empty_answer_rows:
+        examples = ", ".join(map(str, empty_answer_examples))
+        issues.append(
+            f"Empty assistant answers in {empty_answer_rows} row(s) "
+            f"({empty_answer_turns} turn(s)). First rows: {examples}."
+        )
     if dup_count > 0:
         issues.append(f"{dup_count} duplicate rows found")
     if empty_count > 0:

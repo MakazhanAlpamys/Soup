@@ -956,7 +956,9 @@ def test_a_train_event_without_a_kind_omits_it_and_a_bad_kind_is_refused():
 _WRITER_KINDS = {
     "monitoring/callback.py": ["summary", "<row_kind>"],
     "trainer/mlx_dpo.py": ["metric_row_kind(val_loss=val_loss)"],
+    "trainer/mlx_embedding.py": ["train"],
     "trainer/mlx_grpo.py": ["eval"],
+    "trainer/mlx_reward_model.py": ["train"],
     "trainer/mlx_sft.py": ["eval", "train"],
     "trainer/ppo.py": ["train"],
 }

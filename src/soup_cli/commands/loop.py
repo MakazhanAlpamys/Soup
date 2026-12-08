@@ -22,7 +22,6 @@ from __future__ import annotations
 import atexit
 import os
 import subprocess
-import sys
 import time
 import uuid
 from dataclasses import replace
@@ -43,11 +42,13 @@ from soup_cli.utils.loop_budget import (
 from soup_cli.utils.loop_daemon import CANARY_MIN_SAMPLES, WatchAbortedError, WatchConfig, watch
 from soup_cli.utils.loop_detach import (
     DETACHED_ENV,
+    RUNNING,
     PidFileHeldError,
     claim_pid_file,
     describe_daemon,
     detached_popen_kwargs,
     display_path,
+    inspect_pid_file,
     log_file_path,
     open_log,
     pid_file_path,
@@ -67,7 +68,22 @@ from soup_cli.utils.loop_log import (
     version_line,
     withdrawn_line,
 )
-from soup_cli.utils.loop_retry import describe as describe_failed_train
+from soup_cli.utils.loop_prune import (
+    DEFAULT_KEEP_LOG_LINES,
+    DEFAULT_KEEP_RUNS,
+    VERSION_HISTORY_KEEP,
+    build_prune_plan,
+    daemon_is_running,
+    execute_prune,
+)
+from soup_cli.utils.loop_retry import (
+    describe as describe_failed_train,
+)
+from soup_cli.utils.loop_retry import (
+    describe_deploy_failure,
+    is_stage_error,
+)
+from soup_cli.utils.loop_spawn import python_child_argv
 from soup_cli.utils.loop_state import (
     ALL_LINEAR,
     CANARY_ON_TIMEOUT,
@@ -79,6 +95,7 @@ from soup_cli.utils.loop_state import (
     init_state,
     parse_wait_duration,
     read_state,
+    refuse_existing_state,
     update_state,
     validate_sft_recipe_value,
     write_state,
@@ -105,6 +122,9 @@ def _safe_read() -> LoopState:
     except (ValueError, TypeError) as exc:
         console.print(f"[red]loop state invalid:[/] {for_terminal(str(exc))}")
         raise typer.Exit(code=2)
+    except OSError as exc:
+        console.print(f"[red]cannot read loop.yaml:[/] {for_terminal(exc)}")
+        raise typer.Exit(code=1)
 
 
 def _update(mutate) -> LoopState:
@@ -125,6 +145,9 @@ def _update(mutate) -> LoopState:
     except (ValueError, TypeError) as exc:
         console.print(f"[red]invalid loop setting:[/] {for_terminal(exc)}; loop.yaml unchanged")
         raise typer.Exit(code=2)
+    except OSError as exc:
+        console.print(f"[red]cannot update loop.yaml:[/] {for_terminal(exc)}")
+        raise typer.Exit(code=1)
 
 
 #: What an sft loop trains on, said at init (the default method, so it is spelled out).
@@ -214,14 +237,19 @@ def _paraphraser_from_flags(
     return checked, model
 
 
+def _plural(count: int, word: str) -> str:
+    """``1 new edit`` / ``8 new edits``: the count with a singular-or-plural noun."""
+    return f"{count} {word}" if count == 1 else f"{count} {word}s"
+
+
 def _train_method_note(state: LoopState) -> str:
     """The init panel lines under ``train_method`` (empty for dpo and kto), newline-ended."""
     if state.train_method != "sft":
         return ""
     note = (
         f"{SFT_TRAINS_ON}\n"
-        f"with a feedback log, training starts at {state.min_new_edits} new edits "
-        f"or {state.min_new_rated} new rated answers\n"
+        f"with a feedback log, training starts at {_plural(state.min_new_edits, 'new edit')} "
+        f"or {_plural(state.min_new_rated, 'new rated answer')}\n"
     )
     if state.sft_recipe:
         own = tuple(key for key in SFT_RECIPE_KEYS if key in state.sft_recipe)
@@ -297,6 +325,34 @@ def _log_withdrawal(log: LoopLog, state: LoopState) -> None:
     log.progress(progress_line(
         iteration_id, "rollback", "end", message=f"canary {state.canary_active} withdrawn"
     ))
+
+
+def _refuse_when_a_daemon_runs() -> None:
+    """Refuse a foreground ``watch`` while a live daemon holds ``.soup/loop.pid``.
+
+    One daemon per ``loop.yaml``: ``--detach`` claims the PID file, and a foreground watch
+    next to it would train, canary and promote twice. A stale file is not a daemon and an
+    unusable one is noticed and ignored (this check never writes the file). The ``--detach``
+    child skips the check: its own pid is in the file.
+    """
+    pid_path = pid_file_path()
+    try:
+        info = inspect_pid_file(pid_path)
+    except ValueError as exc:
+        console.print(
+            f"[yellow]notice:[/] {for_terminal(exc)}; not treating it as a running daemon"
+        )
+        return
+    if info.state != RUNNING:
+        return
+    console.print(
+        f"[red]a loop daemon is already running:[/] pid {info.pid}, "
+        f"PID file {for_terminal(display_path(pid_path))}. A second watch on the same "
+        "loop.yaml would train and canary twice. Run `soup loop pause`, then end process "
+        f"{info.pid} once its current cycle is over (there is no `soup loop stop` yet), or "
+        "delete the file if that pid is not a loop daemon"
+    )
+    raise typer.Exit(code=2)
 
 
 @app.command("init")
@@ -591,7 +647,11 @@ def init_cmd(
     paraphraser_endpoint, paraphraser_model = _paraphraser_from_flags(
         paraphraser_endpoint, paraphraser_model
     )
-    from soup_cli.utils.loop_stages import check_verify_eval, resolve_base_model_source
+    from soup_cli.utils.loop_stages import (
+        check_verify_eval,
+        ensure_adapters_dir,
+        resolve_base_model_source,
+    )
 
     verify_method = verify.strip().lower().replace("-", "_")
     try:
@@ -617,6 +677,24 @@ def init_cmd(
             f"[yellow]warning:[/] base model unknown ({for_terminal(exc)}); "
             "soup loop watch --pre-wired refuses until it is known"
         )
+    try:
+        # A refused init must leave .soup-loops as it found it (#3062):
+        # refuse an existing loop before creating or tightening the adapters
+        # dir. init_state refuses it again below, so this only moves the
+        # refusal ahead of the folder change.
+        refuse_existing_state(force=force)
+        # The loop deploys through `soup serve --adapter-dir .soup-loops/adapters`,
+        # which refuses a missing directory (#3034). Create it before loop.yaml so
+        # a failure here leaves no half-initialized loop behind. A folder the train
+        # stage made group-writable is kept and tightened instead of refused.
+        tightened = ensure_adapters_dir()
+    except OSError as exc:
+        # OwnerOnlyError is an OSError, and so is the PermissionError a read-only
+        # .soup-loops raises from _posix_create_dir: both fail init cleanly here.
+        console.print(f"[red]init failed:[/] {for_terminal(str(exc))}")
+        raise typer.Exit(code=2)
+    if tightened is not None:
+        console.print(f"[yellow]note:[/] {for_terminal(tightened)}")
     try:
         state, path = init_state(
             served_model=served_model,
@@ -678,6 +756,74 @@ def init_cmd(
             title="soup loop init",
         )
     )
+
+
+@app.command("prune")
+def prune_cmd(
+    yes: bool = typer.Option(
+        False, "--yes", help="Delete the listed files; otherwise only show the plan."
+    ),
+    keep_runs: int = typer.Option(
+        DEFAULT_KEEP_RUNS, "--keep-runs", min=1,
+        help="Keep at least this many recent loop runs (default: 20).",
+    ),
+    keep_log_lines: int = typer.Option(
+        DEFAULT_KEEP_LOG_LINES, "--keep-log-lines", min=1,
+        help=(
+            "Keep this many newest lines in each loop JSONL log "
+            f"(default: {DEFAULT_KEEP_LOG_LINES}); `versions.jsonl` always retains at least "
+            f"{VERSION_HISTORY_KEEP} rollback transitions."
+        ),
+    ),
+) -> None:
+    """Safely prune loop artifacts. Detects detached daemons only; stop foreground watches first."""
+    try:
+        if daemon_is_running():
+            console.print(
+                "[red]cannot prune while a detached loop daemon is running; "
+                "stop any foreground watch first[/]"
+            )
+            raise typer.Exit(code=2)
+        plan = build_prune_plan(keep_runs=keep_runs, keep_log_lines=keep_log_lines)
+        if not plan:
+            console.print("[green]nothing to prune[/]")
+            return
+        for entry in plan:
+            verb = entry.action if entry.action in ("keep", "skip") else (
+                "trim" if entry.reason.startswith("trim ") else "remove"
+            )
+            action = f"{verb} ({for_terminal(entry.reason)})"
+            console.print(f"{action}: {for_terminal(entry.path)}")
+        if not yes:
+            change_count = sum(entry.action in ("remove", "trim") for entry in plan)
+            console.print(f"dry run: {change_count} change(s); rerun with --yes to apply")
+            return
+        # Close the race with a daemon that started while the dry-run plan was being built.
+        if daemon_is_running():
+            console.print(
+                "[red]cannot prune while a detached loop daemon is running; "
+                "stop any foreground watch first[/]"
+            )
+            raise typer.Exit(code=2)
+        result = execute_prune(plan, keep_log_lines=keep_log_lines)
+    except (OSError, ValueError, TypeError) as exc:
+        console.print(f"[red]prune refused:[/] {for_terminal(str(exc))}")
+        raise typer.Exit(code=2)
+    for item in result.skipped:
+        console.print(
+            f"[yellow]skipped:[/] {for_terminal(item.path)} — "
+            f"{for_terminal(item.reason)}"
+        )
+    for item in result.failed:
+        console.print(
+            f"[red]failed:[/] {for_terminal(item.path)} — "
+            f"{for_terminal(item.reason)}"
+        )
+    console.print(
+        f"[green]pruned {result.removed} item(s); freed {result.bytes_freed} byte(s)[/]"
+    )
+    if result.failed:
+        raise typer.Exit(code=1)
 
 
 @app.command("status")
@@ -746,20 +892,36 @@ def status_cmd() -> None:
         # The exit code and stderr tail of a failed training run, or why a deploy was refused.
         table.add_row("last_failure", for_terminal(state.last_failure))
     if state.pending_deploy:
+        deploy_retry_text = describe_deploy_failure(state.failed_deploy)
         table.add_row(
             "pending_deploy",
-            f"attempt {state.pending_deploy.get('attempts', 0)} refused; retried next cycle",
+            for_terminal(
+                deploy_retry_text
+                or f"attempt {state.pending_deploy.get('attempts', 0)} refused; retry is due"
+            ),
         )
     if state.last_idle:
         # The last poll that found nothing to do: it writes no iteration line, no manifest.
         table.add_row(
             "last_idle_poll", for_terminal(f"{state.last_idle['at']}: {state.last_idle['reason']}")
         )
-    retry_text = describe_failed_train(state.failed_train)
+    retry_text = describe_failed_train(
+        None if state.failed_train is not None and is_stage_error(state.failed_train)
+        else state.failed_train
+    )
     if retry_text:
         # A training run that failed is not repeated on the same inputs (review 5, F3): it waits,
         # then holds until the data, the recipe or the base model changes, or `resume` clears it.
         table.add_row("train_retry", for_terminal(retry_text))
+    stage_retry = describe_failed_train(state.failed_stage)
+    if (
+        stage_retry is None
+        and state.failed_train is not None
+        and is_stage_error(state.failed_train)
+    ):
+        stage_retry = describe_failed_train(state.failed_train)  # v0.78.0 state compatibility
+    if stage_retry:
+        table.add_row("stage_retry", for_terminal(stage_retry))
     table.add_row("min_new_pairs", str(state.min_new_pairs))
     table.add_row("min_new_edits", str(state.min_new_edits))
     table.add_row("min_new_rated", str(state.min_new_rated))
@@ -803,27 +965,52 @@ def pause_cmd() -> None:
 def resume_cmd() -> None:
     """Resume a paused loop (next watch iteration picks up automatically).
 
-    Also clears a failed-train hold (``soup loop status`` shows it as ``train_retry``): the next
-    cycle trains again on the same inputs, whether the loop was paused or running.
+    Clears remembered train, raised-stage, and deploy retries (``train_retry`` / ``stage_retry`` /
+    ``pending_deploy``). A deploy hold keeps its saved candidate; the next cycle retries that
+    candidate instead of harvesting or training again, whether the loop was paused or running.
     """
     state = _safe_read()
-    held = state.failed_train is not None
+    held = state.failed_train is not None or state.failed_stage is not None
+    deploy_held = state.failed_deploy is not None
     if state.status == "paused":
         _update(
             lambda fresh: replace(
                 fresh.with_status("running") if fresh.status == "paused" else fresh,
                 failed_train=None,
+                failed_stage=None,
+                failed_deploy=None,
+                pending_deploy=(
+                    {**fresh.pending_deploy, "attempts": 0}
+                    if fresh.pending_deploy is not None and fresh.failed_deploy is not None
+                    else fresh.pending_deploy
+                ),
             )
         )
         console.print("[green]loop resumed[/]")
-    elif held:
-        _update(lambda fresh: replace(fresh, failed_train=None))
+    elif held or deploy_held:
+        _update(
+            lambda fresh: replace(
+                fresh,
+                failed_train=None,
+                failed_stage=None,
+                failed_deploy=None,
+                pending_deploy=(
+                    {**fresh.pending_deploy, "attempts": 0}
+                    if fresh.pending_deploy is not None and fresh.failed_deploy is not None
+                    else fresh.pending_deploy
+                ),
+            )
+        )
     else:
         console.print(f"[yellow]loop is {state.status}, not paused[/]")
         raise typer.Exit(code=0)
     if held:
         console.print(
-            "[green]failed-train hold cleared:[/] the next cycle trains again on the same inputs"
+            "[green]retry hold cleared:[/] the next loop cycle tries again"
+        )
+    if deploy_held:
+        console.print(
+            "[green]deploy hold cleared:[/] the next cycle retries the saved candidate"
         )
 
 
@@ -899,7 +1086,7 @@ def watch_cmd(
     foreground: bool = typer.Option(
         False,
         "--foreground",
-        help="Run in foreground (default).",
+        help="Run in foreground (default); stop this watch before pruning loop artifacts.",
     ),
     detach: bool = typer.Option(
         False,
@@ -948,6 +1135,8 @@ def watch_cmd(
         # here, so it never touches the file.
         atexit.register(remove_pid_file_if_own, os.getpid(), pid_file_path())
     state = _safe_read()  # ensure state exists before forking
+    if not detach and not detached_child:
+        _refuse_when_a_daemon_runs()
     if tool_auth_token:
         # The deploy stage reads the token from the environment, as it reads
         # SOUP_LOOP_SERVE_ENDPOINT; a --detach child inherits it from there
@@ -1012,8 +1201,7 @@ def watch_cmd(
         except (TypeError, ValueError) as exc:
             console.print(f"[red]invalid watch config:[/] {for_terminal(str(exc))}")
             raise typer.Exit(code=2)
-        argv = [
-            sys.executable,
+        argv = python_child_argv(
             "-m",
             "soup_cli.cli",
             "loop",
@@ -1021,7 +1209,7 @@ def watch_cmd(
             "--foreground",
             "--poll-interval",
             str(poll_interval),
-        ]
+        )
         if max_iterations is not None:
             argv.extend(["--max-iterations", str(max_iterations)])
         if pre_wired:
@@ -1336,10 +1524,24 @@ def replay_cmd(
     ),
     extract: Optional[str] = typer.Option(
         None, "--extract",
-        help="Extract the iteration's .can to this directory for a what-if re-run (v0.71.4).",
+        help=(
+            "Extract the given iteration's .can to this directory for a what-if re-run "
+            "(needs the iteration ID; v0.71.4)."
+        ),
     ),
 ) -> None:
     """Replay a recorded loop iteration manifest."""
+    if iteration_id is None and extract is not None:
+        # #3274: the listing branch below never reads --extract, so it used to list,
+        # exit 0 and write nothing. The archive to extract is found by the ID.
+        hint = (
+            " Run 'soup loop replay' to list the recorded IDs." if list_iterations() else ""
+        )
+        console.print(
+            "[red]--extract needs an iteration ID:[/] "
+            f"soup loop replay <iteration-id> --extract <dir>.{hint}"
+        )
+        raise typer.Exit(code=2)
     if iteration_id is None:
         ids = list_iterations()
         if not ids:

@@ -96,6 +96,13 @@ environment also needs the PyTorch/TRL Transformers backend: both extras now sha
 dataset still needs `datasets` because that data source owns the dependency; the
 local file path below does not.
 
+The optional `[mlx-vision]` extra pins `mlx-vlm==0.7.12` with `mlx>=0.32.4` and carries
+MLX-VLM's full declared dependency set (`datasets`, `opencv-python`, `fastapi`, `uvicorn`,
+`mlx-audio`, `cryptography`, and its remaining runtime peers) separately from `[mlx]` so
+text-only installs keep their existing floors and footprint. Native MLX vision training has
+not landed yet: `backend: mlx` with `task: sft` and `modality: vision` is refused at config
+load and in trainer routing. Use `backend: transformers` for image training today.
+
 `detect_device()` and `get_gpu_info()` recognise Apple Silicon when
 `backend: mlx` is set, preserving `training.quantization: 4bit` for
 `mlx-community` pre-quantized checkpoints instead of silently downgrading to
@@ -128,6 +135,14 @@ optimizer updates; a triggering report stops further updates and saves the last
 adapter with the actual completed work and termination reason in
 `adapter_config.json`. Recovery and watchdogs on preference tasks remain refused.
 
+Explicit `training.lora.target_modules` names must all match the native model.
+MLX SFT, native preference trainers and GRPO refuse an unmatched name before
+adapter conversion or any optimizer update and list every missing target. Correct
+or remove those names; training no longer silently uses only the matching subset.
+Valid targets and the existing supported conversion types are unchanged. Implicit
+requests (`auto`, `[auto]`, an empty string or an empty list) keep the existing
+default Q/V matching behavior.
+
 For unquantized Llama text SFT, `training.lora.r: 0` selects
 [dense full fine-tuning](training.md#dense-llama-training-on-mlx), including bottom-layer
 freezing and standalone model checkpoints. Trainable weights and AdamW moments use
@@ -153,7 +168,11 @@ training:
     alpha: 32
 ```
 
-MLX backend supports SFT, DPO, ORPO, SimPO, KTO and GRPO. `task: preference`
+MLX backend supports SFT, DPO, ORPO, SimPO, KTO, GRPO,
+[dense BERT embedding fine-tuning](training.md#native-mlx-embedding-fine-tuning) and
+[scalar reward-model training](training.md#native-mlx-reward-model-training).
+The embedding path needs `quantization: none` and `rewind_log: false`. Its
+batching, evaluation and artifact contract are documented separately. `task: preference`
 with `training.preference_loss: dpo`, `orpo` or `simpo` selects the corresponding
 native MLX trainer, with the same load-time restrictions and doctor support
 report as the explicit native task. The configured task remains `preference`;
@@ -171,10 +190,41 @@ and final `soup_run.json`; see [Recorded base identity](#recorded-base-identity)
 An imported non-HF provider keeps its existing loading behavior, records no Hub
 revision and prints an explanatory line for a remote base. Local directories
 keep the ordinary unknown-identity message; cache paths keep their unverified-hint
-message. This does not bind MLX sweeps or
-independent inference, chat, serve, merge and export consumers.
+message. Single-process native MLX `soup sweep` uses the same identity rules per
+arm. Independent inference, chat, serve, merge and export consumers resolve their
+own bases.
 
-`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO and GRPO ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
+Native MLX LoRA adapters record an existing local base directory as its absolute,
+real path in `adapter_config.json`, including when training uses a relative path
+or a directory symlink. Hub IDs stay as typed; the effective training config and
+recorded Hub revision are unchanged. This makes chat, infer and merge independent
+of their working directory. The base must remain at the recorded path: moving it
+elsewhere does not make a different `--base` acceptable for an absolute identity.
+
+For older adapters, an identity starting with `./` or `../` is a legacy relative
+local path. Other non-absolute strings (such as `base` or `org/name`) name a local
+directory when one exists in the caller's working directory, otherwise a Hub ID.
+A legacy local identity loads from that directory with a message naming the
+stored value and the absolute base used. If the directory is absent, pass
+`--base /absolute/path/to/original/base` to native `soup chat`, `soup infer` or
+`soup merge`. An existing absolute local `--base` wins even if the current
+directory has a different same-named base; a relative `--base` still has to match.
+The old metadata does not contain its training directory, so an implicit
+same-named base cannot be identified as wrong: the message makes the choice
+visible, and an explicit absolute `--base` disambiguates it. Mismatching overrides
+for absolute identities and Hub IDs remain refused.
+
+Native HTTP serving checks the selected local base spelling against its cwd and
+symlink restrictions before announcing the resolved path or loading the model.
+
+For native HTTP deployment, install `[mlx,serve]` and use
+`soup serve --backend mlx --model ./mlx-output`. Its initial serving slice is
+dense text models plus optional ordinary native LoRA; native batch inference's
+4-bit support does not imply quantized serving support. See
+[native MLX HTTP serving](serving-and-export.md#native-mlx-http-serving) for the
+three routes, streaming, admission limits and supported request controls.
+
+`training.lora.rank_pattern` and `training.lora.alpha_pattern` are refused on `backend: mlx` for SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model ([#1996](https://github.com/MakazhanAlpamys/Soup/issues/1996)): the MLX trainer builds every adapter from the one scalar `lora.r` and `lora.alpha`, so per-module ranks and alphas would be dropped without a word. Remove them, or use `backend: transformers`, which applies them. An empty `{}` sets nothing and still loads.
 
 #### Vocabulary Expansion on MLX
 
@@ -199,9 +249,14 @@ embedding matrix in-place:
   $\Delta V \times D \times \text{sizeof(dtype)}$ bytes for tied embeddings (doubled for untied models).
   For example, adding 100 tokens to a 4096-dim bf16 model takes only 800 KB of parameters.
 - **Artifacts:** Checkpoints save adapter weights in standard `adapters.safetensors` (cleaned
-  of new vocabulary weights) alongside `added_tokens.safetensors` and `added_tokens_info.json`.
-  Downstream inference (`soup infer`, `soup chat`) and merge (`soup merge`) currently refuse
-  expanded vocabulary MLX checkpoints until consumer loading is unified ([#1986](https://github.com/MakazhanAlpamys/Soup/issues/1986), [#1988](https://github.com/MakazhanAlpamys/Soup/issues/1988)).
+  of new vocabulary weights) alongside `added_tokens.safetensors`, `added_tokens_info.json`
+  and tokenizer files. `soup chat --backend mlx`, `soup infer --backend mlx` (text), and
+  `soup merge --backend mlx` can read those files for dense tied and untied Llama bases
+  trained with ordinary linear LoRA. Keep the complete adapter directory. The merged model
+  contains the enlarged embeddings and tokenizer and reloads independently of the adapter.
+  Expanded adapters remain unsupported in serve, export and evaluation.
+  Quantized bases, DoRA and adaptation of the vocabulary modules themselves are outside this
+  loading path ([#3089](https://github.com/MakazhanAlpamys/Soup/issues/3089)).
 
 #### DPO on MLX
 
@@ -651,6 +706,23 @@ The loader does not auto-detect bare `{"prompt", "answer"}` rows; use `messages`
   `quantization: 4bit` is Soup's default and, on MLX, only names a pre-quantized
   base, so a dense base trains with it too.
 
+#### Embedding on MLX
+
+The [native embedding trainer](training.md#native-mlx-embedding-fine-tuning) uses
+ordinary Q/V LoRA on a dense BERT-compatible text encoder and saves a native
+embedding adapter. It supports `training.eval_steps` for row-weighted validation.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
+
+#### reward_model on MLX
+
+`task: reward_model` trains ordinary LoRA and a scalar reward head on a dense
+Llama-compatible text base. See [MLX reward models](training.md#native-mlx-reward-model-training) for
+raw preference pairs, validation, the scoring bundle and the Python scoring API.
+MLX reward_model refuses `training.eval_steps` because it validates per epoch.
+
+- **Refused at load:** Quantization, DoRA, full fine-tuning and non-text inputs.
+
 #### DoRA on MLX
 
 For text SFT, set `training.lora.use_dora: true` to use MLX-LM's native
@@ -803,14 +875,22 @@ from your `soup.yaml`. The **effective** config — the loaded object with every
 already applied — is base64-embedded as **data**; credentials are read from the environment only
 when a live submission starts.
 
-`--push-as` and `--gate` are refused with `--cloud`: they run locally against local files and a
-local HF repo, so a cloud run would silently ignore them.
+The provider uses the chosen `--gpu` and runs `soup train --config <yaml> --yes` with the
+effective config. `--name` fills in its experiment name when the config has none.
+Cloud training exits 2 before writing a stub for `--push-as`, `--gate`, `--resume`,
+`--hf-resume`, `--wandb`, `--tensorboard`, `--tracker`, `--deepspeed`, `--fsdp`, `--gpus`,
+`--trust-remote-code`, `--profile`, `--allow-oom-attempt`, `--diagnose-gate`,
+`--diagnose-gate-require-all-modes`, `--annex-xi`, `--repro-receipt`,
+`--capture-activations`, `--track-energy`, `--energy-out` and `--find-lr`.
+Use the local `soup train` command for those options. `--dry-run` is accepted for
+plan-only cloud runs. Combining it with `--cloud-submit` exits 2 before a submission.
 
-A local `data.train` is refused at plan time too, naming the field and pointing at a Hub dataset
-id (every built-in template sets one, so users hit this first). The same applies to local model
-paths (`base`, `teacher_model`, `reward_model`, `mole_task_adapters`): they are refused at plan
-time rather than silently shipped. Uploading local input files is tracked in
-[#1704](https://github.com/MakazhanAlpamys/Soup/issues/1704) and is not done yet.
+Local `data.train` files are uploaded automatically for Lambda Labs and Modal cloud training. This support addresses [issue #1704](https://github.com/MakazhanAlpamys/Soup/issues/1704).
+Files must be regular files inside the project directory, without symlinked path components, dotfiles, or dot-directories. The combined upload size must not exceed 256 MiB. Local `data.train` directories are refused.
+For Lambda, the controller uploads the files to the instance and creates an `inputs-ready` marker after the upload completes. Cloud-init waits up to 20 minutes for this marker before starting training.
+For Modal, the generated app obtains the `soup-outputs` volume using `modal.Volume.from_name(..., create_if_missing=True)`. Its local entrypoint uploads each input using `modal volume put --force` to `/<run-name>/inputs/` on that volume. Uploaded input files are not downloaded back into the local output directory when training finishes. The Modal CLI and Python SDK were not installed in the development environment, so the CLI version and a live `modal volume put` execution were not verified.
+RunPod does not support uploading local training files and refuses them at plan time. Use a Hugging Face Hub dataset ID instead. Other local files referenced by dataset rows, such as image or audio files, are not uploaded automatically and remain unsupported.
+The same local-path restrictions apply to model paths (`base`, `teacher_model`, `reward_model`, `mole_task_adapters`): they are refused at plan time rather than silently shipped.
 
 ```bash
 pip install "soup-cli[modal]"   # only needed for live submit
@@ -827,11 +907,18 @@ soup train --config soup.yaml --cloud modal --gpu a100 --cloud-submit
 `soup_modal_app.py` builds an image with `soup-cli[train]` pinned to your running version, writes
 the embedded config inside the container, and runs `soup train` on the chosen GPU.
 
-Run outputs are written to the `soup-outputs` Modal volume (created on first use), in a directory
+Run outputs are written to the `soup-outputs` Modal volume, declared with
+`create_if_missing=True`, in a directory
 named after the run (`soup-<12 hex>`), so checkpoints outlive the container. When the run ends,
 including after a failed run, the app downloads every file in that directory into your local
-output directory and prints a `modal volume get soup-outputs /<run name> <output dir> --force`
-command that retries the download; that command places the files under `<output dir>/<run name>`.
+output directory. To retry the download, use the Modal CLI's `volume get` subcommand with the
+`soup-outputs` volume, the run directory, your local output directory, and `--force`. A retry
+places the files under your local output directory in a subdirectory named for the run.
+
+The app prints a command on its own line when the output path can be quoted portably. It wraps
+paths with spaces or punctuation in double quotes and uses forward slashes for nested paths on
+Windows. A path that requires shell-specific quoting gets prose instructions with a separate
+path display.
 
 ### RunPod
 
@@ -1027,6 +1114,10 @@ covered by offline tests.
 
 ## Chat with your model
 
+Chat displays model paths, loader diagnostics, system-prompt receipts and assistant
+replies literally, with terminal controls and bidi marks removed from the display.
+The model's input history and the values passed to its loaders retain their original text.
+
 ```bash
 # Chat with a LoRA adapter (auto-detects base model)
 soup chat --model ./output
@@ -1057,8 +1148,9 @@ soup push --model ./output --repo your-username/my-model \
 ## HuggingFace Hub Deep Integration
 
 Soup treats HF Hub as a first-class artifact backend. One env var, one flag,
-no token flags to plumb — all operations respect `huggingface-cli login`
-credentials by default.
+no token flags to plumb — all operations respect cached login credentials by
+default. Run `hf auth login` with `huggingface-hub` 0.34 or newer, or
+`huggingface-cli login` with older versions.
 
 ```bash
 # Self-hosted Hub: set once, every command routes there.
@@ -1110,7 +1202,7 @@ it does not create a public repository on its own. Pass `--push-public` to creat
 one, or create the repository yourself first and run again. `--hf-resume` only reads the
 repository; a repository it finds missing is created by the same rule when training starts.
 
-**Hugging Face Space hardware:** pass `--hardware <slug>` to `soup deploy hf-space` when creating a Space (for example, `--hardware zero-a10g`). The value must be a lowercase hardware slug; available tiers and account access are determined by Hugging Face. Some accounts cannot create a new Gradio or Docker Space on the default `cpu-basic` hardware and receive HTTP 402; choose a tier your account can use with `--hardware`. For an existing Space, `create_repo(..., exist_ok=True)` returns without changing its hardware, so this option applies only when the Space is created. For `zero-*` hardware, the built-in `gradio-chat` template uses `@spaces.GPU` and includes `spaces` in its generated requirements. The built-in `streamlit-chat` template is refused with ZeroGPU. A custom `--template-dir` is uploaded unchanged; `--hardware` selects only the Space tier.
+**Hugging Face Space hardware:** pass `--hardware <slug>` to `soup deploy hf-space` when creating a Space (for example, `--hardware zero-a10g`). The value must be a lowercase hardware slug; available tiers and account access are determined by Hugging Face. Some accounts cannot create a new Gradio or Docker Space on the default `cpu-basic` hardware and receive HTTP 402; choose a tier your account can use with `--hardware`. For an existing Space, `create_repo(..., exist_ok=True)` returns without changing its hardware, so this option applies only when the Space is created. For `zero-*` hardware, the built-in `gradio-chat` template uses `@spaces.GPU` and includes `spaces` in its generated requirements. The built-in `streamlit-chat` template is refused with ZeroGPU. A custom `--template-dir` is uploaded as-is; `--hardware` selects only the Space tier. For `zero-*` hardware, Soup warns before confirmation that the custom template must use Gradio, include `spaces` in `requirements.txt`, and decorate GPU-dependent functions with `@spaces.GPU`.
 
 Hugging Face no longer creates new Spaces with the Streamlit SDK. Soup keeps `streamlit-chat` available for existing deployments and prints a deprecation warning for it and for custom template directories detected as Streamlit in v0.78.0. Use `--template gradio-chat` (or a custom Gradio template) for new Spaces. If the Hub response names the `sdk` field and an SDK value, Soup identifies the Streamlit refusal, suggests `gradio-chat`, and includes the Hub response; unrelated Hub errors keep their usual message.
 
@@ -1121,7 +1213,7 @@ paste of checkpoint paths. Cwd containment and `local_dir_use_symlinks=False`
 prevent filesystem escape from a crafted repo.
 
 **Auth** follows standard HF conventions: `HF_TOKEN` env var > `HUGGINGFACE_HUB_TOKEN`
-> `~/.cache/huggingface/token` (set by `huggingface-cli login`) > `~/.huggingface/token`.
+> `~/.cache/huggingface/token` (set by the Hub login command) > `~/.huggingface/token`.
 No custom token flags. The deprecated `--token` on `soup push` still works but emits
 a warning.
 
@@ -1318,8 +1410,31 @@ Every arm builds the trainer `soup train` builds for the config's `task` and
 `backend`, so an arm on a `task: distill` config distills, and an arm on
 `backend: mlx` uses the MLX wrapper.
 
+Use only one spelling per parameter in `--param` or a standalone sweep file.
+For example, supplying both `lr` and `training.lr` is refused before the grid
+is shown or training starts. Use either spelling on its own.
+
+The summary ranks the arms by their last validation loss when every ranked arm
+recorded one (`data.val_split` above 0, the default 0.1). It ranks by final training
+loss, as before, in two cases. One is when any ranked arm has no validation loss, or its
+last one is not a finite number. The other is when the sweep changes a `data.` setting
+such as `data.val_split` or `data.max_length`, because then each arm measures
+validation loss on different rows.
+The `data.replay` settings are the exception: replay rows go into the training split
+only, so every arm keeps the same validation rows and the ranking stays on validation
+loss.
+Failed arms and arms with no finite training loss are listed last and never ranked, as
+before. A line under the table names the metric it ranked by, and the `Best run` line
+names the table's first row. The training loss keeps falling while a run memorizes its
+data, so on training loss the arm with the most epochs tends to rank first.
+`--early-stop` still compares final training losses.
+
 
 ## Model Comparison
+
+`soup diff` displays paths, prompts and generated replies literally, preserving emoji
+aliases and backslashes while removing terminal controls and bidi marks from the display.
+Model loading, generation inputs, metrics and saved JSONL retain their original values.
 
 Compare outputs of two models side-by-side:
 
@@ -1368,6 +1483,12 @@ minimal source have the same report; `seed: 0` still counts because the seed
 default is unset. Settings refused at config load are not listed as doctor rows:
 their active values fail before the report can run. This report describes the
 reviewed gaps, not a guarantee that every unlisted setting is supported.
+For a combination without a reviewed table, the config check says that the
+task and backend (and the modality, when it is not text) have not been
+reviewed for ignored settings. The
+Transformers text SFT table covers 19 other-task settings, including
+`dpo_beta`, `grpo_beta`, `embedding_loss` and `reward_model`. These settings can
+load on text SFT but are used by other trainers.
 
 ### GPU diagnostics
 
@@ -1415,6 +1536,9 @@ report receipts literally, preserving emoji aliases and backslashes. Terminal co
 and bidi marks are removed from the display only; measurement inputs and JSON reports
 keep their original values.
 Backend parsing and its diagnostic messages retain their existing behavior.
+
+If an HTTP client fails to provide status metadata, Soup can still recognize explicit
+HTTP 401 or 403 wording in the error message and show an authentication or permissions hint.
 
 Soup shows friendly error messages by default (2-3 lines with a fix suggestion). For full tracebacks:
 
@@ -1638,6 +1762,14 @@ used. Each completed arm writes `soup_run.json` beside its final artifact, so a
 copied adapter retains the commit for `soup merge` and `soup export`. A sweep arm's
 training-data hash stays unknown in both its row and file.
 
+Single-process native MLX sweep arms also bind one commit per arm when the
+imported MLX-LM loader uses Hugging Face Hub. The commit covers the first RoPE
+config read and native model, weights and tokenizer loads. The configured base ID
+stays the same in the run row and `soup_run.json`. Local, cached and unknown
+identities follow the native training behavior above. If a download of a resolved
+commit fails, the arm fails with the download error. Retry when that snapshot is
+available.
+
 For a multi-process Hugging Face Transformers `soup train` launch, global rank zero
 resolves the base once and broadcasts its nullable result before trainer setup.
 Soup initializes or reuses Accelerate's shared process group with Trainer's default
@@ -1682,7 +1814,20 @@ soup runs delete run_1
 soup runs replay run_1
 ```
 
-Every completed run also stores an estimated cost (`$` per run) computed from the
+For HF Trainer-backed `soup train` runs, `stopped` means the second Ctrl+C
+ended training after a successful checkpoint and before the last planned
+step. The final artifact and run summary are still saved, and the command's
+exit code is unchanged. A normal finish or configured early stop stays
+`completed`. `soup runs`, `soup runs show`, and `soup runs compare` show the
+recorded status; a `completed` filter does not include `stopped`. Existing
+database rows are not reclassified.
+
+The final artifact's `soup_run.json` carries the `stopped` status with it.
+`soup ship` and `soup eval` warn about stopped inputs without refusing them
+or changing evaluation results. Emitted `soup ship` evidence carries the
+notice through offline replay.
+
+Every completed or stopped run also stores an estimated cost (`$` per run) computed from the
 captured GPU device name and duration. `soup runs show` renders `—` for CPU /
 MPS / unknown GPUs (no fabricated zeros).
 
@@ -1892,7 +2037,12 @@ soup why run_2026_abc    # specific run id (or prefix)
 
 Detects: NaN/Inf loss, plateau (≥30 steps with <0.5% change), divergence
 (loss > 3× initial), persistent high gradient norm, learning rate outside the
-typical `[1e-6, 5e-3]` band. Pure rule-based — no model calls.
+typical `[1e-6, 5e-3]` band, and a validation loss that ended at least 5% above
+its lowest value when the lowest came at an earlier evaluation (`val_loss_rose`).
+That finding names the epoch with the lowest validation loss, the minutes the run
+spent after it, and the `training.epochs` value to try next. It does not change the
+run: the saved adapter is still the one from the end of training. Pure rule-based —
+no model calls.
 
 ### `soup tui`
 
@@ -2460,3 +2610,8 @@ soup doctor    # GPU, system resources, dependencies, and version in one place
   wheel is CPU-only. Reinstall a CUDA build; `soup doctor` prints the
   `pip install` command for the wheel your driver can run.
 - **`soup version` ≠ `pip show soup-cli`** — multiple Python installs; use a virtualenv.
+
+A core CLI installation can run `soup doctor` and `soup init` with PyTorch absent.
+Use [the training extra](models.md#optional-extras) when you are ready to train.
+The chat template creates `soup.yaml` with `data.train: ./data/train.jsonl`.
+Provide that dataset or update `data.train` to an existing source before training.

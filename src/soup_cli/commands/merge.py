@@ -7,8 +7,9 @@ from typing import Optional
 import typer
 from rich.console import Console
 from rich.panel import Panel
+from rich.text import Text
 
-from soup_cli.utils.terminal import for_terminal
+from soup_cli.utils.terminal import terminal_text
 
 console = Console()
 
@@ -90,6 +91,16 @@ def merge(
     ),
 ):
     """Merge a LoRA adapter with its base model into a full model."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (adapter, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(terminal_text(exc))
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.mlx_generation import reject_native_adapter
 
     if backend not in ("transformers", "mlx"):
@@ -119,12 +130,14 @@ def merge(
             console.print("[red]MLX merge interrupted; no incomplete checkpoint published[/]")
             raise typer.Exit(130) from exc
         except Exception as exc:
-            console.print(f"[red]MLX merge failed: {for_terminal(exc)}[/]")
+            console.print(terminal_text(f"MLX merge failed: {exc}", "red"))
             raise typer.Exit(1) from exc
         console.print(Panel(
-            f"Output: [bold]{for_terminal(output_path)}[/]\n"
-            f"Dtype: [bold]{dtype}[/]\n"
-            "Standalone dense MLX checkpoint; use soup infer --backend mlx.",
+            Text.assemble(
+                "Output: ", terminal_text(output_path, "bold"),
+                "\nDtype: ", terminal_text(dtype, "bold"),
+                "\nStandalone dense MLX checkpoint; use soup infer --backend mlx.",
+            ),
             title="[bold green]Merge Complete![/]",
         ))
         return
@@ -133,20 +146,24 @@ def merge(
             raise ValueError("--dequantize requires --backend mlx")
         reject_native_adapter(adapter)
     except ValueError as exc:
-        console.print(f"[red]{for_terminal(exc)}[/]")
+        console.print(terminal_text(exc, "red"))
         raise typer.Exit(1) from exc
     # v0.53.10 #152 — pre-fetch the base model from a non-HF hub. The local
     # adapter dir is left untouched; only the base repo id is rewritten.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(adapter, base)
+
     if hub and hub != "hf":
         from soup_cli.utils.hubs import apply_hub_to_cli_model
 
         try:
             _, base = apply_hub_to_cli_model(adapter, base, hub, console=console)
         except (TypeError, ValueError) as exc:
-            console.print(f"[red]{exc}[/]")
+            console.print(terminal_text(exc, "red"))
             raise typer.Exit(code=2) from exc
         except ImportError as exc:
-            console.print(f"[red]{exc}[/]")
+            console.print(terminal_text(exc, "red"))
             raise typer.Exit(code=1) from exc
 
     # v0.53.1 #142 — validate save_format up front
@@ -154,7 +171,7 @@ def merge(
     try:
         save_format_canonical = validate_merge_save_format(save_format)
     except (TypeError, ValueError) as exc:
-        console.print(f"[red]{exc}[/]")
+        console.print(terminal_text(exc, "red"))
         raise typer.Exit(2)
 
     # v0.53.1 — early cwd containment on --output (security review M4).
@@ -162,9 +179,7 @@ def merge(
     # boundary, not deferred to the deeper helper.
     from soup_cli.utils.paths import is_under_cwd as _is_under_cwd
     if not _is_under_cwd(output):
-        console.print(
-            f"[red]--output {output!r} must stay under cwd[/]"
-        )
+        console.print(terminal_text(f"--output {output!r} must stay under cwd", "red"))
         raise typer.Exit(2)
     adapter_path = Path(adapter)
 
@@ -174,27 +189,27 @@ def merge(
 
     # --- Validate adapter ---
     if not adapter_path.exists():
-        console.print(f"[red]Adapter path not found: {adapter_path}[/]")
+        console.print(terminal_text(f"Adapter path not found: {adapter_path}", "red"))
         raise typer.Exit(1)
 
     adapter_config_path = adapter_path / "adapter_config.json"
     if not adapter_config_path.exists():
-        console.print(
-            f"[red]Not a LoRA adapter: {adapter_path}[/]\n"
-            "Expected adapter_config.json in the directory."
-        )
+        console.print(Text.assemble(
+            terminal_text(f"Not a LoRA adapter: {adapter_path}", "red"),
+            "\nExpected adapter_config.json in the directory.",
+        ))
         raise typer.Exit(1)
 
     if (adapter_path / "added_tokens.safetensors").exists():
         console.print(
-            "[red]soup merge does not support adapters with expanded vocabularies (#1988).[/]"
+            "[red]soup merge does not support adapters with expanded vocabularies (#3089).[/]"
         )
         raise typer.Exit(1)
     try:
         cfg_data = json.loads(adapter_config_path.read_text(encoding="utf-8"))
         if isinstance(cfg_data, dict) and cfg_data.get("vocab_expansion"):
             console.print(
-                "[red]soup merge does not support adapters with expanded vocabularies (#1988).[/]"
+                "[red]soup merge does not support adapters with expanded vocabularies (#3089).[/]"
             )
             raise typer.Exit(1)
     except (OSError, ValueError):
@@ -213,17 +228,21 @@ def merge(
     # --- Validate dtype ---
     valid_dtypes = ("float16", "bfloat16", "float32")
     if dtype not in valid_dtypes:
-        console.print(f"[red]Invalid dtype: {dtype}. Must be one of: {', '.join(valid_dtypes)}[/]")
+        console.print(terminal_text(
+            f"Invalid dtype: {dtype}. Must be one of: {', '.join(valid_dtypes)}", "red",
+        ))
         raise typer.Exit(1)
 
     output_path = Path(output)
 
     console.print(
         Panel(
-            f"Adapter: [bold]{adapter_path}[/]\n"
-            f"Base:    [bold]{for_terminal(base)}[/]\n"
-            f"Output:  [bold]{output_path}[/]\n"
-            f"Dtype:   [bold]{dtype}[/]",
+            Text.assemble(
+                "Adapter: ", terminal_text(adapter_path, "bold"),
+                "\nBase:    ", terminal_text(base, "bold"),
+                "\nOutput:  ", terminal_text(output_path, "bold"),
+                "\nDtype:   ", (dtype, "bold"),
+            ),
             title="Merge Plan",
         )
     )
@@ -268,7 +287,7 @@ def merge(
             str(adapter_path), trust_remote_code=trc
         )
 
-        console.print(f"[dim]Loading base model: {for_terminal(base)}...[/]")
+        console.print(terminal_text(f"Loading base model: {base}...", "dim"))
         from soup_cli.utils.run_provenance import recorded_base_kwargs
 
         revision_kwargs = recorded_base_kwargs(adapter_path, base)
@@ -284,14 +303,20 @@ def merge(
             **revision_kwargs,
         )
 
-        console.print(f"[dim]Loading LoRA adapter: {adapter_path}...[/]")
+        from soup_cli.utils.adapter_vocab import prepare_adapter_vocab
+
+        tokenizer = prepare_adapter_vocab(
+            model, str(adapter_path), base, tokenizer=tokenizer,
+            trust_remote_code=trc, revision_kwargs=revision_kwargs,
+        )
+        console.print(terminal_text(f"Loading LoRA adapter: {adapter_path}...", "dim"))
         model = PeftModel.from_pretrained(model, str(adapter_path))
 
         console.print("[dim]Merging weights...[/]")
         model = model.merge_and_unload()
 
         if save_format_canonical == "fp16":
-            console.print(f"[dim]Saving merged model to {output_path}...[/]")
+            console.print(terminal_text(f"Saving merged model to {output_path}...", "dim"))
             output_path.mkdir(parents=True, exist_ok=True)
             model.save_pretrained(str(output_path))
 
@@ -317,10 +342,11 @@ def merge(
 
                 # Free the in-memory fp16 model before reloading 4bit
                 del model
-                console.print(
-                    f"[dim]Re-loading + saving BNB-4bit merge "
-                    f"({save_format_canonical}) to {output_path}...[/]"
-                )
+                console.print(terminal_text(
+                    f"Re-loading + saving BNB-4bit merge ({save_format_canonical}) to "
+                    f"{output_path}...",
+                    "dim",
+                ))
                 merge_4bit(
                     merged_dir=str(staged_path),
                     output_dir=str(output_path),
@@ -331,11 +357,11 @@ def merge(
                 )
 
     except ImportError as exc:
-        console.print(f"[red]Missing dependency: {exc}[/]")
+        console.print(terminal_text(f"Missing dependency: {exc}", "red"))
         console.print("Run: [bold]pip install torch transformers peft[/]")
         raise typer.Exit(1)
     except Exception as exc:
-        console.print(f"[red]Merge failed: {for_terminal(exc)}[/]")
+        console.print(terminal_text(f"Merge failed: {exc}", "red"))
         raise typer.Exit(1)
 
     _report_complete(output_path)
@@ -349,15 +375,14 @@ def _merge_low_memory(
     trust_remote_code: bool,
 ) -> None:
     try:
-        from transformers import AutoTokenizer
-
-        from soup_cli.utils.lowmem_merge import (
+        from soup_cli.utils.lowmem_merge import (  # noqa: I001
             LowMemoryMergeError,
             hub_snapshot_revision,
             hub_support_patterns,
             hub_weight_patterns,
             merge_low_memory,
         )
+        from transformers import AutoTokenizer
         from soup_cli.utils.trust_remote import (
             model_requires_trust_remote_code,
             resolve_trust_remote_code,
@@ -383,7 +408,7 @@ def _merge_low_memory(
         else:
             from soup_cli.utils.hubs import snapshot_download
 
-            console.print(f"[dim]Fetching base weights: {for_terminal(base)}...[/]")
+            console.print(terminal_text(f"Fetching base weights: {base}...", "dim"))
             # #2856: the index and support files first, then the weights the local
             # rule reads from them, both from one commit.
             support = hub_support_patterns(trc)
@@ -418,22 +443,22 @@ def _merge_low_memory(
             adapter_path,
             output_path,
             dtype,
-            progress=lambda message: console.print(f"[dim]{for_terminal(message)}[/]"),
+            progress=lambda message: console.print(terminal_text(message, "dim")),
             finalize=save_tokenizer,
             trust_remote_code=trc,
         )
     except LowMemoryMergeError as exc:
-        console.print(
-            f"[red]Low-memory merge not possible: {for_terminal(exc)}[/]\n"
-            "Run again without [bold]--low-memory[/]."
-        )
+        console.print(Text.assemble(
+            terminal_text(f"Low-memory merge not possible: {exc}", "red"),
+            "\nRun again without ", ("--low-memory", "bold"), ".",
+        ))
         raise typer.Exit(1)
     except ImportError as exc:
-        console.print(f"[red]Missing dependency: {exc}[/]")
+        console.print(terminal_text(f"Missing dependency: {exc}", "red"))
         console.print("Run: [bold]pip install torch transformers safetensors[/]")
         raise typer.Exit(1)
     except Exception as exc:
-        console.print(f"[red]Merge failed: {for_terminal(exc)}[/]")
+        console.print(terminal_text(f"Merge failed: {exc}", "red"))
         raise typer.Exit(1)
 
 
@@ -443,12 +468,14 @@ def _report_complete(output_path: Path) -> None:
 
     console.print(
         Panel(
-            f"Output: [bold]{output_path}[/]\n"
-            f"Size:   [bold]{size_str}[/]\n\n"
-            f"Next steps:\n"
-            f"  [bold]soup chat --model {output_path}[/]\n"
-            f"  [bold]soup push --model {output_path} --repo user/model[/]\n"
-            f"  [bold]soup export --model {output_path} --format gguf[/]",
+            Text.assemble(
+                "Output: ", terminal_text(output_path, "bold"),
+                "\nSize:   ", (size_str, "bold"),
+                "\n\nNext steps:\n  ",
+                terminal_text(f"soup chat --model {output_path}", "bold"),
+                "\n  ", terminal_text(f"soup push --model {output_path} --repo user/model", "bold"),
+                "\n  ", terminal_text(f"soup export --model {output_path} --format gguf", "bold"),
+            ),
             title="[bold green]Merge Complete![/]",
         )
     )
@@ -459,7 +486,12 @@ def _detect_base_model(adapter_config_path: Path) -> Optional[str]:
     try:
         with open(adapter_config_path, encoding="utf-8") as f:
             config = json.load(f)
-        return config.get("base_model_name_or_path")
+        from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+        base = config.get("base_model_name_or_path")
+        if isinstance(base, str):
+            refuse_reward_artifact(base)
+        return base
     except (json.JSONDecodeError, OSError):
         return None
 

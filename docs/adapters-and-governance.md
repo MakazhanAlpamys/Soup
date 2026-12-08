@@ -214,6 +214,8 @@ soup loop init registry://abc12 --eval evals/tasks.jsonl --baseline registry://p
 soup loop init registry://abc12 --eval evals/tasks.jsonl --baseline registry://prod \
     --pre-wired --feedback-log ./app-data/feedback.jsonl --train-method kto
 
+# Init creates .soup-loops/adapters (owner-only) for the trained adapters, so the
+# serve command below starts without making the directory by hand.
 # When an sft loop has a feedback log (the file exists), training starts at --min-new-edits
 # (default 8) NEW edits or --min-new-rated (default 30) NEW rated answers, whichever comes
 # first; --min-new-pairs does not apply to it. A new edit is a real edit whose feedback is
@@ -263,11 +265,16 @@ soup loop init registry://abc12 --eval evals/tasks.jsonl --baseline registry://p
 #                         The parameter count is read without loading weights: the
 #                         safetensors headers of a local model directory (a symlink is
 #                         refused), else the Hub's header-only metadata for a repo id (not
-#                         asked when HF_HUB_OFFLINE is set). An unknown count, no CUDA device,
-#                         no torch, or a probe that fails or times out also gives 4bit. The
-#                         iteration's notes say which, for example "sft quantization auto:
+#                         asked when HF_HUB_OFFLINE is set), else what the Hugging Face cache
+#                         holds of the repo: its cached safetensors headers, else its cached
+#                         config.json (an estimate). So offline, a cached base is still
+#                         measured; a size in the repo name is not a count. An unknown count,
+#                         no CUDA device, no torch, or a probe that fails or times out also
+#                         gives 4bit. The iteration's notes and the train line of
+#                         progress.jsonl say which, for example "sft quantization auto:
 #                         none (need 3.0 GB, free 7.1 GB)" or "sft quantization auto: 4bit
-#                         (parameter count unknown)".
+#                         (parameter count unknown: the Hub is offline and the cache has no
+#                         config.json or weights to count)".
 # The recipe also writes data.max_length from the rows it just built, so that soup train's
 # hardware-fit gate prices the run that will happen and not 2048 tokens per row: the longest row
 # of the dataset in tokens of the BASE model's tokenizer (the chat template applied for sft), plus
@@ -383,7 +390,8 @@ soup loop init registry://abc12 --eval evals/tasks.jsonl --baseline registry://p
 soup loop init registry://abc12 --eval evals/tasks.jsonl --baseline registry://prod \
     --pre-wired --verify ship
 
-# Unpack a recorded iteration's Soup Can for what-if analysis (v0.71.4)
+# Unpack a recorded iteration's Soup Can for what-if analysis (v0.71.4). The iteration ID is
+# required: --extract without one exits 2 and creates nothing (plain `soup loop replay` lists IDs).
 soup loop replay iter-20260515T120000-abcdef01 --extract ./iter-dump
 
 # Background subprocess (no shell). It writes .soup/loop.pid, next to loop.yaml, as JSON:
@@ -393,7 +401,9 @@ soup loop replay iter-20260515T120000-abcdef01 --extract ./iter-dump
 # .soup/loop.log.1 (an older one is replaced): when --detach starts, and by the running
 # daemon itself at each watch cycle, without stopping. A foreground watch rotates
 # nothing. The PID file is created exclusively before the daemon is spawned, so two --detach started at once cannot both win. While the PID file names a live process a second --detach is
-# refused (exit 2, naming the pid and the file); a stale file, whose process is gone or
+# refused (exit 2, naming the pid and the file), and so is a foreground `soup loop watch`
+# (it only reads the file and never writes it, so two foreground watches in two terminals are
+# not guarded against each other); a stale file, whose process is gone or
 # that does not parse, is replaced with a notice. A recycled pid reads as alive, so if
 # the pid in the file is not a loop daemon, delete the file. The child removes the file
 # when it exits normally, but only if the file still holds its own pid; a killed child
@@ -401,9 +411,11 @@ soup loop replay iter-20260515T120000-abcdef01 --extract ./iter-dump
 # (POSIX) or process group without a console (Windows), with stdin on the null device, so
 # closing the terminal or Ctrl+C there does not reach it. There is no `stop` command yet.
 # A loop.yaml that is gone or invalid stops the daemon with a reason in its log and exit 1; a
-# permission denial or a locked file is retried next cycle. The commands that write loop.yaml
-# (pause, resume, set, canary, rollback) print one line when it is locked (exit 1) or the value
-# is invalid (exit 2). The train and ship children write their output to
+# permission denial or a locked file is retried next cycle. The status, pause, resume, set,
+# canary, and rollback commands print one diagnostic and exit 1 if a loop.yaml read or update
+# error such as permission denial persists after any I/O retries. A writer lock timeout still
+# exits 1; a missing state file or invalid state or setting still exits 2. The train and ship
+# children write their output to
 # .soup-loops/adapters/<run>.train.log and .soup-loops/verdicts/<run>.ship.log (iteration.json:
 # train_log, verify_log); only the last lines go into a failure note. On Windows every child
 # the loop starts (train, ship, and the short probes for free VRAM and for the tokenizer) gets
@@ -411,12 +423,49 @@ soup loop replay iter-20260515T120000-abcdef01 --extract ./iter-dump
 # own died with exit 3221225786 (0xC000013A, STATUS_CONTROL_C_EXIT) and no message. A child that
 # ends by a signal or an NTSTATUS is named in last_failure (for example "train failed (exit code
 # 3221225786 (STATUS_CONTROL_C_EXIT 0xC000013A: ...)"); POSIX is unchanged.
+# A top-level key that loop.yaml does not support is invalid too: `soup loop status` names the
+# key and, when possible, the closest supported field, and leaves the file untouched. Every
+# `soup loop` command that reads this state exits 2; a running `soup loop watch` stops, and
+# `soup serve` disables canary traffic and logs a warning. Remove or correct the key before
+# resuming the loop; the canary route stays off until then.
 # A training run that failed is not started again on every poll: the same inputs (the dataset,
 # the method, the base model and the recipe) wait 5 minutes after the first failure, 30 minutes
 # after the second, and after the third the loop holds. A held loop trains again when the inputs
 # change (new feedback makes a new dataset) or when `soup loop resume` clears the hold. The notes
 # of a waiting cycle start train_backoff: or train_held:, and `soup loop status` shows a
-# train_retry row.
+# train_retry row. A dataset over 256 MiB is fingerprinted from its size and its first
+# and last chunks, and an unreadable one from its path, so their failures are held too;
+# over the cap a change keeping the size and both ends is not seen, and such a hold ends
+# only with `soup loop resume`.
+# A refused deploy keeps its trained candidate and waits 5 minutes before its second attempt,
+# then 30 minutes before its third. After a third refusal, it holds the candidate until
+# `soup loop resume`; for a SHIP candidate, the data cursor advances on success or that terminal
+# hold, not while the deploy is waiting.
+# `soup loop status` shows a `pending_deploy` row for the waiting, due or held state, and the
+# cycle notes start with deploy_backoff: or deploy_held: while applicable.
+# If `SOUP_LOOP_SERVE_ENDPOINT` is missing when a saved deploy retry is due, the candidate,
+# cursor and retry count are kept. The status shows why the last poll waited. When the endpoint
+# is available again, the loop retries that same candidate.
+# A stage that RAISES (the cost, harvest, train or gate stage: a locked thumbs database, a
+# directory that went away) does not stop the daemon. The cycle is recorded as failed with the
+# stage's name and the exception's type in last_failure and the iteration, the traceback goes to
+# .soup/loop.log, and non-deploy failures share one loop-wide streak: 5 minutes after the first,
+# 30 minutes after the second, then held after the third if the streak includes a raised non-deploy
+# stage, including a raised train stage, even when stages alternate. Returned training failures
+# also count in that streak, but a streak made only of those does not hold the loop: `failed_train`
+# still owns its dataset-specific retry and hold, so a changed dataset can run without
+# `soup loop resume`. This
+# retry record does not replace the dataset-specific training retry; waiting notes start
+# `stage_backoff:` or `stage_held:`. A deploy that raises is retried like a refused deploy (three
+# attempts). Ctrl+C and SystemExit still stop the daemon. The streak counts consecutive cycles
+# ending in a raised non-deploy stage or failed training. Any cycle with no failure clears it,
+# including an idle poll and a non-OK gate. A cycle skipped by a retry hold preserves it. Pending
+# deploy retries do not add a failure and clear the streak if nothing else failed; deploy failures
+# use their own record. `soup loop status` shows it in `stage_retry`; `soup loop resume` clears both
+# `stage_retry` and `train_retry`.
+# Every Python child of the loop (the detached daemon, train, ship and the probes) starts with -P,
+# so a file in the project directory named like a library is not imported by it, and the loop's
+# JSONL logs are created owner-only (0600) on POSIX; on Windows the folder's permissions apply.
 soup loop watch --detach
 
 # A poll that finds nothing to train (not enough new feedback, a wait, a hold) writes no
@@ -440,7 +489,10 @@ soup loop status
 # answers the next cycle decides: OK promotes it (unkeyed traffic is switched to
 # it and it becomes the router's stable side), MAJOR withdraws it and production
 # never changed. A promotion is written in this order: the server switch (if the
-# server refuses, nothing is recorded as promoted), then .soup/loop.yaml (atomic, under
+# server refuses, nothing is recorded as promoted and the cycle ends there: nothing is
+# harvested or trained on top of the refused canary, no counter moves, no data cursor
+# advances, `soup loop status` shows the refusal as `last_failure` and the next poll asks
+# the server again), then .soup/loop.yaml (atomic, under
 # the lock, at the moment of the promotion, not when the cycle ends: the cycle goes on
 # into the next harvest, train and ship), then versions.jsonl and the iteration's
 # closing line. loop.yaml decides which version is production. A watch that was
@@ -467,7 +519,9 @@ SOUP_LOOP_SERVE_ENDPOINT=http://127.0.0.1:8000 SOUP_TOOL_AUTH_TOKEN="$TOKEN" sou
 # Start serve with the candidate loaded, then promote it at 5% traffic. The command refuses an
 # adapter whose last verdict was DON'T SHIP (the latest line of the iteration that trained it in
 # iterations.jsonl, or a verdict file .soup-loops/verdicts/<adapter>.json) and exits 2 naming the
-# adapter; --allow-dont-ship canaries it anyway, and the override is recorded in loop.yaml
+# adapter. The check also recognises paths to a direct checkpoint directory and spelling variants
+# of the adapter name on a case-insensitive filesystem.
+# --allow-dont-ship canaries it anyway, and the override is recorded in loop.yaml
 # (canary_override), in the canary start line of progress.jsonl and, if the canary is promoted,
 # in the promotion's note and its line in versions.jsonl. An adapter the loop has no verdict for
 # (trained by hand, verified by a hand-run soup ship with another file name) is not checked.
@@ -475,7 +529,9 @@ soup serve --model ./base --adapters candidate=./candidate
 soup loop canary candidate --traffic 5% --autoroll-on-regress
 
 # Pause/resume the daemon between iterations (atomic state flip). resume also clears a
-# failed-train hold (the train_retry row of status), paused or not.
+# failed-train hold (`train_retry`), a raised-stage hold (`stage_retry`), and a deploy hold
+# (`pending_deploy`); it resets saved-candidate deploy attempts and reports `deploy hold cleared`,
+# paused or not.
 soup loop pause
 soup loop resume
 
@@ -551,7 +607,7 @@ quality verdict is `MAJOR` when the canary's negative share exceeds stable's by 
 five percentage points AND a one-sided pooled two-proportion z-test (z > 1.645, about 5%
 false alarms against a canary that is not worse) says the gap is not chance, else `OK`:
 `OK` at the minimum means no significant regression was found, not that the canary is
-proven equal, and a gap of five points on a few dozen ratings is often chance. Once `--canary-max-wait` is over, `--canary-on-timeout` decides whatever the count (without a feedback log too): `errors-only` lets the request errors alone decide, with however many answers there are, and says `promoted on timeout` with the counts (a canary with no answers at all is withdrawn as `timeout_no_answers` unless `errors-only` was given explicitly); `rollback` withdraws the canary. At most 3 rated answers of one `conversation_id` count per side (the id is chosen by the client, so one conversation cannot supply the sample), and a request that fails input validation (a 4xx) is not counted as a canary failure, only a server-side generation error is. **Known limit:** a client that can chat can still influence the canary within those caps: with many conversation ids it can route requests to either side and rate them, so on an endpoint exposed to untrusted clients the canary is not adversary-proof. With fewer
+proven equal, and a gap of five points on a few dozen ratings is often chance. **Feedback text is training data:** the edits that reach the loop through `soup serve --feedback-log` are trained on as they are and are what the loop-v2 gate checks the candidate against; whoever can post to `POST /v1/feedback` steers the next model, which on a loopback server without `--tool-auth-token` is every local user and process. On a shared machine start `soup serve` with `--tool-auth-token`, and see [Serving and export](serving-and-export.md#response-ids-and-feedback) for what the loop does and does not check before it trains on feedback. Once `--canary-max-wait` is over, `--canary-on-timeout` decides whatever the count (without a feedback log too): `errors-only` lets the request errors alone decide, with however many answers there are, and says `promoted on timeout` with the counts (a canary with no answers at all is withdrawn as `timeout_no_answers` unless `errors-only` was given explicitly); `rollback` withdraws the canary. At most 3 rated answers of one `conversation_id` count per side (the id is chosen by the client, so one conversation cannot supply the sample), and a request that fails input validation (a 4xx) is not counted as a canary failure, only a server-side generation error is. **Known limit:** a client that can chat can still influence the canary within those caps: with many conversation ids it can route requests to either side and rate them, so on an endpoint exposed to untrusted clients the canary is not adversary-proof. With fewer
 ratings on either side it is `UNKNOWN` (without stable ratings there is nothing to hold the
 canary against). The two verdicts
 combine strictly: `MAJOR` if either is `MAJOR` (with `--autoroll-on-regress` the canary is
@@ -570,7 +626,8 @@ and `--canary-on-timeout` (default `errors-only`) decides:
 - `errors-only`: the request-error verdict decides alone. A canary whose requests succeeded
   is promoted, and the iteration notes say so: `promoted on errors only - quality
   unverified: 7/30 canary rated in 24h`. One whose requests failed is withdrawn as ever,
-  and one with too few answers for the error verdict keeps waiting. **A canary that got no
+  and one with too few answers for the error verdict is decided on request errors all the
+  same: a single answer is enough, with or without ratings. **A canary that got no
   answers at all** (serve restarted without it, a wrong rollout id, too little traffic for the
   share) is not promoted on a timeout: it is withdrawn, the reason is `timeout_no_answers`, and
   the notes say `withdrawn on timeout: 0 canary answers`. Only `--canary-on-timeout errors-only`
@@ -578,6 +635,12 @@ and `--canary-on-timeout` (default `errors-only`) decides:
 - `rollback`: the canary is withdrawn and production is untouched, even without
   `--autoroll-on-regress`. The notes name the timeout and `--canary-on-timeout rollback`.
 - `wait`: no time limit; the quality verdict stays `UNKNOWN`.
+
+Today the default `errors-only` therefore promotes a canary that answered at least one
+request and shows no major regression in request errors against the stable adapter when
+`--canary-max-wait` runs out before 30 ratings per side have come in, even with no ratings
+at all. The default is planned to become `rollback` in v0.79.0 (#3083); `errors-only` and
+`wait` stay selectable.
 
 Both settings are in `loop.yaml` and `soup loop status`. The time counts from the rollout
 start (`canary_started_ts`); a rollout without one is never timed out. The iteration
@@ -614,6 +677,29 @@ A canary that kills the serving process never reaches outcome recording: recordi
 happens only after generation returns or raises. Such crashes remain invisible to
 the canary verdict unless external restart monitoring detects them.
 
+
+### Retaining loop artifacts
+
+`.soup-loops/` contains generated runs and append-only logs. Use `soup loop prune` to inspect a
+retention plan; it is a dry run unless `--yes` is supplied. The defaults retain the 20 newest
+iterations and run artifacts, the artifacts needed by the active production/canary state and
+the latest 20 version transitions, and the newest 10,000 lines in each loop log. The version
+log always retains at least those 20 transitions, even when `--keep-log-lines` is lower, so a
+later prune can still preserve the same rollback lineage. Other logs follow `--keep-log-lines`.
+Pair datasets
+are kept when a retained iteration-log entry refers to them; rows for retained iterations
+survive log trimming. Unknown pair, verdict, and adapter filenames are listed and left alone.
+Source traces and feedback are never pruned. Before applying, stop foreground watches yourself;
+the command detects only a detached daemon. Log trimming is best effort and skips a log whose
+size or modification time changed after it was read. Exit status is 0 on success, 1 when one or
+more planned entries fail, and 2 when pruning is refused before deletion. The daemon check is
+the main guard against concurrent writes.
+
+```bash
+soup loop prune
+soup loop prune --keep-runs 40 --keep-log-lines 20000
+soup loop prune --yes
+```
 
 ## Knowledge Editing (`soup edit set`, ROME / MEMIT / AlphaEdit)
 
@@ -806,12 +892,34 @@ soup adapters branches
 | `dare` | Random drop with `density` + rescale `1/density`, then average | Sparse-merge; reduces parameter interference (Yu et al. 2024) |
 | `svd` | Linear-merge → low-rank reconstruction via SVD (`--rank`) | Constrain effective rank of the merged delta |
 
-The inputs must have the same LoRA rank on every module they share. A merge of adapters whose rank differs on any shared module (all of them, or one set through `rank_pattern`), or of adapters that share no tensor at all, is refused with exit 2 before anything is written; the message names the module and each input's rank there. `--strategy svd --rank N` truncates the merged result and does not reconcile input ranks. For mixed ranks use `soup adapters arithmetic ... --rank N`, which merges them exactly by concatenation.
+The inputs must have the same LoRA rank on every module they share. A merge of adapters whose rank differs on any shared module (all of them, or one set through `rank_pattern`), or of adapters that share no tensor at all, is refused with exit 2 before anything is written; the message names the module and each input's rank there. `--strategy svd --rank N` replaces each LoRA module's merged delta `B·A` by its best rank-N approximation, written back as `lora_A` / `lora_B` (or `lora_embedding_A` / `lora_embedding_B`) zero-padded to the input rank, so `r` and `lora_alpha` do not change; tensors that are not LoRA factors, such as a `modules_to_save` head, a `lora_B.bias` or a DoRA magnitude vector, are written as the linear merge gives them, and N at or above the LoRA rank leaves the linear merge as it is. It does not reconcile input ranks. For mixed ranks use `soup adapters arithmetic ... --rank N`, which merges them exactly by concatenation.
 
-**How `--weights` is applied.** Weights are normalised to sum to 1 (`7,3` is `0.7,0.3`; the default is equal weights). A LoRA's delta is `ΔW = B·A`, so `linear`, `dare` and `svd` scale each input's `lora_A` and `lora_B` (and `lora_embedding_A` / `lora_embedding_B`) by `√cᵢ`: each input's own term is `cᵢ` times its delta, so `--weights 0.7,0.3` keeps 0.7 and 0.3 of the two deltas and equal weights keep half of each of two inputs. Other tensors, such as a DoRA magnitude vector or the `lora_B.bias` that PEFT saves with `lora_bias=True`, take `cᵢ`. This is the rule of the same-rank path of `soup adapters arithmetic`, and like it a factor-wise merge also adds cross terms `√(cᵢcⱼ)·Bᵢ·Aⱼ` between inputs; for the exact weighted sum of the deltas use `soup adapters arithmetic ... --rank N`, which concatenates the factors. `dare` applies its `1/density` rescale on top, and `ties` is not weighted this way: its disjoint average divides by the weights that agree. Before v0.78.0 both factors took `cᵢ`, so an input's own term was `cᵢ²` times its delta (0.49 and 0.09 for `0.7,0.3`; a quarter of each for an equal-weight pair).
+**How `--weights` is applied.** Weights are normalised to sum to 1 (`7,3` is `0.7,0.3`;
+the default is equal weights). A LoRA's delta is `ΔW = B·A`, so `linear`, `dare` and `svd`
+scale each input's factors by `√cᵢ`: `--weights 0.7,0.3` keeps 0.7 and 0.3 of the two
+inputs' own deltas. Factors include `lora_A.weight`, `lora_B.weight`, `lora_embedding_A`
+and `lora_embedding_B`, and their named forms `lora_A.<name>.weight`,
+`lora_B.<name>.weight`, `lora_embedding_A.<name>` and `lora_embedding_B.<name>`.
+`<name>` is exactly one non-empty dot-separated segment. If it is also a factor
+marker, the named spelling takes precedence: `lora_B.lora_A.weight` is B for the
+adapter named `lora_A`. Other tensors, such as a DoRA magnitude vector,
+`lora_B.bias` or `lora_B.<name>.bias`, take `cᵢ` directly.
+
+The same-rank path of `soup adapters arithmetic` uses the same factor rule. These
+factor-wise merges also add cross terms `√(cᵢcⱼ)·Bᵢ·Aⱼ` between inputs. For the exact
+weighted sum of deltas, use `soup adapters arithmetic ... --rank N` with a large
+enough `N` to avoid truncation: it concatenates the factors, keeping A/B pairs
+separate by adapter name and preserving the original tensor keys. `dare` applies
+its `1/density` rescale on top, and `ties` is not weighted this way: its disjoint
+average divides by the weights that agree.
+
+Before v0.78.0, `adapters merge` applied `cᵢ` to each factor, so each input's own
+delta was scaled by `cᵢ²` (0.49 and 0.09 for `0.7,0.3`). v0.78.0 fixed unnamed
+factors but still applied `cᵢ` to named factors. Re-merge affected artifacts.
 
 **Defaults & safety:**
 
+- The merged adapter keeps the first input's `adapter_config.json`. Every other input's `lora_B` and `lora_embedding_B` (and the `lora_B` bias of an adapter saved with `lora_bias=True`) is rescaled to that adapter's LoRA scaling first (`lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`, per-module `rank_pattern` / `alpha_pattern` applied), so inputs trained with a different `lora_alpha` keep their strength. This covers every `adapters merge` strategy (`linear`, `ties`, `dare`, `svd`), the candidates `cmaes` scores, and the same-rank path of `adapters arithmetic`. Inputs with the template's scaling are passed through untouched, so such a merge is unchanged. An input whose own scaling is 0 contributes nothing, as it did on its own. A template whose scaling is 0 (`lora_alpha: 0`) decodes every module at 0 whatever the tensors hold, so there is nothing to fold to: the inputs are merged as they are. DoRA's `lora_magnitude_vector` is not multiplied by the scaling and goes through the strategy unchanged.
 - Output paths are containment-checked under cwd and reject pre-placed symlinks (TOCTOU defence).
 - Safetensors writes are atomic via `tempfile.mkstemp` + `os.replace` — a crash mid-write never leaves a partial adapter at the target path.
 - `.bin` (PyTorch pickle) adapter format is rejected with an explicit "re-save as safetensors" message.
@@ -823,6 +931,12 @@ The inputs must have the same LoRA rank on every module they share. A merge of a
 **v0.71.4:** the merge verdict is now LIVE — `soup adapters merge … --canary suite.json` lifts the `MergeReport.verdict` `UNKNOWN` stub. A pre-scored `{"baseline_scores","candidate_scores"}` suite classifies the blend OK / MINOR / MAJOR with no model load; a `{"tasks":[...]}` suite uses an injectable scorer. `--strict-verdict` exits 2 on MAJOR. The backdoor-scan and license-conflict gates now run for **every** strategy, including `cmaes`. `soup adapters branch <name> --from-registry <id>` / `--attach-to-registry <id>` link training-env snapshots into the Registry lineage DAG (shown as a `branches` node in `soup history`).
 
 **v0.71.34 — task-vector arithmetic.** `soup adapters arithmetic "<expr>"` applies task arithmetic (arXiv:2212.04089) to LoRA deltas: **add** (blend two skills), **scale** (`2*coder`), and — the differentiator — **negate** (`- toxic` removes a behaviour). Names in the expression map to adapter dirs via repeatable `--adapter name=path`. The math is done at the effective-delta level: a LoRA contributes `ΔW = B·A`, so the coefficient is applied so that `ΔW` scales **linearly** (subtracting an adapter actually negates its delta — a naïve element-wise sum would scale by `c²`, making negation a no-op). Adapters must share the base model (`--allow-cross-base` to override). Mixed-rank inputs, and any run with `--rank N`, take the exact concatenation path (#305); same-rank inputs keep the element-wise path. Each input passes the v0.71.2 backdoor-scan gate (`--allow-unscanned` to skip). Output is a single loadable adapter; exit 0 = ok, 1 = refusal.
+
+The concat path folds each input's scalar decode-time scaling into its factors:
+`lora_alpha / r` for ordinary LoRA, or `lora_alpha / sqrt(r)` for rsLoRA. Ordinary and
+rsLoRA inputs can be mixed. The exported concat adapter uses unit scaling
+(`r == lora_alpha`, `use_rslora: false`) and clears inherited per-module rank/alpha
+overrides, so the template adapter cannot scale the result a second time.
 
 
 ## Soup Cans (Shareable Recipes)
@@ -856,7 +970,7 @@ soup can publish ./llama31-chat.can --hf-hub me/llama31-chat-recipe
 
 **Credentials** — `soup can pack` and `soup can fork` replace credentials in the config and the description with `<redacted>` before the can is written (the same rules as crash bundles: URL userinfo and sensitive query parameters, token shapes, values under credential-named keys) and print the key paths that were changed, never the values. A can packed from a config that carried one therefore holds `<redacted>` in its place, so `soup can run` refuses a can with a `<redacted>` value (supply the value in the can's `config.yaml` and run `soup train` on it). The name, tags and author of the can are redacted too, and `soup can publish` warns about key paths that still look like credentials without changing the file. Redaction is pattern-based and best-effort: read a can before sharing it.
 
-**Security** — tar extraction uses `filter="data"` on Python 3.12+ with symlink/hardlink rejection fallback for older runtimes. Size cap: 100 MB. `DataRef.url` must be HTTPS. Fork overrides reject dunder keys (`__class__`, `__init__`) and null bytes. Manifest format version supports `1` and `2` (additive bump in v0.33.0 added `deploy_targets`). `soup can run` requires `--yes` (mandatory consent — auto-downloads data + auto-trains). `soup can publish` validates `repo_id` and resolves the HF token via env / cache files; commit messages are first-line + 200-char capped.
+**Security** — tar extraction uses `filter="data"` on Python 3.12+ with symlink/hardlink rejection fallback for older runtimes. Size cap: 100 MB. `DataRef.url` must be HTTPS. Fork overrides reject dunder keys (`__class__`, `__init__`) and null bytes. Manifest format version supports `1` and `2` (additive bump in v0.33.0 added `deploy_targets`). `soup can run` requires `--yes` (mandatory consent — auto-downloads data + auto-trains). Without `--yes` its confirmation panel lists the can's `output` and every `data.train` entry; a local `data.train` path outside the working directory gets a warning line. `soup can run` refuses a can whose trainer output directory (the configured `output`, with `experiment_name` appended by trainers that use it and a leading `~` read as the home directory) resolves outside the working directory (an absolute path elsewhere, `..`, a symlink that leads out, another drive, a network share or a device) and exits 1: start it from a directory that contains both the can and the output path, or take `config.yaml` out of the can, set `output` to a path under your working directory and run `soup train` on it. Every command that reads a can also refuses an archive that holds one name twice (in any spelling), a link, a device, a member below a file or more than 10,000 members, and names the members (exit 1; exit 2 for `soup loop replay --extract`); `soup can pack` and `soup can fork` never write one. `soup can publish` validates `repo_id` and resolves the HF token via env / cache files; commit messages are first-line + 200-char capped.
 
 
 
@@ -1227,8 +1341,10 @@ Outputs human diagnostics ending in a single verdict line: `alive` (exit code 0)
 Trust-on-first-use SQLite cache: records `(repo_id, author, created_at)`
 the first time Soup sees a HuggingFace repo. Subsequent loads compare
 the current Hub fingerprint to the recorded pin — refuses author change
-or backward `created_at` jump unless the operator passes
-`--allow-namespace-shift <new-author>` (case-insensitive author match;
+or backward `created_at` jump unless the caller passes the
+`allow_namespace_shift` argument, the `<new-author>` string, to the download path
+(`utils/namespace_pin.py` validates it; it is a Python keyword argument, not a CLI
+option) (case-insensitive author match;
 bool rejected so callers can't smuggle a free-for-all bypass). Threat
 model: an attacker watches a popular repo, waits for the original owner
 to delete or expire it, then re-creates the same `owner/name` with

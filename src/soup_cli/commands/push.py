@@ -84,9 +84,23 @@ def push(
     ),
 ):
     """Push a trained model to HuggingFace Hub (or alternate hub)."""
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    try:
+        for reward_path in (model,):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     # v0.53.10 #152 — validate hub at the CLI boundary; only HF is the
     # default. Non-HF hubs upload via :func:`utils.hubs.upload_repo` after
     # the standard model-dir validation completes.
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+
+    refuse_embedding_cli(model)
+
     from soup_cli.utils.hubs import validate_hub_name
 
     try:
@@ -116,6 +130,7 @@ def push(
         )
         raise typer.Exit(1)
 
+    from soup_cli.utils.hf import hf_login_command
     from soup_cli.utils.typer_compat import ParameterSource
 
     # --token also reads HF_TOKEN via envvar; only a value typed on the
@@ -126,7 +141,7 @@ def push(
     if hub_canonical == "hf" and token_typed:
         console.print(
             "[yellow]Warning: --token is deprecated. Use HF_TOKEN env var or "
-            "run 'huggingface-cli login'.[/]"
+            f"run '{hf_login_command()}'.[/]"
         )
 
     # Sanitise commit message: strip to first line, cap length so a crafted
@@ -144,13 +159,27 @@ def push(
         raise typer.Exit(1)
 
     # --- Resolve HF token (env > cached login, see utils.hf.resolve_token) ---
-    from soup_cli.utils.hf import resolve_endpoint, resolve_token, validate_repo_id
+    from soup_cli.utils.hf import (
+        resolve_endpoint,
+        resolve_token,
+        validate_collection_slug,
+        validate_repo_id,
+    )
 
     try:
         validate_repo_id(repo)
     except ValueError as exc:
         console.print(f"[red]Invalid --repo:[/] {for_terminal(exc)}", emoji=False)
         raise typer.Exit(1) from exc
+
+    # --collection is HF-only; refuse a bad slug before the repo is created and
+    # the model uploaded (#2824). Non-HF hubs keep ignoring it.
+    if hub_canonical == "hf" and collection:
+        try:
+            validate_collection_slug(collection)
+        except ValueError as exc:
+            console.print(f"[red]Invalid --collection slug:[/] {for_terminal(exc)}", emoji=False)
+            raise typer.Exit(1) from exc
 
     hub_token: Optional[str] = None
     hf_token: Optional[str] = None
@@ -176,7 +205,7 @@ def push(
                 "[red]No HuggingFace token found.[/]\n"
                 "Provide one via:\n"
                 "  HF_TOKEN=... env variable\n"
-                "  huggingface-cli login"
+                f"  {hf_login_command()}"
             )
             raise typer.Exit(1)
 
@@ -271,11 +300,15 @@ def push(
         # Create repo if it doesn't exist
         api.create_repo(repo_id=repo, private=private, exist_ok=True)
 
-        # Upload the entire directory
+        # Upload the entire directory, except the frozen-prefix activation cache
+        # a training run may have left in it: scratch data, large, not the model.
+        from soup_cli.utils.frozen_prefix_cache import UPLOAD_IGNORE_PATTERNS
+
         api.upload_folder(
             folder_path=str(model_path),
             repo_id=repo,
             commit_message=commit_message,
+            ignore_patterns=UPLOAD_IGNORE_PATTERNS,
         )
 
         # Model card: --card <ref> overrides with a registry-driven card;
@@ -305,19 +338,10 @@ def push(
 
     # --- Optional: add to Collection ---
     if collection:
-        from soup_cli.utils.hf import (
-            add_to_collection,
-            validate_collection_slug,
-        )
+        from soup_cli.utils.hf import add_to_collection
         from soup_cli.utils.hf import (
             resolve_endpoint as _resolve_endpoint,
         )
-
-        try:
-            validate_collection_slug(collection)
-        except ValueError as exc:
-            console.print(f"[red]Invalid --collection slug:[/] {for_terminal(exc)}", emoji=False)
-            raise typer.Exit(1) from exc
 
         try:
             endpoint = _resolve_endpoint()

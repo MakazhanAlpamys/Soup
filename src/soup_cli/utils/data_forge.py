@@ -385,6 +385,7 @@ def synthesise_forge_rows(
     uncertainty_threshold: float = 0.0,
     max_chunk_chars: int = 1000,
     stats: Optional[ForgeJudgeStats] = None,
+    oversized_docs: Optional[List[str]] = None,
 ) -> List[ForgeRow]:
     """Run the pipeline: chunk → judge → active-prune → ForgeRow rows.
 
@@ -417,6 +418,16 @@ def synthesise_forge_rows(
             break
         text = _read_doc_text(doc_path)
         if not text:
+            continue
+        if len(text) > _MAX_DOC_CHARS:
+            # #3531 — name each dropped document instead of hiding it at DEBUG.
+            _LOG.debug(
+                "skipped %s: document exceeds the %d character limit",
+                doc_path,
+                _MAX_DOC_CHARS,
+            )
+            if oversized_docs is not None:
+                oversized_docs.append(doc_path)
             continue
         try:
             chunks = chunk_document(text, max_chunk_chars=max_chunk_chars)
@@ -596,7 +607,7 @@ def make_judge_provider_fn(
     Args:
         provider: one of ``"ollama"`` / ``"anthropic"`` / ``"vllm"``.
         model: backend model name (e.g. ``llama3.1`` for Ollama,
-            ``claude-3-5-sonnet-latest`` for Anthropic).
+            ``claude-haiku-5-5`` for Anthropic).
         base_url: HTTP base URL (Ollama / vLLM only). Defaults to loopback.
         temperature: sampling temperature.
         timeout_seconds: per-call HTTP timeout.

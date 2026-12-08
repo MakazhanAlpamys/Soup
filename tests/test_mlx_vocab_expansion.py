@@ -8,6 +8,7 @@ and loading, and incompatible consumer refusals.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ from soup_cli.utils.mlx_vocab import (  # noqa: E402
     attach_mlx_vocab_extension,
     load_expanded_vocab_artifact,
     register_mlx_tokens,
+    save_expanded_vocab_artifact,
 )
 
 
@@ -311,7 +313,11 @@ class TestAdditiveParameterSlices:
 
 
 class TestEndToEndMLXSFTVocabExpansion:
-    def test_tied_tiny_llama_training(self, tmp_path):
+    @pytest.mark.parametrize("seed", [42, 73])
+    def test_tied_tiny_llama_training(self, tmp_path, seed):
+        import numpy as np
+        from safetensors.numpy import load_file
+
         base_path = tmp_path / "base"
         out_path = tmp_path / "adapter_out"
         _make_tiny_llama(base_path, tied=True, vocab_size=16)
@@ -333,6 +339,7 @@ class TestEndToEndMLXSFTVocabExpansion:
                 "batch_size": 1,
                 "gradient_accumulation_steps": 1,
                 "lr": 0.05,
+                "seed": seed,
                 "logging_steps": 1,
                 "save_steps": 1,
                 "scheduler": "constant",
@@ -399,12 +406,18 @@ class TestEndToEndMLXSFTVocabExpansion:
         first_intermediate = mx.load(str(intermediate_checkpoints[0]))
         assert "model.embed_tokens.new_weights" in first_intermediate
 
-        # Final adapters.safetensors contains ONLY LoRA keys (cleaned of new_weights)
-        adapter_weights = mx.load(str(out_path / "adapters.safetensors"))
-        for k in adapter_weights:
-            assert "lora" in k
-            assert "new_weights" not in k
-            assert "new_embed_tokens" not in k
+        # Read the two on-disk snapshots independently of MLX's lazy loader.
+        last_checkpoint = intermediate_checkpoints[-1]
+        assert int(last_checkpoint.name.split("_", 1)[0]) == res["total_steps"]
+        checkpoint_weights = load_file(last_checkpoint)
+        adapter_weights = load_file(out_path / "adapters.safetensors")
+        lora_keys = {key for key in checkpoint_weights if ".lora_" in key}
+        assert lora_keys and adapter_weights.keys() == lora_keys
+        for key in sorted(lora_keys):
+            expected = checkpoint_weights[key]
+            assert adapter_weights[key].shape == expected.shape, key
+            assert adapter_weights[key].dtype == expected.dtype, key
+            np.testing.assert_array_equal(adapter_weights[key], expected, err_msg=key)
 
         # 5. added_tokens.safetensors contains new_embed_tokens
         added_weights = mx.load(str(out_path / "added_tokens.safetensors"))
@@ -645,13 +658,187 @@ class TestEndToEndMLXSFTVocabExpansion:
         assert embed_first is embed_second
 
 
+@pytest.mark.parametrize("stage", ["write", "replace"])
+def test_adapter_cleanup_failure_preserves_original_bytes(tmp_path, monkeypatch, stage):
+    adapter_file = tmp_path / "adapters.safetensors"
+    lora_key = "model.layers.0.self_attn.q_proj.lora_a"
+    added_rows = mx.array([[3.0, 4.0]])
+    mx.save_safetensors(str(adapter_file), {
+        lora_key: mx.array([[1.0, 2.0]]),
+        "model.embed_tokens.new_weights": added_rows,
+    })
+    original_bytes = adapter_file.read_bytes()
+
+    if stage == "write":
+        real_save = mx.save_safetensors
+
+        def fail_write(path, tensors):
+            if lora_key in tensors:
+                Path(path).write_bytes(b"partial safetensors data")
+                raise OSError("injected write failure")
+            real_save(path, tensors)
+
+        monkeypatch.setattr(mx, "save_safetensors", fail_write)
+    else:
+        real_replace = os.replace
+
+        def fail_replace(source, target):
+            if Path(target) == adapter_file:
+                assert Path(source).is_file()
+                raise OSError("injected replace failure")
+            real_replace(source, target)
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(RuntimeError, match=f"injected {stage} failure"):
+        save_expanded_vocab_artifact(
+            tmp_path, model=None, tokenizer=SimpleNamespace(), base_vocab_size=16,
+            is_tied=True, added_tokens=["<new>"],
+            extended_embed=SimpleNamespace(new_weights=added_rows),
+        )
+
+    assert adapter_file.read_bytes() == original_bytes
+    assert {path.name for path in tmp_path.iterdir()} == {
+        adapter_file.name, "added_tokens.safetensors", "added_tokens_info.json",
+    }
+
+
+@pytest.fixture(params=[(True, 42), (True, 73), (False, 42), (False, 73)],
+                ids=["tied-42", "tied-73", "untied-42", "untied-73"])
+def trained_expansion(tmp_path, request):
+    tied, seed = request.param
+    base = _make_tiny_llama(tmp_path / "base", tied=tied)
+    adapter = tmp_path / "adapter"
+    cfg = SoupConfig(
+        base=str(base), backend="mlx", output=str(adapter),
+        data={"train": "unused.jsonl", "train_on_responses_only": False, "max_length": 64,
+              "add_new_tokens": ["<new_word>"], "new_special_tokens": ["<new_special>"]},
+        training={"quantization": "none", "epochs": 1, "batch_size": 1, "seed": seed,
+                  "lr": 0.05, "scheduler": "constant", "logging_steps": 1,
+                  "lora": {"r": 4, "alpha": 8, "dropout": 0}},
+    )
+    trainer = MLXSFTTrainerWrapper(cfg)
+    trainer.setup({"train": [
+        {"text": "word_3 <new_special> word_4 <new_word>"},
+        {"text": "<new_special> word_5 <new_word> word_6"},
+    ]})
+    trainer.train()
+    trainer.model.eval()
+    return base, adapter, trainer, tied
+
+
+def test_trained_expanded_adapter_chat_infer_and_standalone_merge(
+    trained_expansion, tmp_path, monkeypatch,
+):
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from soup_cli.utils.mlx_generation import load_native_model
+    from tests.conftest import strip_ansi
+
+    base, adapter, trainer, tied = trained_expansion
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    prompt = "word_3 <new_special> <new_word>"
+    prompts = tmp_path / "prompts.jsonl"
+    prompts.write_text(json.dumps({"prompt": prompt}) + "\n", encoding="utf-8")
+
+    def invoke(*args, input=None):
+        result = runner.invoke(app, ["--no-audit-log", "--no-telemetry", *args], input=input)
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        return " ".join(strip_ansi(result.output).split())
+
+    chat = invoke("chat", "--backend", "mlx", "--model", str(adapter),
+                  "--max-tokens", "2", "--temperature", "0", input=f"{prompt}\n/quit\n")
+    assert "Assistant:" in chat and "Goodbye!" in chat
+    invoke("infer", "--backend", "mlx", "--model", str(adapter), "--input", str(prompts),
+           "--output", "infer.jsonl", "--max-tokens", "2", "--temperature", "0")
+    original = json.loads(Path("infer.jsonl").read_text(encoding="utf-8"))
+    assert original["prompt"] == prompt and original["tokens_generated"] > 0
+
+    model, tokenizer, config = load_native_model(
+        str(adapter), allow_vocab_expansion=True, return_config=True,
+    )
+    assert config["vocab_size"] == 18
+    assert tokenizer.convert_tokens_to_ids(["<new_special>", "<new_word>"]) == [16, 17]
+    assert "<new_special>" in tokenizer.all_special_tokens
+    assert "<new_word>" not in tokenizer.all_special_tokens
+    rows = mx.load(str(adapter / "added_tokens.safetensors"))
+    assert mx.array_equal(model.model.embed_tokens.weight[16:], rows["new_embed_tokens"]).item()
+    if not tied:
+        assert mx.array_equal(model.lm_head.weight[16:], rows["new_lm_head"]).item()
+    inputs = mx.array([[3, 16, 17, 4]])
+    # Use the published LoRA tensors for the independent reference. The
+    # trainer's additive vocabulary modules keep the separate saved rows.
+    saved_lora = mx.load(str(adapter / "adapters.safetensors"))
+    trainer.model.load_weights(list(saved_lora.items()), strict=False)
+    expected = trainer.model(inputs)
+    assert expected.shape == (1, 4, 18)
+    assert mx.allclose(model(inputs), expected, rtol=1e-5, atol=1e-5).item()
+
+    for dtype in ("float32", "float16", "bfloat16"):
+        invoke("merge", "--backend", "mlx", "--adapter", str(adapter),
+               "--output", dtype, "--dtype", dtype)
+    base.rename(tmp_path / "base-away")
+    adapter.rename(tmp_path / "adapter-away")
+    for dtype, tolerance in (("float32", 1e-5), ("float16", 0.01), ("bfloat16", 0.07)):
+        merged, merged_tokenizer, merged_config = load_native_model(dtype, return_config=True)
+        assert merged_config["vocab_size"] == 18
+        assert merged_config["tie_word_embeddings"] is tied
+        assert merged_tokenizer.encode(prompt) == tokenizer.encode(prompt)
+        assert "<new_special>" in merged_tokenizer.all_special_tokens
+        weights = dict(tree_flatten(merged.parameters()))
+        assert weights["model.embed_tokens.weight"].shape == (18, 32)
+        assert not any("new_weights" in key or "lora_" in key for key in weights)
+        if not tied:
+            assert weights["lm_head.weight"].shape == (18, 32)
+        assert mx.allclose(merged(inputs), expected, rtol=tolerance, atol=tolerance).item()
+    invoke("infer", "--backend", "mlx", "--model", "float32", "--input", str(prompts),
+           "--output", "merged-infer.jsonl", "--max-tokens", "2", "--temperature", "0")
+    assert json.loads(Path("merged-infer.jsonl").read_text(encoding="utf-8")) == original
+
+
+def test_expanded_merge_refuses_invalid_rows_and_tokenizer(
+    trained_expansion, tmp_path, monkeypatch,
+):
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from tests.conftest import strip_ansi
+
+    base, adapter, _, _ = trained_expansion
+    monkeypatch.chdir(tmp_path)
+    added_file = adapter / "added_tokens.safetensors"
+    weights = mx.load(str(added_file))
+    mx.eval(weights)
+
+    def refusal(message):
+        result = CliRunner().invoke(
+            app, ["merge", "--backend", "mlx", "--adapter", str(adapter), "--output", "bad-output"],
+        )
+        assert result.exit_code == 1, (result.output, repr(result.exception))
+        assert message in " ".join(strip_ansi(result.output).split())
+        assert not Path("bad-output").exists()
+
+    mx.save_safetensors(str(added_file), {**weights, "new_embed_tokens": mx.zeros((1, 32))})
+    refusal("new_embed_tokens shape")
+    mx.save_safetensors(str(added_file), {**weights, "new_embed_tokens": mx.full((2, 32), mx.nan)})
+    refusal("Added token tensors must be finite floating point values")
+    mx.save_safetensors(str(added_file), {**weights, "unexpected": mx.zeros((1,))})
+    refusal("Unexpected tensors in added_tokens.safetensors")
+    mx.save_safetensors(str(added_file), weights)
+    for name in ("tokenizer.json", "tokenizer_config.json"):
+        (adapter / name).write_bytes((base / name).read_bytes())
+    refusal("Expanded MLX adapter tokenizer does not preserve the base token IDs")
+
+
 class TestConsumerRefusals:
     def test_generation_read_native_adapter_refuses_expanded_vocab(self, tmp_path):
         from soup_cli.utils.mlx_generation import read_native_adapter
 
         # Case A: has added_tokens.safetensors
         (tmp_path / "added_tokens.safetensors").write_text("stub", encoding="utf-8")
-        with pytest.raises(ValueError, match="Native MLX generation does not currently support"):
+        with pytest.raises(ValueError, match=r"expanded vocabularies \(#3089\)"):
             read_native_adapter(tmp_path)
 
         (tmp_path / "added_tokens.safetensors").unlink()
@@ -660,7 +847,7 @@ class TestConsumerRefusals:
         (tmp_path / "adapter_config.json").write_text(
             json.dumps({"model": "org/base", "vocab_expansion": True}), encoding="utf-8"
         )
-        with pytest.raises(ValueError, match="Native MLX generation does not currently support"):
+        with pytest.raises(ValueError, match=r"expanded vocabularies \(#3089\)"):
             read_native_adapter(tmp_path)
 
     def test_soup_merge_refuses_expanded_vocab(self, tmp_path, monkeypatch):
@@ -684,7 +871,7 @@ class TestConsumerRefusals:
             app, ["merge", "--adapter", str(adapter_dir), "--output", str(out_dir)]
         )
         assert res.exit_code != 0
-        refusal_msg = "soup merge does not support adapters with expanded vocabularies (#1988)"
+        refusal_msg = "soup merge does not support adapters with expanded vocabularies (#3089)"
         assert refusal_msg in res.output
 
         (adapter_dir / "added_tokens.safetensors").unlink()
@@ -702,7 +889,7 @@ class TestConsumerRefusals:
 
         (adapter_dir / "adapter_config.json").unlink()
 
-        # Case C: --backend mlx with added_tokens.safetensors (#1988, #2124)
+        # Case C: --backend mlx with added_tokens.safetensors (#3089, #2124)
         (adapter_dir / "added_tokens.safetensors").write_text("stub", encoding="utf-8")
         (adapter_dir / "adapter_config.json").write_text(
             json.dumps({
@@ -717,11 +904,11 @@ class TestConsumerRefusals:
             ["merge", "--backend", "mlx", "--adapter", str(adapter_dir), "--output", str(out_dir)],
         )
         assert res.exit_code != 0
-        assert "MLX merge failed: Native MLX generation does not currently support" in res.output
+        assert "Expanded MLX adapter requires vocab_expansion: true" in res.output
 
         (adapter_dir / "added_tokens.safetensors").unlink()
 
-        # Case D: --backend mlx with vocab_expansion: true in adapter_config.json (#1988, #2124)
+        # Case D: --backend mlx with vocab_expansion: true in adapter_config.json (#3089, #2124)
         (adapter_dir / "adapter_config.json").write_text(
             json.dumps({
                 "model": "org/base",
@@ -736,7 +923,7 @@ class TestConsumerRefusals:
             ["merge", "--backend", "mlx", "--adapter", str(adapter_dir), "--output", str(out_dir)],
         )
         assert res.exit_code != 0
-        assert "MLX merge failed: Native MLX generation does not currently support" in res.output
+        assert "Expanded MLX adapter requires added_tokens.safetensors" in res.output
 
     def test_padded_embeddings_unaligned_with_tokenizer_refused(self, tmp_path, monkeypatch):
         base_path = tmp_path / "base_padded"

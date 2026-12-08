@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Optional
 
@@ -42,7 +43,9 @@ def _code_state(run: dict) -> str:
     return "dirty" if dirty else "clean"
 
 
-def _filter_runs_by_cwd(runs: list[dict], cwd: str) -> list[dict]:
+def _filter_runs_by_cwd(
+    runs: Iterable[dict], cwd: str, limit: int = -1
+) -> list[dict]:
     """Return only runs whose output_dir is under ``cwd``.
 
     Runs with no ``output_dir`` are dropped. Comparisons use
@@ -59,6 +62,8 @@ def _filter_runs_by_cwd(runs: list[dict], cwd: str) -> list[dict]:
             cand = os.path.realpath(out)
             if os.path.commonpath([cand, cwd_real]) == cwd_real:
                 kept.append(run)
+                if len(kept) == limit:
+                    break
         except (ValueError, OSError):
             # Different drives on Windows / unreadable path — skip.
             continue
@@ -90,9 +95,13 @@ def list_runs(
     from soup_cli.experiment.tracker import ExperimentTracker
 
     tracker = ExperimentTracker()
-    runs = tracker.list_runs(limit=limit)
     if cwd_only:
-        runs = _filter_runs_by_cwd(runs, os.getcwd())
+        cwd = os.getcwd()
+        runs = tracker.list_runs(
+            limit=limit, select_runs=lambda rows: _filter_runs_by_cwd(rows, cwd, limit)
+        )
+    else:
+        runs = tracker.list_runs(limit=limit)
 
     if not runs:
         console.print("[dim]No runs found. Train a model with:[/] [bold]soup train[/]")
@@ -165,9 +174,9 @@ def list_runs(
 @app.command()
 def show(
     run_id: str = typer.Argument(..., help="Run ID (or prefix) to show"),
-    plot: bool = typer.Option(True, "--plot/--no-plot", help="Show loss curve"),
+    plot: bool = typer.Option(True, "--plot/--no-plot", help="Show training curves"),
 ):
-    """Show detailed info about a specific run, including loss curve."""
+    """Show run details and available loss and training score curves."""
     from soup_cli.experiment.tracker import ExperimentTracker, run_lookup_failure
 
     tracker = ExperimentTracker()
@@ -187,6 +196,8 @@ def show(
         status_str = "[green]completed[/]"
     elif status == "failed":
         status_str = "[red]failed[/]"
+    elif status == "stopped":
+        status_str = "[yellow]stopped[/]"
     elif status == "terminated":
         status_str = "[red]terminated[/]"
     elif status == "launching":
@@ -272,11 +283,11 @@ def show(
             )
         console.print(eval_table)
 
-    # Loss curve
     if plot:
         metrics = tracker.get_metrics(run["run_id"])
         if metrics:
             _plot_loss_curve(metrics)
+            _plot_training_score_curves(metrics)
 
 
 @app.command(short_help="Compare two local training runs side by side.")
@@ -791,6 +802,39 @@ def _plot_loss_curve(metrics: list[dict]) -> None:
     )
 
 
+def _plot_training_score_curves(metrics: list[dict]) -> None:
+    """Plot score summaries over their logging windows, ending at each step."""
+    try:
+        import plotext as plt
+    except ImportError:
+        # The loss curve already prints the installation hint.
+        return
+
+    from soup_cli.experiment.reward_columns import finite_reward
+    from soup_cli.utils.plotext_compat import render_line
+
+    train = [
+        row for row in metrics
+        if row.get("kind") == "train" and finite_reward(row.get("reward")) is not None
+    ]
+    for key, label, title in (
+        ("reward", "Mean score", "Training mean score"),
+        ("reward_std", "Recorded spread", "Training recorded spread"),
+    ):
+        steps = []
+        values = []
+        for row in train:
+            value = finite_reward(row.get(key))
+            if value is not None:
+                steps.append(row["step"])
+                values.append(value)
+        if steps:
+            render_line(
+                plt, steps, values, console=console, label=label, title=title,
+                xlabel="Step", ylabel=label,
+            )
+
+
 @app.command(name="curriculum-curve")
 def curriculum_curve(
     run_id: str = typer.Argument(..., help="Run ID (or prefix)."),
@@ -861,21 +905,29 @@ def curriculum_curve(
 
     rows = []
     max_lines = 100_000
-    with open(real, "r", encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, start=1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rows.append(json.loads(line))
-            except json.JSONDecodeError as exc:
-                console.print(
-                    f"[red]history malformed: line {lineno} is not valid JSON[/]"
-                )
-                raise typer.Exit(2) from exc
-            if len(rows) > max_lines:
-                console.print("[red]history exceeds 100k-row cap[/]")
-                raise typer.Exit(2)
+    try:
+        with open(real, "r", encoding="utf-8-sig") as fh:
+            for lineno, line in enumerate(fh, start=1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rows.append(json.loads(line))
+                except json.JSONDecodeError as exc:
+                    console.print(
+                        f"[red]history malformed: line {lineno} is not valid JSON[/]"
+                    )
+                    raise typer.Exit(2) from exc
+                if len(rows) > max_lines:
+                    console.print("[red]history exceeds 100k-row cap[/]")
+                    raise typer.Exit(2)
+    except UnicodeDecodeError as exc:
+        name = strip_control(os.path.basename(candidate))
+        console.print(Text(
+            f"Cannot read curriculum history {name!r} as UTF-8. Save it as UTF-8 and retry.",
+            style="red",
+        ))
+        raise typer.Exit(1) from exc
     if not rows:
         console.print("[yellow](no curriculum history rows)[/]")
         return

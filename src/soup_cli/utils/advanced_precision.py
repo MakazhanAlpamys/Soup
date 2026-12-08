@@ -4,7 +4,7 @@ Three TrainingConfig surfaces ship here:
 
 * ``fp8_attention: bool`` — extend the v0.28.0 FP8 menu to apply FP8 to
   attention (axolotl-parity flag). Requires ``quantization_aware='fp8'``.
-* ``nvfp4: bool`` — Blackwell-only NVFP4 training (unsloth + axolotl). Gated
+* ``nvfp4: bool`` — NVFP4 training, SM 10.0 / 10.3 only (unsloth + axolotl). Gated
   to non-mlx text-modality training.
 * ``unsloth_bnb_4bit: bool`` — promote Unsloth Dynamic 4-bit to a native
   TrainingConfig flag (previously inferable only from ``backend='unsloth'``
@@ -16,13 +16,13 @@ v0.71.21 #141 lifts the two ``apply_*`` stubs to live, BETA hw-gated code:
 * :func:`apply_fp8_attention` converts the attention-projection linears to
   torchao ``Float8Linear`` training modules (the shared FP8 gate, SM >= 8.9; #835).
 * :func:`apply_nvfp4` routes the model through torchao's
-  ``NVFP4TrainingConfig`` (Blackwell gate — SM 10.0 datacenter B100/B200/GB200 or
-  SM 12.0 consumer RTX 50-series).
+  ``NVFP4TrainingConfig`` (gate: SM 10.0 / 10.3, the datacenter Blackwell parts
+  B200/GB200 and B300/GB300; the SM 12.x cards are Blackwell too, but cannot
+  compile the recipe's backward pass, see ``_NVFP4_TRAINING_CAPABILITIES``).
 
 Both raise friendly ``RuntimeError`` on missing hardware / torchao instead
 of silently no-opping. ``utils/v028_features.apply_v028_speed_memory`` lets
-every ``apply_fp8_attention`` error stop the run (#835, #1152); only
-``apply_nvfp4``'s are still degraded to yellow advisories.
+every error from either stop the run (#835, #1152, #3249).
 """
 
 from __future__ import annotations
@@ -46,6 +46,37 @@ _ATTENTION_PROJ_NAMES: frozenset[str] = frozenset({
 # datacenter) and SM 12.0 (RTX 50-series consumer). Anything >= 10 is
 # Blackwell-family; Hopper is SM 9.x.
 _BLACKWELL_MIN_CC_MAJOR = 10
+
+# The cards torchao's NVFP4 *training* recipe can run on, which is not every
+# Blackwell card (#2867). Its backward pass quantises the gradients with
+# stochastic rounding, the PTX instruction ``cvt.rs.satfinite.e2m1x4.f32``
+# (torchao 0.18.0: ``hadamard_utils.py``, called with ``stochastic_rounding=True``
+# from ``nvfp4_linear.py``). Measured with triton 3.6.0 and the ``ptxas-blackwell``
+# it ships (CUDA 12.9, build cuda_12.9.r12.9/compiler.36037853_0): one such
+# instruction assembles for sm_100a and sm_103a and is refused for sm_101a,
+# sm_120a and sm_121a ("Feature '.rs' not supported on .target 'sm_120a'"). So on
+# an RTX 50-series or RTX PRO Blackwell card (SM 12.0) or a DGX Spark (SM 12.1)
+# the model converts, the forward runs, and the first backward fails to compile.
+# SM 11.0 is refused by this list, not by a measurement: that ptxas does not know
+# sm_110a ("Value 'sm_110a' is not defined for option 'gpu-name'"). A newer triton,
+# ptxas or torchao may accept ``.rs`` on more targets; the ``gpu`` test in
+# ``tests/test_nvfp4_training_gate.py`` checks this list against the card it runs on.
+_NVFP4_TRAINING_CAPABILITIES: frozenset[tuple[int, int]] = frozenset({(10, 0), (10, 3)})
+
+#: The clause every NVFP4 refusal ends with (#3249).
+NVFP4_FIX: str = (
+    "Remove training.nvfp4 to train in bf16, or run on SM 10.0 (B200/GB200) "
+    "or SM 10.3 (B300/GB300)."
+)
+
+
+class NVFP4PartialConversionError(RuntimeError):
+    """``quantize_`` left the model partly NVFP4 (#3249).
+
+    Its own type so the stop on a partial conversion is separable from the
+    card and torchao refusals.
+    """
+
 
 #: Shared diagnostic explanation for precision feature incompatibility with Unsloth (#1124).
 UNSLOTH_PRECISION_INCOMPATIBLE_REASON: str = "unsloth uses its own fused kernels"
@@ -76,6 +107,62 @@ def is_blackwell_gpu() -> bool:
         return major >= _BLACKWELL_MIN_CC_MAJOR
     except (ImportError, RuntimeError, AssertionError):
         return False
+
+
+def _cuda_capability() -> tuple[int, int] | None:
+    """GPU 0's compute capability, or None when it cannot be read."""
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return None
+        major, minor = torch.cuda.get_device_capability(0)
+        return int(major), int(minor)
+    except (ImportError, RuntimeError, AssertionError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def nvfp4_training_refusal() -> str | None:
+    """Why this machine cannot run torchao's NVFP4 training, or None when it can.
+
+    Not Blackwell (:func:`is_blackwell_gpu`): refused as before. A Blackwell
+    capability outside ``_NVFP4_TRAINING_CAPABILITIES``: refused, naming it. This
+    only narrows the family :func:`is_blackwell_gpu` answered for; a capability
+    that cannot be read here, or that is not a Blackwell one, does not re-decide
+    that answer, so only a Blackwell card that can be named is refused.
+    """
+    if not is_blackwell_gpu():
+        return (
+            "NVFP4 training requires a datacenter Blackwell GPU (B200/GB200 at "
+            "SM 10.0 or B300/GB300 at SM 10.3); no Blackwell device detected."
+        )
+    capability = _cuda_capability()
+    if (
+        capability is None
+        or capability[0] < _BLACKWELL_MIN_CC_MAJOR
+        or capability in _NVFP4_TRAINING_CAPABILITIES
+    ):
+        return None
+    major, minor = capability
+    if major == 12:
+        return (
+            f"NVFP4 training does not run on this SM {major}.{minor} card: torchao's "
+            "NVFP4 backward rounds gradients stochastically (cvt.rs), which only "
+            "SM 10.0 (B200/GB200) and SM 10.3 (B300/GB300) have; on SM 12.x "
+            "(RTX 50-series, RTX PRO Blackwell, DGX Spark) its first backward fails "
+            "to compile."
+        )
+    return (
+        f"NVFP4 training is not enabled on this SM {major}.{minor} card: it is "
+        "enabled only on SM 10.0 (B200/GB200) and SM 10.3 (B300/GB300), where "
+        "torchao's NVFP4 backward (stochastic rounding, cvt.rs) was measured to "
+        f"compile; SM {major}.{minor} was not measured."
+    )
+
+
+def is_nvfp4_training_gpu() -> bool:
+    """Return True when GPU 0 can run torchao's NVFP4 training kernels."""
+    return nvfp4_training_refusal() is None
 
 
 def _is_float8_linear(module: object) -> bool:
@@ -154,7 +241,7 @@ def validate_nvfp4_compat(
 ) -> None:
     """Schema-time gate for ``nvfp4=True``.
 
-    NVFP4 is Blackwell-only and CUDA-only; the *runtime* SM-capability
+    NVFP4 is SM 10.0 / 10.3 only and CUDA-only; the *runtime* SM-capability
     check fires at trainer-construction time. This schema gate is the
     cheap defence-in-depth layer.
     """
@@ -330,31 +417,35 @@ def is_nvfp4_software_supported() -> bool:
 
 
 def apply_nvfp4(model: object) -> int:
-    """Quantise ``model`` with torchao's NVFP4 scheme (Blackwell-only).
+    """Quantise ``model`` with torchao's NVFP4 scheme (SM 10.0 / 10.3 only).
 
     Live since v0.71.21 (#141). Routes through torchao's
-    ``NVFP4TrainingConfig``, gated on a Blackwell GPU (SM 10.0 datacenter /
-    SM 12.0 consumer). Deliberately NOT the config the v0.53.1
+    ``NVFP4TrainingConfig``, gated on the Blackwell cards that can compile its
+    backward pass, SM 10.0 and SM 10.3 (:func:`nvfp4_training_refusal`; an SM
+    12.x card is refused, #2867). Deliberately NOT the config the v0.53.1
     ``soup export --format torchao`` path uses: that one is post-training
     weight quantization, while this flag promises quantised training.
     ``soup_cli/utils/torchao_compat.py`` holds both, and where each lives.
 
     Returns:
-        The number of ``nn.Linear`` modules torchao targeted (advisory
-        count, taken before the in-place ``quantize_`` call).
+        The number of module paths that are ``NVFP4Linear`` after the call. A
+        linear shared under two names counts twice.
 
     Raises:
         TypeError: ``model`` is None.
-        RuntimeError: non-Blackwell GPU, torchao missing, or no candidate
-            module in ``torchao_compat`` defines ``NVFP4TrainingConfig``.
+        RuntimeError: non-Blackwell GPU, an SM 12.x Blackwell card, torchao
+            missing, or no candidate module in ``torchao_compat`` defines
+            ``NVFP4TrainingConfig`` or ``NVFP4Linear``.
+        NVFP4PartialConversionError: ``quantize_`` raised after it started, or
+            returned with fewer ``NVFP4Linear`` modules than it had targets.
+
+    Every message ends with :data:`NVFP4_FIX`.
     """
     if model is None:
         raise TypeError("model must not be None")
-    if not is_blackwell_gpu():
-        raise RuntimeError(
-            "NVFP4 requires a Blackwell GPU (B100/B200/GB200 at SM 10.0 or "
-            "RTX 50-series at SM 12.0); no Blackwell device detected."
-        )
+    refusal = nvfp4_training_refusal()
+    if refusal is not None:
+        raise RuntimeError(f"{refusal} {NVFP4_FIX}")
     # #826: torchao never exported NVFP4Config. The class that does what this
     # flag promises is NVFP4TrainingConfig, whose docstring says it "replaces
     # nn.Linear modules with NVFP4Linear, which quantizes all three GEMMs
@@ -362,21 +453,44 @@ def apply_nvfp4(model: object) -> int:
     # post-training weight quantization, which is not what training.nvfp4 means.
     from soup_cli.utils.torchao_compat import resolve_torchao_class
 
-    training_config = resolve_torchao_class("NVFP4Training")
-    quantize_ = resolve_torchao_class("quantize_")
+    try:
+        training_config = resolve_torchao_class("NVFP4Training")
+        nvfp4_linear = resolve_torchao_class("NVFP4Linear")
+        quantize_ = resolve_torchao_class("quantize_")
+    except RuntimeError as exc:
+        raise RuntimeError(f"{exc} {NVFP4_FIX}") from exc
 
     import torch.nn as nn
 
-    linear_count = sum(
-        1 for _fqn, module in model.named_modules()
+    # The targets are what torchao 0.18's default quantize_ filter (_is_linear)
+    # hands NVFP4TrainingConfig's handler, which converts each one: every
+    # nn.Linear except NonDynamicallyQuantizableLinear (nn.MultiheadAttention's
+    # out_proj), which torchao leaves out on purpose. Its other exclusion, a weight
+    # that is already a QAT fake-quantised tensor, is not subtracted: no config
+    # Soup loads produces one (int8 QAT is refused, #1222), and if one did, the run
+    # would refuse here rather than train partly converted.
+    # Both counts are per path, not per module (#3456 review): named_modules()
+    # lists a shared linear once, and torchao's walk replaces it under only the
+    # first of one parent's names, leaving the other calling the bf16 linear.
+    targets = sum(
+        1 for _fqn, module in model.named_modules(remove_duplicate=False)
         if isinstance(module, nn.Linear)
+        and not isinstance(module, nn.modules.linear.NonDynamicallyQuantizableLinear)
     )
     try:
         quantize_(model, training_config())
     except Exception as exc:  # noqa: BLE001 — in-place mutation honesty
-        raise RuntimeError(
+        raise NVFP4PartialConversionError(
             "NVFP4 quantisation failed partway — the model may be "
-            "PARTIALLY quantised; restart training without the flag "
-            f"({type(exc).__name__}: {exc})"
+            f"PARTIALLY quantised ({type(exc).__name__}: {exc}). {NVFP4_FIX}"
         ) from exc
-    return linear_count
+    converted = sum(
+        1 for _fqn, module in model.named_modules(remove_duplicate=False)
+        if isinstance(module, nvfp4_linear)
+    )
+    if converted < targets:
+        raise NVFP4PartialConversionError(
+            f"NVFP4 quantisation converted {converted} of {targets} linears to "
+            f"NVFP4Linear — the model is PARTIALLY quantised. {NVFP4_FIX}"
+        )
+    return converted

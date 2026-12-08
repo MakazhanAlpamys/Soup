@@ -398,6 +398,46 @@ def test_infer_base_override_is_forwarded_and_mismatch_writes_nothing(
     assert not (tmp_path / "results.jsonl").exists()
 
 
+@pytest.mark.parametrize("require_dense", [False, True])
+@pytest.mark.parametrize("return_config", [False, True])
+def test_native_loader_preserves_both_keyword_contracts(
+    tmp_path, native_boundary, require_dense, return_config,
+):
+    from soup_cli.utils.mlx_generation import load_native_model
+
+    native_boundary.config = {"model_type": "llama", "hidden_size": 4}
+    assert len(load_native_model(str(tmp_path))) == 2
+    loaded = load_native_model(
+        str(tmp_path), require_dense=require_dense, return_config=return_config,
+    )
+    assert loaded[0] is native_boundary.model
+    assert callable(loaded[1].encode)
+    assert len(loaded) == (3 if return_config else 2)
+    if return_config:
+        assert loaded[2] is native_boundary.config
+
+
+@pytest.mark.parametrize("return_config", [False, True])
+@pytest.mark.parametrize("kind", ["quantization", "quantization_config", "module"])
+def test_native_dense_refusal_applies_to_both_return_shapes(
+    tmp_path, native_boundary, return_config, kind,
+):
+    from soup_cli.utils.mlx_generation import load_native_model
+
+    if kind == "module":
+        quantized = native_boundary.modules["mlx.nn"].QuantizedLinear()
+        native_boundary.model.named_modules = lambda: [("q_proj", quantized)]
+    else:
+        native_boundary.config = {kind: {"bits": 4}}
+    loaded = load_native_model(str(tmp_path), return_config=return_config)
+    assert loaded[0] is native_boundary.model
+    assert len(loaded) == (3 if return_config else 2)
+    with pytest.raises(ValueError, match="serving currently supports dense checkpoints only"):
+        load_native_model(
+            str(tmp_path), require_dense=True, return_config=return_config,
+        )
+
+
 @pytest.mark.parametrize("base_config", [
     {"vision_config": {"hidden_size": 4}},
     {"audio_config": {"hidden_size": 4}},
@@ -551,3 +591,67 @@ def test_native_option_refusal_names_only_the_option_that_failed(options, said, 
     assert said in message
     for other in not_said:
         assert other not in message
+
+
+# #2003: scoring bundles must stop before the first LM-consumer operation.
+@pytest.mark.parametrize("artifact_kind", ["root", "payload", "recorded-base"])
+@pytest.mark.parametrize(
+    "function_name, argument, first_work_line, list_input",
+    [
+        ("read_native_adapter", "path", "config, _ = _read_native_adapter_details(", False),
+        ("read_native_adapter", "base", "config, _ = _read_native_adapter_details(", False),
+        ("load_native_model", "model_path", "path = Path(model_path)", False),
+        ("load_native_model", "base_model", "path = Path(model_path)", False),
+    ],
+)
+def test_reward_bundle_refused_before_work(
+    tmp_path,
+    function_name,
+    argument,
+    first_work_line,
+    list_input,
+    artifact_kind,
+):
+    from importlib import import_module
+
+    from tests.reward_guard_helpers import assert_reward_guard
+
+    root = tmp_path / "reward"
+    root.mkdir()
+    if artifact_kind == "payload":
+        (root / "reward.safetensors").write_bytes(b"broken")
+    else:
+        (root / "reward_model.json").write_text("broken")
+    if artifact_kind == "recorded-base":
+        import json
+
+        adapter = tmp_path / "lm-adapter"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(
+            json.dumps({"base_model_name_or_path": str(root)})
+        )
+        root = adapter
+    function = getattr(import_module("soup_cli.utils.mlx_generation"), function_name)
+    value = [str(root)] if list_input else str(root)
+    kwargs = (
+        {"model_path": "ordinary/base"}
+        if function_name == "load_native_model"
+        else {"path": tmp_path}
+    )
+    kwargs[argument] = value
+    assert_reward_guard(function, kwargs, first_work_line)
+
+
+def test_reward_resolved_native_base_refused_before_trust(tmp_path, monkeypatch):
+    from soup_cli.utils import mlx_generation
+    from tests.reward_guard_helpers import assert_reward_guard
+
+    root = tmp_path / 'reward'
+    root.mkdir()
+    (root / 'reward_model.json').write_text('broken')
+    monkeypatch.setattr(mlx_generation, "_read_native_adapter_details",
+                        lambda *_args, **_kwargs: ({"model": str(root)}, None))
+    assert_reward_guard(
+        mlx_generation.load_native_model, {'model_path': 'ordinary-base'},
+        'trust_remote_code = resolve_trust_remote_code(',
+    )

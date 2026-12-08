@@ -9,6 +9,7 @@ from rich.console import Console
 from rich.panel import Panel
 from rich.text import Text
 
+from soup_cli.commands._common import refuse_nan
 from soup_cli.utils.terminal import strip_control
 
 console = Console()
@@ -52,7 +53,7 @@ def forge(
     ),
     uncertainty_threshold: float = typer.Option(
         0.0, "--uncertainty-threshold",
-        min=0.0, max=1.0,
+        min=0.0, max=1.0, callback=refuse_nan,
         help="Minimum Jaccard-distance score required to keep a synthesised row.",
     ),
     max_chunk_chars: int = typer.Option(
@@ -97,6 +98,7 @@ def forge(
     """
     from soup_cli.commands._common import refuse_output_over_input
     from soup_cli.utils.data_forge import (
+        _MAX_DOC_CHARS,
         JUDGE_PROVIDERS,
         ForgeJudgeStats,
         build_forge_plan,
@@ -207,6 +209,7 @@ def forge(
         raise typer.Exit(1) from exc
 
     judge_stats = ForgeJudgeStats()
+    oversized_docs: list[str] = []
     rows = synthesise_forge_rows(
         doc_paths,
         task=plan.task,
@@ -216,7 +219,17 @@ def forge(
         uncertainty_threshold=plan.uncertainty_threshold,
         max_chunk_chars=max_chunk_chars,
         stats=judge_stats,
+        oversized_docs=oversized_docs,
     )
+
+    for skipped_path in oversized_docs:
+        console.print(
+            Text.assemble(
+                ("Skipped ", "yellow"),
+                (strip_control(skipped_path), "yellow"),
+                (f": document exceeds the {_MAX_DOC_CHARS:,} character limit.", "yellow"),
+            )
+        )
 
     failure_summary = ""
     if judge_stats.failures:
@@ -242,9 +255,15 @@ def forge(
         raise typer.Exit(1)
 
     if not rows:
+        skipped_note = (
+            f" {len(oversized_docs)} document(s) were skipped for exceeding the "
+            f"{_MAX_DOC_CHARS:,} character limit."
+            if oversized_docs
+            else ""
+        )
         console.print(
-            "[yellow]No rows produced.[/] Try a lower --uncertainty-threshold "
-            "or check your --docs directory."
+            f"[yellow]No rows produced.{skipped_note}[/] Try a lower "
+            "--uncertainty-threshold or check your --docs directory."
         )
         raise typer.Exit(1)
 

@@ -161,6 +161,18 @@ def infer(
     ),
 ):
     """Run batch inference on a JSONL file of prompts."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_cli
+    from soup_cli.utils.mlx_reward import refuse_reward_artifact
+
+    refuse_embedding_cli(model, base)
+    try:
+        for reward_path in (model, base):
+            if isinstance(reward_path, (str, Path)):
+                refuse_reward_artifact(reward_path)
+    except ValueError as exc:
+        console.print(str(exc), markup=False)
+        raise typer.Exit(1) from exc
+
     from soup_cli.utils.mlx_generation import reject_native_adapter, validate_native_options
 
     if backend not in ("transformers", "mlx"):
@@ -197,8 +209,26 @@ def infer(
     # Validate input file
     input_path = Path(input_file)
     if not input_path.exists():
-        console.print(f"[red]Input file not found: {input_path}[/]")
+        console.print(terminal_text(f"Input file not found: {input_path}", "red"))
         raise typer.Exit(1)
+
+    # #3394 — refuse to overwrite the prompt manifest itself: when --output
+    # resolves to the same file as --input (identical path or a hard link),
+    # streaming the result schema would replace the input rows and drop
+    # fields such as prompt_id. Detected up front, before the --task asr
+    # diversion and any model load, so every task is refused the same way
+    # and nothing is loaded for a run that can only fail; an independent
+    # --output keeps working.
+    from soup_cli.utils.paths import ensure_distinct_paths
+
+    try:
+        ensure_distinct_paths(
+            inputs=[("--input", input_file)],
+            outputs=[("--output", output_file)],
+        )
+    except ValueError as exc:
+        console.print(f"[red]{for_terminal(str(exc))}[/]")
+        raise typer.Exit(2) from exc
 
     # v0.71.32 — ASR (Whisper) transcription branch. Diverts before the chat
     # model-resolution path; _infer_asr owns its own Whisper load + output.
@@ -243,16 +273,16 @@ def infer(
     try:
         model_kind, model_ref = _resolve_model_source(model)
     except FileNotFoundError as exc:
+        console.print(terminal_text(exc, "red"))
         console.print(
-            f"[red]{exc}[/]\n"
             "[dim]If you meant a HuggingFace repo, use the form "
             "'owner/repo-name' (no leading './').[/]"
         )
         raise typer.Exit(1) from exc
     if model_kind == "hf":
-        console.print(
-            f"[dim]Local path not found; treating {model_ref!r} as a HF repo id.[/]"
-        )
+        console.print(terminal_text(
+            f"Local path not found; treating {model_ref!r} as a HF repo id.", "dim",
+        ))
 
     # Read prompts
     prompts = _read_prompts(input_path)
@@ -260,6 +290,8 @@ def infer(
         console.print("[red]No prompts found in input file.[/]")
         console.print("[dim]Expected JSONL with {\"prompt\": \"...\"} or plain text lines.[/]")
         raise typer.Exit(1)
+
+    output_path = Path(output_file)
 
     if cuda_graphs is True:
         from soup_cli.utils.cuda_graphs import check_cuda_graphs_preflight
@@ -271,7 +303,7 @@ def infer(
                 base=base,
             )
         except RuntimeError as exc:
-            console.print(f"[red]{for_terminal(_with_omit_hint(str(exc)))}[/]")
+            console.print(terminal_text(_with_omit_hint(str(exc)), "red"))
             raise typer.Exit(1) from exc
 
     # Detect device
@@ -282,12 +314,14 @@ def infer(
 
     console.print(
         Panel(
-            f"Model:    [bold]{model_ref}[/]\n"
-            f"Input:    [bold]{input_path}[/] ({len(prompts)} prompts)\n"
-            f"Output:   [bold]{output_file}[/]\n"
-            f"Device:   [bold]{'mlx' if backend == 'mlx' else device}[/]\n"
-            f"Tokens:   [bold]{max_tokens}[/]\n"
-            f"Temp:     [bold]{temperature}[/]",
+            Text.assemble(
+                "Model:    ", terminal_text(model_ref, "bold"),
+                "\nInput:    ", terminal_text(input_path, "bold"), f" ({len(prompts)} prompts)",
+                "\nOutput:   ", terminal_text(output_file, "bold"),
+                "\nDevice:   ", terminal_text("mlx" if backend == "mlx" else device, "bold"),
+                "\nTokens:   ", (str(max_tokens), "bold"),
+                "\nTemp:     ", (str(temperature), "bold"),
+            ),
             title="Batch Inference",
         )
     )
@@ -300,9 +334,10 @@ def infer(
         try:
             model_obj, tokenizer = load_native_model(
                 model_ref, base, trust_remote_code=trust_remote_code,
+                allow_vocab_expansion=True,
             )
         except (ImportError, OSError, ValueError) as exc:
-            console.print(f"[red]{for_terminal(str(exc))}[/]")
+            console.print(terminal_text(exc, "red"))
             raise typer.Exit(1) from exc
         generate_one = generate_native
     else:
@@ -320,7 +355,7 @@ def infer(
         try:
             cuda_graph_generation_kwargs(model_obj)
         except RuntimeError as exc:
-            console.print(f"[red]{for_terminal(_with_omit_hint(str(exc)))}[/]")
+            console.print(terminal_text(_with_omit_hint(str(exc)), "red"))
             raise typer.Exit(1) from exc
     console.print("[green]Model loaded.[/]\n")
 
@@ -338,7 +373,6 @@ def infer(
         _warm_cuda_graphs(model_obj, tokenizer, prompts, max_tokens)
 
     # Run inference — stream results to disk as they are generated
-    output_path = Path(output_file)
     total_tokens = 0
     num_results = 0
     start_time = time.time()
@@ -410,11 +444,13 @@ def infer(
 
     console.print(
         Panel(
-            f"Prompts:       [bold]{num_results}[/]\n"
-            f"Total tokens:  [bold]{total_tokens}[/]\n"
-            f"Duration:      [bold]{elapsed:.1f}s[/]\n"
-            f"Throughput:    [bold]{tokens_per_sec:.1f} tok/s[/]\n"
-            f"Output:        [bold]{output_path}[/]",
+            Text.assemble(
+                "Prompts:       ", (str(num_results), "bold"),
+                "\nTotal tokens:  ", (str(total_tokens), "bold"),
+                "\nDuration:      ", (f"{elapsed:.1f}s", "bold"),
+                "\nThroughput:    ", (f"{tokens_per_sec:.1f} tok/s", "bold"),
+                "\nOutput:        ", terminal_text(output_path, "bold"),
+            ),
             title="[bold green]Inference Complete![/]",
         )
     )
@@ -441,24 +477,35 @@ def _read_asr_rows(path: Path) -> list[dict]:
     rows: list[dict] = []
     dropped = 0
     capped = False
-    with open(path, encoding="utf-8") as f:
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                dropped += 1
-                continue
-            audio = obj.get("audio") if isinstance(obj, dict) else None
-            if not isinstance(audio, str) or not audio.strip():
-                dropped += 1
-                continue
-            rows.append(obj)
-            if len(rows) >= _MAX_ASR_ROWS:
-                capped = True
-                break
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    dropped += 1
+                    continue
+                audio = obj.get("audio") if isinstance(obj, dict) else None
+                if not isinstance(audio, str) or not audio.strip():
+                    dropped += 1
+                    continue
+                rows.append(obj)
+                if len(rows) >= _MAX_ASR_ROWS:
+                    capped = True
+                    break
+    except UnicodeDecodeError:
+        # e.g. a UTF-16 manifest written by PowerShell 5.1's ``>`` redirect.
+        # Name the file and the required encoding instead of a raw codec error.
+        console.print(Text.assemble(
+            "Error: cannot read ",
+            terminal_text(str(path)),
+            " as UTF-8. Save the ASR manifest as UTF-8 and retry.",
+            style="red",
+        ))
+        raise typer.Exit(1)
     if dropped:
         console.print(
             f"[yellow]Skipped {dropped} row(s) with no 'audio' path.[/]"
@@ -635,7 +682,7 @@ def _infer_asr(
     try:
         enforce_under_cwd_and_no_symlink(output_file, "--output")
     except (TypeError, ValueError) as exc:
-        console.print(f"[red]{exc}[/]")
+        console.print(terminal_text(exc, "red"))
         raise typer.Exit(1) from exc
 
     # Audio containment base: --audio-dir (must be under cwd) or the input's dir.
@@ -661,10 +708,10 @@ def _infer_asr(
                 asr_language=asr_language, asr_task=asr_task,
             )
         except ImportError as exc:
-            console.print(f"[red]{exc}[/]")
+            console.print(terminal_text(exc, "red"))
             raise typer.Exit(1) from exc
         except ValueError as exc:  # arch guard / bad base
-            console.print(f"[red]{exc}[/]")
+            console.print(terminal_text(exc, "red"))
             raise typer.Exit(2) from exc
 
     refs: list[str] = []
@@ -731,7 +778,7 @@ def _infer_asr(
 def _read_prompts(path: Path) -> list[str]:
     """Read prompts from a JSONL or plain text file."""
     prompts = []
-    with open(path, encoding="utf-8") as f:
+    with open(path, encoding="utf-8-sig") as f:
         for raw_line in f:
             line = raw_line.strip()
             if not line:
@@ -757,6 +804,11 @@ def _load_model(
     is_local: Optional[bool] = None,
 ) -> tuple:
     """Load a model and tokenizer (reuses diff.py pattern)."""
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+    refuse_embedding_artifact(base_model)
+
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     from soup_cli.utils.gpu import resolve_inference_device_map_and_dtype
@@ -977,10 +1029,11 @@ def _with_omit_hint(message: str) -> str:
 
 
 def _cuda_graph_failure(exc: BaseException) -> typer.Exit:
-    console.print(
-        f"[red]Generation failed with --cuda-graphs: {for_terminal(str(exc))}. "
-        "Omit --cuda-graphs to use normal generation.[/]"
-    )
+    console.print(terminal_text(
+        f"Generation failed with --cuda-graphs: {exc}. "
+        "Omit --cuda-graphs to use normal generation.",
+        "red",
+    ))
     return typer.Exit(1)
 
 
