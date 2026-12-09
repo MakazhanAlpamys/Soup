@@ -380,7 +380,9 @@ def test_explain_prints_one_detail_per_line(tmp_path):
 def test_explain_recovers_from_non_utf8_cached_verdict(tmp_path, payload):
     cache = tmp_path / "home" / ".soup"
     cache.mkdir()
-    (cache / "advise_last.json").write_bytes(payload)
+    cache_path = cache / "advise_last.json"
+    assert advise_cmd._last_verdict_path() == str(cache_path)
+    cache_path.write_bytes(payload)
 
     result = runner.invoke(advise_cmd.app, ["explain"])
 
@@ -392,7 +394,9 @@ def test_explain_recovers_from_non_utf8_cached_verdict(tmp_path, payload):
 def test_explain_accepts_utf8_bom_cached_verdict(tmp_path):
     cache = tmp_path / "home" / ".soup"
     cache.mkdir()
-    (cache / "advise_last.json").write_bytes(
+    cache_path = cache / "advise_last.json"
+    assert advise_cmd._last_verdict_path() == str(cache_path)
+    cache_path.write_bytes(
         json.dumps({"choice": "SFT", "confidence": 0.5, "reason": "bom verdict"}).encode(
             "utf-8-sig"
         )
