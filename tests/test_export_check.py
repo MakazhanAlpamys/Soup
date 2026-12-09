@@ -253,6 +253,44 @@ def test_export_check_agreement_threshold_accepts_valid_range(use_factories, thr
     assert result.verdict == verdict
 
 
+@pytest.mark.parametrize("use_factories", [False, True], ids=["generators", "factories"])
+def test_nll_batches_cannot_reorder_export_check_prompts(use_factories):
+    original_order = ["A longer prompt", "Short"]
+    prompts = original_order.copy()
+    nll_inputs = []
+
+    def sort_batch(texts):
+        nll_inputs.append(texts.copy())
+        texts.sort(key=len)
+        return 0.5
+
+    def make_evaluator():
+        return FunctionModelEvaluator(lambda prompt: f"Answer to {prompt}", nll_fn=sort_batch)
+
+    if use_factories:
+        result = run_export_check_from_factories(
+            base_factory=make_evaluator,
+            ref_factory=make_evaluator,
+            exported_factory=make_evaluator,
+            prompts=prompts,
+        )
+    else:
+        result = run_export_check(
+            base_gen=make_evaluator(),
+            ref_gen=make_evaluator(),
+            exported_gen=make_evaluator(),
+            prompts=prompts,
+        )
+
+    assert result.verdict == "NO_EVIDENCE"
+    assert result.active_prompt_count == 0
+    assert [row.prompt for row in result.rows] == original_order
+    for row in result.rows:
+        assert row.base_output == row.ref_output == row.exported_output == f"Answer to {row.prompt}"
+    assert nll_inputs == [original_order] * 3
+    assert prompts == original_order
+
+
 class TestRunExportCheck:
     def test_intact_adapter_passes(self):
         def base_gen(_prompt: str) -> str:
