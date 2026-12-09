@@ -1,5 +1,6 @@
 """Recipe arguments are data when rendered, and stay unchanged on disk."""
 
+import os
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,29 @@ from soup_cli.utils.terminal import strip_control
 from tests.conftest import make_cli_runner, strip_ansi
 
 runner = make_cli_runner()
+
+
+@pytest.mark.parametrize(
+    "filename",
+    [
+        "bad-[bold].yaml",
+        pytest.param(
+            "bad-:rocket:.yaml",
+            marks=pytest.mark.skipif(os.name == "nt", reason="':' is invalid in Windows filenames"),
+        ),
+    ],
+)
+def test_verify_parse_error_keeps_config_text_literal(filename, tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    Path(filename).write_text('"bad:rocket:": true\n', encoding="utf-8")
+
+    result = runner.invoke(app, ["recipes", "verify", "--config", filename, "--json"])
+
+    assert result.exit_code == 3, (result.output, result.exception)
+    assert result.stdout == ""
+    diagnostic = " ".join(strip_ansi(result.stderr).split())
+    assert f"Config does not parse: {filename}: ValueError:" in diagnostic
+    assert "unknown config key 'bad:rocket:'" in diagnostic
 
 
 @pytest.mark.parametrize("command", ["show", "use"])

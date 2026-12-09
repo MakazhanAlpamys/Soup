@@ -283,7 +283,8 @@ def _configs_to_verify(config: Optional[str], templates: bool):
             first_line = str(exc).splitlines()[0] if str(exc) else ""
             err_console.print(
                 f"[red]Config does not parse:[/] {for_terminal(config)}: "
-                f"{for_terminal(type(exc).__name__)}: {for_terminal(first_line)}"
+                f"{for_terminal(type(exc).__name__)}: {for_terminal(first_line)}",
+                emoji=False,
             )
             raise typer.Exit(EXIT_USAGE_ERROR) from None
     else:
