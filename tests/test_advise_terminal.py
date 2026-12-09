@@ -368,3 +368,41 @@ def test_explain_prints_one_detail_per_line(tmp_path):
     lines = strip_ansi(result.output).splitlines()
     for label in ("Choice:", "Confidence:", "Task category:", "Reason:", "Reverses when:"):
         assert [line for line in lines if line.startswith(label)], label
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param('{"choice": "SFT"}\n'.encode("utf-16"), id="utf16"),
+        pytest.param(b'{"choice": "SFT"}\n\xff', id="invalid-byte"),
+    ],
+)
+def test_explain_recovers_from_non_utf8_cached_verdict(tmp_path, payload):
+    cache = tmp_path / "home" / ".soup"
+    cache.mkdir()
+    cache_path = cache / "advise_last.json"
+    assert advise_cmd._last_verdict_path() == str(cache_path)
+    cache_path.write_bytes(payload)
+
+    result = runner.invoke(advise_cmd.app, ["explain"])
+
+    assert result.exit_code == 1
+    assert not isinstance(result.exception, UnicodeDecodeError)
+    assert _plain(result) == "No prior verdict cached. Run `soup advise <data>` first."
+
+
+def test_explain_accepts_utf8_bom_cached_verdict(tmp_path):
+    cache = tmp_path / "home" / ".soup"
+    cache.mkdir()
+    cache_path = cache / "advise_last.json"
+    assert advise_cmd._last_verdict_path() == str(cache_path)
+    cache_path.write_bytes(
+        json.dumps({"choice": "SFT", "confidence": 0.5, "reason": "bom verdict"}).encode(
+            "utf-8-sig"
+        )
+    )
+
+    result = runner.invoke(advise_cmd.app, ["explain"])
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "bom verdict" in _plain(result)
