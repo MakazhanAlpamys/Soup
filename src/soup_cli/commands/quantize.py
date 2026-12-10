@@ -10,17 +10,29 @@ gets a copy-pasteable command instead.
 from __future__ import annotations
 
 import shlex
+from types import MappingProxyType
 
 import typer
 from rich.console import Console
 from rich.text import Text
 
+from soup_cli.commands.export import GGUF_QUANT_TYPES
 from soup_cli.config.deprecation import EXPORT_FORMATS_REMOVED_IN
 from soup_cli.utils.terminal import strip_control
 
 console = Console()
 
 VALID_FORMATS = frozenset({"gguf", "onnx", "tensorrt"})
+
+_EXPORT_GGUF_TYPES = {name: name for name in GGUF_QUANT_TYPES}
+GGUF_QUANT_FOR_BITS: MappingProxyType[int, str] = MappingProxyType(
+    {
+        4: _EXPORT_GGUF_TYPES["q4_k_m"],
+        5: _EXPORT_GGUF_TYPES["q5_k_m"],
+        8: _EXPORT_GGUF_TYPES["q8_0"],
+        16: _EXPORT_GGUF_TYPES["f16"],
+    }
+)
 
 
 def quantize(
@@ -36,7 +48,7 @@ def quantize(
     bits: int = typer.Option(
         4,
         "--bits",
-        help="Quantization bits (1-16; respected by gguf).",
+        help="Quantization bits (gguf: 4, 5, 8, or 16; 1-16 accepted for onnx/tensorrt).",
     ),
     output: str = typer.Option(
         None,
@@ -69,9 +81,16 @@ def quantize(
     if not (1 <= bits <= 16):
         console.print("[red]--bits must be in [1, 16][/]")
         raise typer.Exit(code=2)
+    if canonical == "gguf" and bits not in GGUF_QUANT_FOR_BITS:
+        supported = ", ".join(str(width) for width in GGUF_QUANT_FOR_BITS)
+        console.print(
+            f"[red]--bits {bits} has no GGUF quantization type; "
+            f"supported widths are {supported}[/]"
+        )
+        raise typer.Exit(code=2)
     parts = ["soup", "export", "--model", model_path, "--format", canonical]
     if canonical == "gguf":
-        parts.extend(["--quant", f"q{bits}_K_M"])
+        parts.extend(["--quant", GGUF_QUANT_FOR_BITS[bits]])
     if output:
         parts.extend(["--output", output])
     rendered = " ".join(shlex.quote(part) for part in parts)

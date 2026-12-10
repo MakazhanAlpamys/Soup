@@ -1,0 +1,218 @@
+{
+  "zero2-guard-on": {
+    "base": "./base",
+    "task": "dpo",
+    "backend": "transformers",
+    "data": {
+      "train": "./inputs/dpo.jsonl",
+      "format": "dpo",
+      "max_length": 128,
+      "val_split": 0.0
+    },
+    "training": {
+      "epochs": 1,
+      "lr": 0.0002,
+      "batch_size": 1,
+      "gradient_accumulation_steps": 1,
+      "quantization": "none",
+      "optimizer": "adamw_torch",
+      "scheduler": "linear",
+      "weight_decay": 0.01,
+      "gradient_checkpointing": false,
+      "logging_steps": 1,
+      "save_steps": 1000,
+      "seed": 1234,
+      "data_seed": 1234,
+      "lora": {
+        "r": 16,
+        "alpha": 32,
+        "dropout": 0.0,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ]
+      }
+    },
+    "output": "./output/zero2-guard-on"
+  },
+  "zero2-guard-off": {
+    "base": "./base",
+    "task": "dpo",
+    "backend": "transformers",
+    "data": {
+      "train": "./inputs/dpo.jsonl",
+      "format": "dpo",
+      "max_length": 128,
+      "val_split": 0.0
+    },
+    "training": {
+      "epochs": 1,
+      "lr": 0.0002,
+      "batch_size": 1,
+      "gradient_accumulation_steps": 1,
+      "quantization": "none",
+      "optimizer": "adamw_torch",
+      "scheduler": "linear",
+      "weight_decay": 0.01,
+      "gradient_checkpointing": false,
+      "logging_steps": 1,
+      "save_steps": 1000,
+      "seed": 1234,
+      "data_seed": 1234,
+      "lora": {
+        "r": 16,
+        "alpha": 32,
+        "dropout": 0.0,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ]
+      }
+    },
+    "output": "./output/zero2-guard-off"
+  },
+  "zero2-full-ft": {
+    "base": "./base",
+    "task": "sft",
+    "backend": "transformers",
+    "data": {
+      "train": "./inputs/sft.jsonl",
+      "format": "chatml",
+      "max_length": 128,
+      "val_split": 0.0
+    },
+    "training": {
+      "epochs": 1,
+      "lr": 0.0002,
+      "batch_size": 1,
+      "gradient_accumulation_steps": 1,
+      "quantization": "none",
+      "optimizer": "adamw_torch",
+      "scheduler": "linear",
+      "weight_decay": 0.01,
+      "gradient_checkpointing": false,
+      "logging_steps": 1,
+      "save_steps": 1000,
+      "seed": 1234,
+      "data_seed": 1234,
+      "lora": {
+        "r": 0,
+        "alpha": 32,
+        "dropout": 0.0,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ]
+      }
+    },
+    "output": "./output/zero2-full-ft"
+  },
+  "zero3-guard-on": {
+    "base": "./base",
+    "task": "dpo",
+    "backend": "transformers",
+    "data": {
+      "train": "./inputs/dpo.jsonl",
+      "format": "dpo",
+      "max_length": 128,
+      "val_split": 0.0
+    },
+    "training": {
+      "epochs": 1,
+      "lr": 0.0002,
+      "batch_size": 1,
+      "gradient_accumulation_steps": 1,
+      "quantization": "none",
+      "optimizer": "adamw_torch",
+      "scheduler": "linear",
+      "weight_decay": 0.01,
+      "gradient_checkpointing": false,
+      "logging_steps": 1,
+      "save_steps": 1000,
+      "seed": 1234,
+      "data_seed": 1234,
+      "lora": {
+        "r": 16,
+        "alpha": 32,
+        "dropout": 0.0,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ]
+      }
+    },
+    "output": "./output/zero3-guard-on"
+  },
+  "zero3-guard-off": {
+    "base": "./base",
+    "task": "dpo",
+    "backend": "transformers",
+    "data": {
+      "train": "./inputs/dpo.jsonl",
+      "format": "dpo",
+      "max_length": 128,
+      "val_split": 0.0
+    },
+    "training": {
+      "epochs": 1,
+      "lr": 0.0002,
+      "batch_size": 1,
+      "gradient_accumulation_steps": 1,
+      "quantization": "none",
+      "optimizer": "adamw_torch",
+      "scheduler": "linear",
+      "weight_decay": 0.01,
+      "gradient_checkpointing": false,
+      "logging_steps": 1,
+      "save_steps": 1000,
+      "seed": 1234,
+      "data_seed": 1234,
+      "lora": {
+        "r": 16,
+        "alpha": 32,
+        "dropout": 0.0,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ]
+      }
+    },
+    "output": "./output/zero3-guard-off"
+  },
+  "zero3-full-ft": {
+    "base": "./base",
+    "task": "sft",
+    "backend": "transformers",
+    "data": {
+      "train": "./inputs/sft.jsonl",
+      "format": "chatml",
+      "max_length": 128,
+      "val_split": 0.0
+    },
+    "training": {
+      "epochs": 1,
+      "lr": 0.0002,
+      "batch_size": 1,
+      "gradient_accumulation_steps": 1,
+      "quantization": "none",
+      "optimizer": "adamw_torch",
+      "scheduler": "linear",
+      "weight_decay": 0.01,
+      "gradient_checkpointing": false,
+      "logging_steps": 1,
+      "save_steps": 1000,
+      "seed": 1234,
+      "data_seed": 1234,
+      "lora": {
+        "r": 0,
+        "alpha": 32,
+        "dropout": 0.0,
+        "target_modules": [
+          "q_proj",
+          "v_proj"
+        ]
+      }
+    },
+    "output": "./output/zero3-full-ft"
+  }
+}

@@ -504,6 +504,14 @@ due within an accumulation group waits for its completed optimizer update. Load
 any saved directory with `mlx_lm.load("./llama-full")`, without the original base
 directory or `adapter_path`. Use a fresh output directory for each run.
 
+Dense MLX does not prune periodic checkpoints. Budget space for a complete
+model at each scheduled save and at the end of training. A new periodic
+checkpoint appears under `checkpoint-*` only after all its files have been
+written. The final model is also staged before its files are moved individually
+into the run directory, preserving checkpoints and logs. An interruption can
+leave a hidden `.soup-checkpoint-*` staging directory beside the destination.
+Remove it after confirming the run has stopped.
+
 LoRA plus freeze settings, non-default LoRA controls, vocabulary expansion, LISA,
 Spectrum, distributed training, `--resume` and `--hf-resume` remain refused.
 Checkpoints contain model weights rather than exact optimizer/RNG training state
@@ -3301,6 +3309,10 @@ a conflicting combo is rejected loudly at config load. Scans cache under `~/.sou
 `all` default) is recommended for very large models — it skips the giant embedding/lm_head matrices.
 The SNR kernel is pure-numpy and transpose-invariant, so GPT-2 `Conv1D` weights score the same as
 Linear weights. (v0.71.23)
+
+Spectrum scans and layer-streamed training share Soup's local copies of Hugging Face snapshots.
+When two runs publish a copy at the same time, Soup reuses the first copy if its checkpoint
+files and revision match the snapshot the other run resolved.
 
 ## Training source identity
 

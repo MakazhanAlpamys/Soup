@@ -34,12 +34,15 @@ class _FakeTok:
         self.pad_token_id = 0
         self.eos_token_id = 1
 
+    def get_vocab(self):
+        return {self._decode_map.get(i, f"<tok_{i}>"): i for i in range(self.vocab_size)}
+
     def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
         if text in self._encode_map:
             return list(self._encode_map[text])
         return [1, 2, 3]
 
-    def decode(self, token_ids: Sequence[int], skip_special_tokens: bool = False) -> str:
+    def decode(self, token_ids: Sequence[int], **kwargs) -> str:
         pieces = []
         for tid in token_ids:
             tid_int = int(tid)
@@ -68,10 +71,28 @@ class TestSameTokenizerRegression:
         assert same_tokenizer(tok, tok) is True
         assert same_tokenizer(_FakeTok(32000), _FakeTok(32000)) is True
 
+    def test_shared_ids_are_independent_of_class_and_map_order(self):
+        from collections import OrderedDict
+
+        from soup_cli.utils.draft import same_tokenizer
+
+        class OrderedTok(_FakeTok):
+            def get_vocab(self):
+                return OrderedDict(super().get_vocab())
+
+        class ReversedTok(OrderedTok):
+            def get_vocab(self):
+                return OrderedDict(reversed(super().get_vocab().items()))
+
+        assert same_tokenizer(OrderedTok(4), ReversedTok(4))
+
     def test_different_vocab_size_is_false(self):
         from soup_cli.utils.draft import same_tokenizer
 
-        assert same_tokenizer(_FakeTok(32000), _FakeTok(49152)) is False
+        a, b = _FakeTok(2), _FakeTok(3)
+        a.get_vocab = MagicMock(wraps=a.get_vocab)
+        assert same_tokenizer(a, b) is False
+        a.get_vocab.assert_not_called()
 
     def test_same_vocab_size_differing_ids_is_false(self):
         from soup_cli.utils.draft import PROBE_CORPUS, same_tokenizer
@@ -81,12 +102,31 @@ class TestSameTokenizerRegression:
         tok_b = _FakeTok(32000, {probe: [99, 88, 77]})
         assert same_tokenizer(tok_a, tok_b) is False
 
+    @pytest.mark.parametrize("failure", ["absent", "raises", "none", "empty", "non_mapping"])
+    def test_unavailable_maps_are_incompatible_even_if_probes_match(self, failure):
+        from types import SimpleNamespace
+
+        from soup_cli.utils.draft import same_tokenizer
+
+        def get_vocab():
+            if failure == "raises":
+                raise NotImplementedError
+            if failure == "non_mapping":
+                return ["token"]
+            return {} if failure == "empty" else None
+
+        def make_tok():
+            tok = SimpleNamespace(vocab_size=1, encode=lambda *args, **kwargs: [0])
+            if failure != "absent":
+                tok.get_vocab = get_vocab
+            return tok
+
+        assert same_tokenizer(make_tok(), make_tok()) is False
+
     def test_broken_tokenizer_is_false(self):
         from soup_cli.utils.draft import same_tokenizer
 
-        class _Broken:
-            vocab_size = 32000
-
+        class _Broken(_FakeTok):
             def encode(self, text, add_special_tokens=False):
                 raise RuntimeError("crash")
 
@@ -130,9 +170,9 @@ class TestCrossTokenizerAcceptanceKernel:
 
         target = ["The", " quick", " brown", " fox"]
         draft = ["The", " fast", " brown", " fox"]
-        # Target tokens: "The" (match), " quick" (mismatch), " brown" (match), " fox" (match)
-        assert count_accepted_spans(draft, target) == 3
-        assert compute_acceptance_spans(draft, target) == 0.75
+        # Only the first target token was proposed before the mismatch.
+        assert count_accepted_spans(draft, target) == 1
+        assert compute_acceptance_spans(draft, target) == 0.25
 
     def test_completely_different_text_scores_zero(self):
         from soup_cli.utils.draft import compute_acceptance_spans, count_accepted_spans
@@ -147,12 +187,11 @@ class TestCrossTokenizerAcceptanceKernel:
 
         target = ["", "你好", " ", "мир"]
         draft = ["你好", " ", "мир"]
-        assert count_accepted_spans(draft, target) == 4
-        assert compute_acceptance_spans(draft, target) == 1.0
+        assert count_accepted_spans(draft, target) == 0
+        assert compute_acceptance_spans(draft, target) == 0.0
+        assert count_accepted_spans(draft, target[1:]) == 3
 
-    def test_boundary_merge_bias_is_pinned(self):
-        """Regression test for #462: a merged prompt/generation boundary token
-        costs exactly 1/n_gen, always downward."""
+    def test_missing_first_piece_cannot_shift_the_proposal(self):
         from soup_cli.utils.draft import compute_acceptance_spans, count_accepted_spans
 
         target = ["c", "d", "e", "f"]
@@ -164,8 +203,8 @@ class TestCrossTokenizerAcceptanceKernel:
         # merged boundary: the first generated character merges with the prompt tail
         # and is excluded from the draft's proposal list.
         draft_merged = ["d", "e", "f"]
-        assert count_accepted_spans(draft_merged, target) == 3
-        assert compute_acceptance_spans(draft_merged, target) == 0.75
+        assert count_accepted_spans(draft_merged, target) == 0
+        assert compute_acceptance_spans(draft_merged, target) == 0.0
 
     def test_repeated_substrings_and_interrupted_spans(self):
         """Verify repeated words and interrupted spans do not produce false positives."""
@@ -174,14 +213,14 @@ class TestCrossTokenizerAcceptanceKernel:
         # Repeated words: "foo bar foo" vs "foo baz foo"
         target = ["foo", " bar", " foo"]
         draft = ["foo", " baz", " foo"]
-        assert count_accepted_spans(draft, target) == 2
-        assert compute_acceptance_spans(draft, target) == pytest.approx(2 / 3)
+        assert count_accepted_spans(draft, target) == 1
+        assert compute_acceptance_spans(draft, target) == pytest.approx(1 / 3)
 
         # Interrupted span: draft inserts text in middle of target token
         target_interrupted = ["start", "unbroken", "end"]
         draft_interrupted = ["start", "un", "EXTRA", "broken", "end"]
-        # "unbroken" is interrupted, so only "start" and "end" match
-        assert count_accepted_spans(draft_interrupted, target_interrupted) == 2
+        # The partial target token and the following suffix earn no credit.
+        assert count_accepted_spans(draft_interrupted, target_interrupted) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -507,7 +546,7 @@ class TestUniversalAssistedDecodingPlumbing:
             assert call_kwargs["tokenizer"] == target_tok
             assert call_kwargs["assistant_tokenizer"] == draft_tok
 
-    def test_measure_throughput_same_tokenizer_passes_no_assistant_tokenizer(self):
+    def test_measure_throughput_same_tokenizer_passes_no_assistant_tokenizer(self, monkeypatch):
         import torch
 
         from soup_cli.utils.draft import measure_throughput
@@ -518,16 +557,20 @@ class TestUniversalAssistedDecodingPlumbing:
 
         target_tok = _FakeTok(32000)
         draft_tok = _FakeTok(32000)
+        target_map = MagicMock(wraps=target_tok.get_vocab)
+        monkeypatch.setattr(target_tok, "get_vocab", target_map)
         mock_draft = MagicMock()
 
         tok_s = measure_throughput(
             mock_target,
             target_tok,
-            ["prompt"],
+            ["first", "second"],
             assistant_model=mock_draft,
             assistant_tokenizer=draft_tok,
             max_new_tokens=4,
         )
+        target_map.assert_called_once_with()
+        assert mock_target.generate.call_count == 3  # Warm-up plus both prompts.
         assert tok_s >= 0.0
         call_kwargs = mock_target.generate.call_args[1]
         assert call_kwargs["assistant_model"] == mock_draft
@@ -563,6 +606,134 @@ class TestUniversalAssistedDecodingPlumbing:
 # PART 6: Serve integration tests
 # ---------------------------------------------------------------------------
 class TestServeIntegrationCrossTokenizer:
+    @pytest.mark.parametrize("cross_tokenizer", [False, True])
+    def test_serve_classifies_pair_once_across_chat_requests(self, monkeypatch, cross_tokenizer):
+        import json
+
+        import torch
+
+        from soup_cli.commands.serve import _create_app
+
+        testclient = pytest.importorskip("fastapi.testclient")
+        target = _FakeTok(8)
+        draft = _FakeTok(8, decode_map={6: "<tok_7>", 7: "<tok_6>"} if cross_tokenizer else {})
+        for tok in (target, draft):
+            monkeypatch.setattr(tok, "get_vocab", MagicMock(wraps=tok.get_vocab))
+        monkeypatch.setattr(
+            "soup_cli.utils.draft.supports_universal_assisted_decoding", lambda: True
+        )
+        model = MagicMock(device="cpu", generation_config=None)
+        model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        assistant = object()
+        app = _create_app(
+            model, target, "cpu", "tiny", 1, draft_model=assistant, draft_tokenizer=draft
+        )
+        startup_reads = (target.get_vocab.call_count, draft.get_vocab.call_count)
+        target.get_vocab.reset_mock()
+        draft.get_vocab.reset_mock()
+        with testclient.TestClient(app, base_url="http://localhost") as client:
+            for streaming in (False, True, False):
+                reply = client.post("/v1/chat/completions", json={
+                    "model": "tiny",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 1,
+                    "temperature": 0,
+                    "stream": streaming,
+                })
+                assert reply.status_code == 200, reply.text
+                if streaming:
+                    frames = [s[6:] for s in reply.text.splitlines() if s.startswith("data: ")]
+                    assert frames[-1] == "[DONE]"
+                    content = "".join(
+                        json.loads(s)["choices"][0]["delta"].get("content", "")
+                        for s in frames[:-1]
+                    )
+                else:
+                    content = reply.json()["choices"][0]["message"]["content"]
+                assert content == "<tok_4>"
+                kwargs = model.generate.call_args.kwargs
+                assert kwargs["assistant_model"] is assistant
+                if cross_tokenizer:
+                    assert kwargs["tokenizer"] is target
+                    assert kwargs["assistant_tokenizer"] is draft
+                else:
+                    assert "tokenizer" not in kwargs
+                    assert "assistant_tokenizer" not in kwargs
+        assert model.generate.call_count == 3
+        assert (target.get_vocab.call_count, draft.get_vocab.call_count) == (0, 0)
+        assert startup_reads == (1, 1)
+
+    def test_create_app_refuses_unsupported_cross_tokenizer_at_startup(self, monkeypatch):
+        pytest.importorskip("fastapi")
+        from soup_cli.commands.serve import _create_app
+
+        monkeypatch.setattr(
+            "soup_cli.utils.draft.supports_universal_assisted_decoding", lambda: False
+        )
+        with pytest.raises(RuntimeError, match="Universal Assisted Decoding"):
+            _create_app(
+                MagicMock(), _FakeTok(8), "cpu", "tiny", 1,
+                draft_model=object(), draft_tokenizer=_FakeTok(9),
+            )
+
+    def test_serve_cli_reclassifies_the_pair_once_on_each_startup(self, tmp_path, monkeypatch):
+        import torch
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+        from soup_cli.commands import serve
+
+        testclient = pytest.importorskip("fastapi.testclient")
+        uvicorn = pytest.importorskip("uvicorn")
+        run = MagicMock()
+        monkeypatch.setattr(uvicorn, "run", run)
+        target, draft = _FakeTok(8), _FakeTok(8)
+        for tok in (target, draft):
+            monkeypatch.setattr(tok, "get_vocab", MagicMock(wraps=tok.get_vocab))
+        model = MagicMock(device="cpu", generation_config=None)
+        model.generate.return_value = torch.tensor([[1, 2, 3, 4]])
+        assistant = object()
+        monkeypatch.setattr(serve, "_load_model", lambda **kwargs: (model, target))
+        monkeypatch.setattr(serve, "_load_draft_model", lambda *args: assistant)
+        monkeypatch.setattr(serve, "_load_draft_tokenizer", lambda *args, **kwargs: draft)
+        monkeypatch.setattr(
+            "soup_cli.utils.draft.supports_universal_assisted_decoding", lambda: True
+        )
+        args = [
+            "serve", "--model", str(tmp_path), "--device", "cpu", "--speculative-decoding",
+            "tiny-draft",
+        ]
+        for cross_tokenizer in (False, True):
+            if cross_tokenizer:
+                draft._decode_map.update({6: "<tok_7>", 7: "<tok_6>"})
+            target.get_vocab.reset_mock()
+            draft.get_vocab.reset_mock()
+            result = CliRunner().invoke(app, args)
+            assert result.exit_code == 0, (result.output, result.exception)
+            announced_uad = "Cross-tokenizer speculative decoding enabled" in result.output
+            assert announced_uad is cross_tokenizer
+            served_app = run.call_args.args[0]
+            with testclient.TestClient(served_app, base_url="http://localhost") as client:
+                reply = client.post("/v1/chat/completions", json={
+                    "model": tmp_path.name,
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "max_tokens": 1,
+                    "temperature": 0,
+                })
+            assert reply.status_code == 200, reply.text
+            assert reply.json()["choices"][0]["message"]["content"] == "<tok_4>"
+            kwargs = model.generate.call_args.kwargs
+            assert kwargs["assistant_model"] is assistant
+            if cross_tokenizer:
+                assert kwargs["tokenizer"] is target
+                assert kwargs["assistant_tokenizer"] is draft
+            else:
+                assert "tokenizer" not in kwargs
+                assert "assistant_tokenizer" not in kwargs
+            target.get_vocab.assert_called_once_with()
+            draft.get_vocab.assert_called_once_with()
+        assert run.call_count == 2
+
     def test_load_draft_tokenizer_success(self):
         from soup_cli.commands.serve import _load_draft_tokenizer
 

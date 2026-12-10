@@ -481,6 +481,10 @@ Exit codes are CI-gateable: **0 = SHIP, 2 = DON'T SHIP, 3 = usage/flag error, 1 
 single regressed benchmark, or a missing baseline all yield DON'T SHIP (a missing baseline
 *refuses* rather than silently shipping).
 
+The verdict panel names shared benchmarks on which both models scored zero. These scores
+provide no evidence of absolute performance. The verdict JSON and MCP `ship_evidence`
+list their names in sorted order in `zero_tie_benchmarks` (an empty list when none qualify).
+
 An output may not replace one of the run's inputs: `--output` and `--emit-evidence` are refused
 (exit 3, before any model loads and before anything is read beyond the config and the gate's files) when either is the
 same file, by real path, as `--evidence`, `--task-eval`, `--config`, `--corrections`,
@@ -632,6 +636,35 @@ soup ship --base <m> --tuned ./out --task-eval tasks.jsonl \
 # Offline: decide from pre-computed scores, persist the verdict JSON
 soup ship --evidence evidence.json --output verdict.json
 ```
+
+### External benchmark load settings
+
+External names in `--general-suite` use the same resolved device and precision as
+the task and bundled suites. Full-precision loads use the device-selected dtype;
+`--config` reuses `training.quantization: 4bit` or `8bit`, including NF4 compute
+precision and double quantization. Soup loads the models and adapters through its
+shared loader, then passes them to lm-eval for task-specific scoring. The existing
+`numerics` stamp records that shared precision.
+
+Without `--device`, external benchmarks previously defaulted to CPU; they now use
+the live device (CUDA when available, otherwise CPU), so scores can change. The
+external pass loads its own model copies while both live models remain loaded,
+increasing GPU memory demand. Use `--device cpu` to keep both paths on CPU.
+
+lm-eval 0.4.1 is the loaded-model API minimum; this path was tested with 0.4.13 and
+Transformers 5.19.0. Install the model-loading dependencies with
+`pip install "soup-cli[train,eval]"`. Version 0.4.0 cannot accept the loaded model;
+upgrade before retrying. Version 0.4.1 failed to import against the tested dependency
+stack and is not runtime-qualified; upgrade if evaluator imports fail.
+An incompatible evaluator API, missing dependencies, devices outside CPU/CUDA/MPS,
+invalid/unavailable devices and quantized MPS are refused before model loading
+(exit `3`). These preflight refusals and model names containing `,` or `=` now
+exit `3` instead of the previous runtime exit `1`. For MPS, use
+`training.quantization: none` or select a supported CPU/CUDA environment.
+Model-loading or benchmark execution failures remain runtime errors (exit `1`).
+The harness keeps its own task prompts; `--chat-template-kwargs` remains live-only.
+The evidence schema and legacy replay rules are unchanged: older external scores
+cannot be verified from their combined numerics stamp and should be remeasured.
 
 ### Reference-guided judging
 
@@ -2217,10 +2250,10 @@ When fine-tuned adapters are merged into base weights or converted for deploymen
 - **Active Prompts**: Prompts where the adapter produces a different output or token stream from the base model ($Y_{\text{base}} \neq Y_{\text{ref}}$). Inactive prompts (where the adapter produced no behavioral shift) are reported as `INACTIVE` and excluded from fidelity scoring.
 - **Fidelity Agreement**: Average character bigram overlap between the exported artifact and the reference model across all active prompts. `--min-agreement` defaults to `0.80`: it tolerates minor wording drift from merging while the independent closer-to-base checks still catch a reverted adapter delta.
 - **Delta Loss Detection**: The check fails with `DELTA_LOST` if **either** (a) on any active prompt, the exported generation is closer to the base output than to the adapter reference (`agree_export_base > agree_export_ref`), **or** (b) the exported NLL is strictly closer to the base NLL than to the adapter reference NLL (`|exported_nll - base_nll| < |exported_nll - ref_nll|`).
-- **Token Divergence**: Reports the 0-based index of the first divergent generated token ID between the exported model and adapter reference.
+- **Token Divergence**: Reports the 0-based index of the first divergent generated token ID between the exported model and adapter reference. For a GGUF export the column is a character position instead (`1st div char`): llama-cli prints text, not token IDs, so a token index would be a byte offset.
 - **NLL over the `--prompts` texts**: Computes masked causal next-token negative log-likelihood over the prompt texts supplied via `--prompts` (not completions or a training eval split, so pass prompts the adapter was not trained on):
   $$\text{shift\_logits} = \text{logits}[:, :-1, :], \quad \text{shift\_labels} = \text{input\_ids}[:, 1:]$$
-  Padding tokens are masked out so mean NLL is weighted by real tokens across the base, reference, and exported models.
+  Mean NLL counts adjacent pairs of real tokens. Padding at either end of a prompt contributes no predictions or targets to the average.
 
   The NLL closer-to-base check (`|exported_nll - base_nll| < |exported_nll - ref_nll|`) applies only when `|base_nll - ref_nll| > 1e-4`. Requiring an adapter NLL shift above `1e-4` prevents floating-point rounding noise on near-identical NLLs from causing false `DELTA_LOST` failures when the adapter had no measurable effect on prompt likelihood. `--allow-stub` permits a fallback to deterministic stubs when live model loading is unavailable (stubs exercise CLI rendering only and do not verify real model fidelity). A live check still computes NLL when `--allow-stub` is present, and a non-finite live NLL still exits `1`; an actual stub fallback skips NLL computation and exits `2` with an aggregate verdict of `NO_EVIDENCE` (`passed: false` in JSON).
 
@@ -2241,7 +2274,7 @@ and names its file and row before any model is loaded.
 
 ### Supported Formats & Refusals
 
-Only Hugging Face safetensors (`.safetensors` or `.bin`) directories are supported for direct live inference. Standalone GGUF files, ONNX files, and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
+Only Hugging Face safetensors (`.safetensors` or `.bin`) directories and standalone GGUF files are supported for direct live inference. A GGUF file is run through the pinned llama.cpp `llama-cli` binary (the same toolchain `soup export` pins for conversion); llama-cli has no prompt-text NLL path, so the exported NLL is absent and the verdict for a GGUF export rests on greedy-output agreement alone, while the base and reference NLLs are still computed and shown. A prompt the HF stages would truncate (longer than the model context minus the new tokens) is refused for a GGUF run instead of counting as a difference of the export: llama-cli takes the prompt whole, so the two sides would not see the same input. ONNX files and MLX-fused directories are cleanly refused with exit code `3` and diagnostic instructions pointing to `soup llama cli` or `mlx_lm.generate`. Passing an adapter directory (with `adapter_config.json`) to `--exported` is also rejected with exit code `3`.
 
 ### Exit Codes
 

@@ -8,6 +8,7 @@ and loading, and incompatible consumer refusals.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -32,6 +33,7 @@ from soup_cli.utils.mlx_vocab import (  # noqa: E402
     attach_mlx_vocab_extension,
     load_expanded_vocab_artifact,
     register_mlx_tokens,
+    save_expanded_vocab_artifact,
 )
 
 
@@ -311,7 +313,11 @@ class TestAdditiveParameterSlices:
 
 
 class TestEndToEndMLXSFTVocabExpansion:
-    def test_tied_tiny_llama_training(self, tmp_path):
+    @pytest.mark.parametrize("seed", [42, 73])
+    def test_tied_tiny_llama_training(self, tmp_path, seed):
+        import numpy as np
+        from safetensors.numpy import load_file
+
         base_path = tmp_path / "base"
         out_path = tmp_path / "adapter_out"
         _make_tiny_llama(base_path, tied=True, vocab_size=16)
@@ -333,6 +339,7 @@ class TestEndToEndMLXSFTVocabExpansion:
                 "batch_size": 1,
                 "gradient_accumulation_steps": 1,
                 "lr": 0.05,
+                "seed": seed,
                 "logging_steps": 1,
                 "save_steps": 1,
                 "scheduler": "constant",
@@ -399,12 +406,18 @@ class TestEndToEndMLXSFTVocabExpansion:
         first_intermediate = mx.load(str(intermediate_checkpoints[0]))
         assert "model.embed_tokens.new_weights" in first_intermediate
 
-        # Final adapters.safetensors contains ONLY LoRA keys (cleaned of new_weights)
-        adapter_weights = mx.load(str(out_path / "adapters.safetensors"))
-        for k in adapter_weights:
-            assert "lora" in k
-            assert "new_weights" not in k
-            assert "new_embed_tokens" not in k
+        # Read the two on-disk snapshots independently of MLX's lazy loader.
+        last_checkpoint = intermediate_checkpoints[-1]
+        assert int(last_checkpoint.name.split("_", 1)[0]) == res["total_steps"]
+        checkpoint_weights = load_file(last_checkpoint)
+        adapter_weights = load_file(out_path / "adapters.safetensors")
+        lora_keys = {key for key in checkpoint_weights if ".lora_" in key}
+        assert lora_keys and adapter_weights.keys() == lora_keys
+        for key in sorted(lora_keys):
+            expected = checkpoint_weights[key]
+            assert adapter_weights[key].shape == expected.shape, key
+            assert adapter_weights[key].dtype == expected.dtype, key
+            np.testing.assert_array_equal(adapter_weights[key], expected, err_msg=key)
 
         # 5. added_tokens.safetensors contains new_embed_tokens
         added_weights = mx.load(str(out_path / "added_tokens.safetensors"))
@@ -643,6 +656,51 @@ class TestEndToEndMLXSFTVocabExpansion:
         trainer._apply_lora(trainer.model)
         embed_second = trainer.model.model.embed_tokens
         assert embed_first is embed_second
+
+
+@pytest.mark.parametrize("stage", ["write", "replace"])
+def test_adapter_cleanup_failure_preserves_original_bytes(tmp_path, monkeypatch, stage):
+    adapter_file = tmp_path / "adapters.safetensors"
+    lora_key = "model.layers.0.self_attn.q_proj.lora_a"
+    added_rows = mx.array([[3.0, 4.0]])
+    mx.save_safetensors(str(adapter_file), {
+        lora_key: mx.array([[1.0, 2.0]]),
+        "model.embed_tokens.new_weights": added_rows,
+    })
+    original_bytes = adapter_file.read_bytes()
+
+    if stage == "write":
+        real_save = mx.save_safetensors
+
+        def fail_write(path, tensors):
+            if lora_key in tensors:
+                Path(path).write_bytes(b"partial safetensors data")
+                raise OSError("injected write failure")
+            real_save(path, tensors)
+
+        monkeypatch.setattr(mx, "save_safetensors", fail_write)
+    else:
+        real_replace = os.replace
+
+        def fail_replace(source, target):
+            if Path(target) == adapter_file:
+                assert Path(source).is_file()
+                raise OSError("injected replace failure")
+            real_replace(source, target)
+
+        monkeypatch.setattr(os, "replace", fail_replace)
+
+    with pytest.raises(RuntimeError, match=f"injected {stage} failure"):
+        save_expanded_vocab_artifact(
+            tmp_path, model=None, tokenizer=SimpleNamespace(), base_vocab_size=16,
+            is_tied=True, added_tokens=["<new>"],
+            extended_embed=SimpleNamespace(new_weights=added_rows),
+        )
+
+    assert adapter_file.read_bytes() == original_bytes
+    assert {path.name for path in tmp_path.iterdir()} == {
+        adapter_file.name, "added_tokens.safetensors", "added_tokens_info.json",
+    }
 
 
 @pytest.fixture(params=[(True, 42), (True, 73), (False, 42), (False, 73)],

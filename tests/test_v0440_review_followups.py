@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from soup_cli.commands.llama import _LLAMA_ENV_ALLOWLIST, _filtered_env
+from soup_cli.commands.llama import _filtered_env
 from soup_cli.utils.checkpoint_trigger import write_trigger
 from soup_cli.utils.delinearize_llama4 import discover_weight_files
 from soup_cli.utils.fetch_examples import fetch_examples_dir
@@ -22,6 +22,7 @@ from soup_cli.utils.gpu_monitor import (
     detect_apple_silicon,
     query_nvidia_smi,
 )
+from soup_cli.utils.llama_proxy import LLAMA_ENV_ALLOWLIST as _LLAMA_ENV_ALLOWLIST
 from soup_cli.utils.llama_proxy import resolve
 from soup_cli.utils.llama_server_timings import format_kv_bar, parse_timings
 from soup_cli.utils.onboarding import render_onboarding_yaml

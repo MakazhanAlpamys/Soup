@@ -8,8 +8,10 @@ causes the adapter delta to be lost (reverting to base behavior).
 from __future__ import annotations
 
 import json
+import math
 import re
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from typer.testing import CliRunner
@@ -19,6 +21,7 @@ from soup_cli.eval.export_check import (
     ExportCheckResult,
     FunctionModelEvaluator,
     GenerationOutput,
+    HFCausalLMEvaluator,
     NonFiniteNLLError,
     _aggregate_rows_and_nll,
     _char_overlap_ratio,
@@ -85,11 +88,10 @@ class TestClassifyArtifact:
         (hf_dir / "model.safetensors").write_bytes(b"dummy")
         assert classify_artifact(hf_dir) == "hf"
 
-    def test_classify_refuses_gguf_file(self, tmp_path):
+    def test_classify_accepts_gguf_file(self, tmp_path):
         gguf_file = tmp_path / "model.gguf"
         gguf_file.write_bytes(b"dummy")
-        with pytest.raises(ValueError, match="standalone GGUF file"):
-            classify_artifact(gguf_file)
+        assert classify_artifact(gguf_file) == "gguf"
 
     def test_classify_refuses_onnx_file(self, tmp_path):
         onnx_file = tmp_path / "model.onnx"
@@ -465,6 +467,31 @@ class TestRunExportCheck:
             )
 
 
+class TestMarkdownRendering:
+    def test_multiline_prompts_keep_one_physical_row_each(self, tmp_path):
+        p_file = tmp_path / "prompts.jsonl"
+        p_file.write_text(
+            json.dumps({"messages": [
+                {"role": "system", "content": "Setup"},
+                {"role": "user", "content": "Question | example"},
+            ]}) + "\n" + json.dumps({"prompt": "Next\r\nrow"}) + "\n",
+            encoding="utf-8",
+        )
+        prompts = load_prompts_file(str(p_file))
+        result = run_export_check(
+            base_gen=lambda _: "before",
+            ref_gen=lambda _: "reference",
+            exported_gen=lambda _: "reference",
+            prompts=prompts,
+        )
+
+        rows = render(result, fmt="markdown").splitlines()[2:4]
+        assert len(rows) == 2 and all(row.startswith("| ") and row.endswith(" |") for row in rows)
+        assert rows[0].startswith(r"| Setup\n\nQuestion \| example | ")
+        assert rows[1].startswith(r"| Next\r\nrow | ")
+        assert [row.prompt for row in result.rows] == prompts
+
+
 class TestJSONTerminalSafety:
     def test_json_render_sanitizes_prompt_and_outputs_without_mutating_result(self):
         prompt = "[bold]probe\x1b]"
@@ -593,32 +620,32 @@ class TestExportCheckCLI:
             json.dumps({"base_model_name_or_path": "mock-base"}),
             encoding="utf-8",
         )
-        gguf_file = tmp_path / "model.gguf"
-        gguf_file.write_bytes(b"dummy")
+        onnx_file = tmp_path / "model.onnx"
+        onnx_file.write_bytes(b"dummy")
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
         result = runner.invoke(app, [
             "eval", "export-check",
             "--adapter", str(adapter_dir),
-            "--exported", str(gguf_file),
+            "--exported", str(onnx_file),
             "--prompts", str(prompts),
         ])
         assert result.exit_code == EXIT_USAGE_ERROR
-        assert "standalone GGUF" in _clean_output(result.output)
+        assert "Unsupported format" in _clean_output(result.output)
 
     def test_cli_unsupported_format_path_with_markup_is_safe(self, tmp_path, monkeypatch):
         monkeypatch.chdir(tmp_path)
         adapter_dir, _ = self._setup_dirs(tmp_path)
-        gguf_file = tmp_path / "model[bold].gguf"
-        gguf_file.write_bytes(b"dummy")
+        onnx_file = tmp_path / "model[bold].onnx"
+        onnx_file.write_bytes(b"dummy")
         prompts = tmp_path / "prompts.txt"
         prompts.write_text("prompt 1\n", encoding="utf-8")
 
         result = runner.invoke(app, [
             "eval", "export-check",
             "--adapter", str(adapter_dir),
-            "--exported", str(gguf_file),
+            "--exported", str(onnx_file),
             "--prompts", str(prompts),
         ])
         assert result.exit_code == EXIT_USAGE_ERROR
@@ -930,6 +957,25 @@ class TestExportCheckCLI:
             assert f"Computed NLL for {stage} model is non-finite" in cleaned
             assert "deterministic stubs" not in cleaned
             assert "Failed to load models" not in cleaned
+
+
+@pytest.mark.parametrize("short_row", [[0, 1, 2], [1, 2, 0]], ids=["left-pad", "right-pad"])
+def test_hf_nll_only_scores_transitions_between_real_tokens(short_row):
+    torch = pytest.importorskip("torch")
+    ids = torch.tensor([short_row, [1, 2, 1]])
+    tokenizer = Mock(
+        pad_token_id=0, return_value={"input_ids": ids, "attention_mask": ids.ne(0).long()},
+    )
+    log_probs = torch.tensor([0.125, 0.125, 0.75]).log()
+    model = Mock(
+        config=SimpleNamespace(n_positions=16),
+        return_value=SimpleNamespace(logits=log_probs.expand(2, 3, 3)),
+    )
+
+    # The two sequences have three next-token targets in total: 2, 2 and 1.
+    expected = -(2 * math.log(0.75) + math.log(0.125)) / 3
+    loss = HFCausalLMEvaluator(model, tokenizer).compute_nll(["short", "long"])
+    assert loss == pytest.approx(expected)
 
 
 # ---------------------------------------------------------------------------

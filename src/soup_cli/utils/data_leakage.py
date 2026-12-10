@@ -1,5 +1,6 @@
 """Read-only input-text overlap between training and evaluation rows."""
 
+import hashlib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from itertools import islice
@@ -7,7 +8,7 @@ from typing import Any
 
 from soup_cli.utils.row_text import extract_row_text
 
-_ASSISTANT = frozenset({"assistant", "gpt", "chatgpt", "bot", "model"})
+_ASSISTANT = frozenset({"assistant", "ai", "gpt", "chatgpt", "bot", "model"})
 
 
 NEAR_MAX_ROWS = 10_000
@@ -72,8 +73,13 @@ def _word_shingles(text: str) -> set[bytes]:
     }
 
 
+def _text_digest(text: str) -> bytes:
+    """Return a fixed-size exact lookup key so the train index drops raw row strings."""
+    return hashlib.sha256(text.encode("utf-8", errors="surrogatepass")).digest()
+
+
 class _NearIndex:
-    def __init__(self, index: Mapping[str, tuple[int, int]], options: NearDuplicateOptions):
+    def __init__(self, options: NearDuplicateOptions):
         try:
             from datasketch import MinHash, MinHashLSH
         except ImportError as exc:
@@ -91,10 +97,15 @@ class _NearIndex:
         )
         self._rows: dict[int, tuple[int, set[bytes]]] = {}
         self._remaining_work = _NEAR_MAX_JACCARD_WORK
-        for text, (first, count) in index.items():
+
+    def add(self, first: int, count: int, text: str, *, is_new: bool) -> None:
+        if is_new:
             shingles = _word_shingles(text)
             self._rows[first] = (count, shingles)
             self._lsh.insert(first, self._minhash(shingles))
+        else:
+            _, shingles = self._rows[first]
+            self._rows[first] = (count, shingles)
 
     def _minhash(self, shingles: set[bytes]) -> Any:
         signature = self._empty_hash.copy()
@@ -129,8 +140,10 @@ class _NearIndex:
 def _without_response(messages: object) -> list:
     if not isinstance(messages, list) or any(not isinstance(x, Mapping) for x in messages):
         raise ValueError("conversation must be a list of message objects")
-    if messages and (messages[-1].get("role") or messages[-1].get("from")) in _ASSISTANT:
-        return messages[:-1]
+    if messages:
+        role = messages[-1].get("role") or messages[-1].get("from")
+        if isinstance(role, str) and role.strip().lower() in _ASSISTANT:
+            return messages[:-1]
     return messages
 
 
@@ -161,6 +174,26 @@ def _input_text(row: Mapping[str, Any]) -> str:
     return text
 
 
+def _build_exact_index(
+    train: Sequence[Mapping[str, Any]],
+    near: NearDuplicateOptions | None = None,
+) -> tuple[dict[bytes, tuple[int, int]], _NearIndex | None]:
+    """Index train inputs by SHA-256 digest without retaining full train strings."""
+    near_index = _NearIndex(near) if near is not None else None
+    index: dict[bytes, tuple[int, int]] = {}
+    for number, row in enumerate(train, 1):
+        try:
+            text = _input_text(row)
+        except (TypeError, ValueError) as error:
+            raise ValueError(f"train record {number}: {error}") from error
+        key = _text_digest(text)
+        first, count = index.get(key, (number, 0))
+        index[key] = (first, count + 1)
+        if near_index is not None:
+            near_index.add(first, count + 1, text, is_new=(count == 0))
+    return index, near_index
+
+
 def check_leakage(
     train: Sequence[Mapping[str, Any]],
     evaluation: Sequence[Mapping[str, Any]],
@@ -178,15 +211,7 @@ def check_leakage(
         raise ValueError("samples must be an integer in [0, 20]")
     if not train or not evaluation:
         raise ValueError("train and eval must both contain records")
-    index: dict[str, tuple[int, int]] = {}
-    for number, row in enumerate(train, 1):
-        try:
-            text = _input_text(row)
-        except (TypeError, ValueError) as error:
-            raise ValueError(f"train record {number}: {error}") from error
-        first, count = index.get(text, (number, 0))
-        index[text] = (first, count + 1)
-    near_index = _NearIndex(index, near) if near is not None else None
+    index, near_index = _build_exact_index(train, near=near)
     matched = 0
     examples = []
     for number, row in enumerate(evaluation, 1):
@@ -194,7 +219,7 @@ def check_leakage(
             text = _input_text(row)
         except (TypeError, ValueError) as error:
             raise ValueError(f"eval record {number}: {error}") from error
-        exact = index.get(text)
+        exact = index.get(_text_digest(text))
         if exact is not None:
             first, count = exact
             method, score = "exact", 1.0

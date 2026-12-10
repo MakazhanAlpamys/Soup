@@ -1,0 +1,35 @@
+Using Python 3.11.15 environment at: venv
+Resolved 29 packages in 2.10s
+Downloading nvidia-cudnn-cu12 (674.0MiB)
+Downloading nvidia-cusparselt-cu12 (273.9MiB)
+Downloading nvidia-nvshmem-cu12 (132.7MiB)
+Downloading cuda-bindings (5.8MiB)
+Downloading nvidia-cufile-cu12 (1.1MiB)
+Downloading nvidia-cusparse-cu12 (206.5MiB)
+Downloading nvidia-cufft-cu12 (190.9MiB)
+Downloading nvidia-cuda-nvrtc-cu12 (22.6MiB)
+Downloading nvidia-nccl-cu12 (276.3MiB)
+Downloading nvidia-cusolver-cu12 (150.9MiB)
+Downloading triton (188.5MiB)
+Downloading nvidia-cuda-cupti-cu12 (8.5MiB)
+Downloading nvidia-nvjitlink-cu12 (18.8MiB)
+Downloading nvidia-cublas-cu12 (374.9MiB)
+Downloading nvidia-curand-cu12 (53.7MiB)
+Downloading torch (804.6MiB)
+ Downloaded nvidia-cufile-cu12
+ Downloaded cuda-bindings
+ Downloaded nvidia-cuda-cupti-cu12
+ Downloaded nvidia-nvjitlink-cu12
+ Downloaded nvidia-cuda-nvrtc-cu12
+ Downloaded nvidia-curand-cu12
+ Downloaded nvidia-nvshmem-cu12
+ Downloaded nvidia-cusolver-cu12
+error: Failed to download `torch @
+       https://download-r2.pytorch.org/whl/cu126/torch-2.13.0%2Bcu126-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=0f4e49e334e24b552f694f6315e0676fb3f816fb0f727871b9c6d1f73784cc25`
+  cause: Request failed after 5 retries in 65.5s
+  cause: Failed to fetch:
+         https://download-r2.pytorch.org/whl/cu126/torch-2.13.0%2Bcu126-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=0f4e49e334e24b552f694f6315e0676fb3f816fb0f727871b9c6d1f73784cc25
+  cause: error sending request for url
+         (https://download-r2.pytorch.org/whl/cu126/torch-2.13.0%2Bcu126-cp311-cp311-manylinux_2_28_x86_64.whl#sha256=0f4e49e334e24b552f694f6315e0676fb3f816fb0f727871b9c6d1f73784cc25)
+  cause: client error (Connect)
+  cause: operation timed out

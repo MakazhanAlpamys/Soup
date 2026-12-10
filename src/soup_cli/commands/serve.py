@@ -630,16 +630,27 @@ def serve(
         )
         raise typer.Exit(1)
 
-    # The conversation log, the thumbs database and the feedback log live in the
-    # transformers app. The vLLM, SGLang and MII apps never receive them, so the
-    # flags used to be accepted and then do nothing: refuse instead.
+    # #1811 — the conversation log, the thumbs database, the feedback log,
+    # the structured-output constraint, the reasoning parser and the trace
+    # writer live in the transformers app. The vLLM, SGLang and MII apps never
+    # receive them, so the flags used to be accepted and then do nothing:
+    # refuse instead. ``structured_output`` is compared stripped and lowered,
+    # like ``validate_mode`` does, so ``off``, ``OFF`` and `` Off `` all mean
+    # "no constraint" and are not refused.
     if backend != "transformers":
-        for _flag, _value in (
-            ("--trace-log", trace_log),
-            ("--record-thumbs", record_thumbs),
-            ("--feedback-log", feedback_log),
+        for _flag, _given in (
+            (
+                "--structured-output",
+                (structured_output or "off").strip().lower() != "off",
+            ),
+            ("--json-schema", json_schema is not None),
+            ("--regex-pattern", regex_pattern is not None),
+            ("--reasoning-parser", reasoning_parser is not None),
+            ("--trace-log", trace_log is not None),
+            ("--record-thumbs", record_thumbs is not None),
+            ("--feedback-log", feedback_log is not None),
         ):
-            if _value is not None:
+            if _given:
                 console.print(
                     f"[red]{_flag} requires --backend transformers[/] "
                     f"(the {for_terminal(backend)} backend does not support it, so the "
@@ -1127,6 +1138,7 @@ def serve(
         # Load draft model for speculative decoding (transformers backend)
         draft_model = None
         draft_tokenizer = None
+        draft_uses_uad = False
         if speculative_model:
             from rich.markup import escape as _esc
 
@@ -1147,20 +1159,12 @@ def serve(
                 speculative_model, trust_remote_code=resolved_trust
             )
 
-            from soup_cli.utils.draft import (
-                same_tokenizer,
-                supports_universal_assisted_decoding,
-            )
-
-            if draft_tokenizer is not None and not same_tokenizer(tokenizer, draft_tokenizer):
-                if not supports_universal_assisted_decoding():
-                    console.print(
-                        "[red]Error: Target model and draft model have different tokenizers, "
-                        "which requires Universal Assisted Decoding. "
-                        "The installed transformers version does not support cross-tokenizer "
-                        "speculative decoding. Please upgrade transformers.[/]"
-                    )
-                    raise typer.Exit(1)
+            try:
+                draft_uses_uad = _draft_uses_uad(tokenizer, draft_tokenizer)
+            except RuntimeError as exc:
+                console.print(f"[red]Error: {_esc(str(exc))}[/]")
+                raise typer.Exit(1) from exc
+            if draft_uses_uad:
                 console.print(
                     f"[green]Cross-tokenizer speculative decoding enabled:[/] "
                     f"draft={_spec_display}, tokens={num_speculative_tokens} "
@@ -1292,6 +1296,7 @@ def serve(
             max_tokens_default=max_tokens_default,
             draft_model=draft_model,
             draft_tokenizer=draft_tokenizer,
+            draft_uses_uad=draft_uses_uad,
             num_speculative_tokens=num_speculative_tokens,
             adapter_map=adapter_map if adapter_map else None,
             peft_adapter_names=peft_adapter_names,
@@ -2297,6 +2302,23 @@ class _ClientInputError(ValueError):
     """
 
 
+def _draft_uses_uad(tokenizer, draft_tokenizer) -> bool:
+    """Resolve whether a loaded pair needs Universal Assisted Decoding."""
+    if draft_tokenizer is None:
+        return False
+    from soup_cli.utils.draft import same_tokenizer, supports_universal_assisted_decoding
+
+    if same_tokenizer(tokenizer, draft_tokenizer):
+        return False
+    if not supports_universal_assisted_decoding():
+        raise RuntimeError(
+            "Target model and draft model have different tokenizers, which requires "
+            "Universal Assisted Decoding. The installed transformers version does not "
+            "support cross-tokenizer speculative decoding. Please upgrade transformers."
+        )
+    return True
+
+
 def _generate_response(
     model,
     tokenizer,
@@ -2314,6 +2336,7 @@ def _generate_response(
     streamer: Any = None,
     stop_event: Any = None,
     stop_strings: Any = (),
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Generate a response from the model.
 
@@ -2362,20 +2385,11 @@ def _generate_response(
         if assistant_model is not None:
             gen_kwargs["assistant_model"] = assistant_model
             gen_kwargs["num_assistant_tokens"] = num_assistant_tokens
-            if assistant_tokenizer is not None:
-                from soup_cli.utils.draft import (
-                    same_tokenizer,
-                    supports_universal_assisted_decoding,
-                )
-
-                if not same_tokenizer(tokenizer, assistant_tokenizer):
-                    if not supports_universal_assisted_decoding():
-                        raise RuntimeError(
-                            "Universal Assisted Decoding (cross-tokenizer speculative decoding) "
-                            "requires transformers with cross-tokenizer support."
-                        )
-                    gen_kwargs["tokenizer"] = tokenizer
-                    gen_kwargs["assistant_tokenizer"] = assistant_tokenizer
+            if draft_uses_uad is None:
+                draft_uses_uad = _draft_uses_uad(tokenizer, assistant_tokenizer)
+            if draft_uses_uad:
+                gen_kwargs["tokenizer"] = tokenizer
+                gen_kwargs["assistant_tokenizer"] = assistant_tokenizer
         # v0.33.0 #53 — structured-output LogitsProcessor list (may be empty).
         if logits_processor:
             gen_kwargs["logits_processor"] = logits_processor
@@ -2459,6 +2473,7 @@ def _create_app(
     adapter_dir: Optional[str] = None,
     feedback_log_writer=None,
     native_runtime: Any = None,
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Create the FastAPI application with OpenAI-compatible endpoints.
 
@@ -2497,6 +2512,10 @@ def _create_app(
         check_local_request,
         check_own_origin,
     )
+
+    # Direct app construction also resolves the pair once, before accepting requests.
+    if draft_uses_uad is None:
+        draft_uses_uad = draft_model is not None and _draft_uses_uad(tokenizer, draft_tokenizer)
 
     def _check_local_request(request: Request) -> None:
         """Refuse tool / state-changing calls whose Host or Origin names another site."""
@@ -3138,6 +3157,7 @@ def _create_app(
                         model_name=model_name,
                         assistant_model=draft_model,
                         assistant_tokenizer=draft_tokenizer,
+                        draft_uses_uad=draft_uses_uad,
                         num_assistant_tokens=num_speculative_tokens,
                         trace_log_writer=record_writer,
                         started=stream_started,
@@ -3236,6 +3256,7 @@ def _create_app(
                                 top_p=request.top_p,
                                 assistant_model=draft_model,
                                 assistant_tokenizer=draft_tokenizer,
+                                draft_uses_uad=draft_uses_uad,
                                 num_assistant_tokens=num_speculative_tokens,
                                 logits_processor=processors or None,
                                 ngram_config=ngram_config,
@@ -4087,6 +4108,7 @@ def _stream_response(
     frames=None,
     model_getter=None,
     reservation=None,
+    draft_uses_uad: Optional[bool] = None,
 ):
     """Generator that yields SSE chunks for streaming responses.
 
@@ -4178,6 +4200,7 @@ def _stream_response(
                         top_p=top_p,
                         assistant_model=assistant_model,
                         assistant_tokenizer=assistant_tokenizer,
+                        draft_uses_uad=draft_uses_uad,
                         num_assistant_tokens=num_assistant_tokens,
                         logits_processor=logits_processor,
                         ngram_config=ngram_config,

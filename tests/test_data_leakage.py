@@ -80,6 +80,104 @@ def test_supported_prompt_formats(row):
     assert _check([row], [{"prompt": "q"}])["overlap_eval_rows"] == 1
 
 
+@pytest.mark.parametrize(
+    "row",
+    [
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "Assistant", "content": "answer"},
+            ]
+        },
+        {"conversations": [{"from": "human", "value": "q"}, {"from": "AI", "value": "answer"}]},
+        {"conversations": [{"from": "human", "value": "q"}, {"from": "ai", "value": "answer"}]},
+        {"conversations": [{"from": "human", "value": "q"}, {"from": "GPT", "value": "answer"}]},
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": " Model ", "content": "answer"},
+            ]
+        },
+        {
+            "chosen": [
+                {"role": "user", "content": "q"},
+                {"role": "Assistant", "content": "A"},
+            ],
+            "rejected": [
+                {"role": "user", "content": "q"},
+                {"from": "AI", "value": "B"},
+            ],
+        },
+    ],
+)
+def test_final_assistant_role_matching_is_case_insensitive_and_includes_ai(row):
+    assert _check([row], [{"prompt": "q"}])["overlap_eval_rows"] == 1
+    assert _check([row], [{"prompt": "Q"}])["overlap_eval_rows"] == 0
+
+
+def test_case_insensitive_role_drops_only_final_turn_and_ignores_non_string_roles():
+    def chat(history, response):
+        return {
+            "messages": [
+                {"role": "user", "content": "first"},
+                {"role": "Assistant", "content": history},
+                {"role": "user", "content": "last"},
+                {"role": "AI", "content": response},
+            ]
+        }
+
+    assert (
+        _check([chat("context A", "one")], [chat("context B", "one")])["overlap_eval_rows"] == 0
+    )
+    assert (
+        _check([chat("context A", "one")], [chat("context A", "two")])["overlap_eval_rows"] == 1
+    )
+    non_string_role = {
+        "messages": [
+            {"role": "user", "content": "q"},
+            {"role": ["assistant"], "content": "kept"},
+        ]
+    }
+    assert _check([non_string_role], [{"prompt": "q"}])["overlap_eval_rows"] == 0
+
+
+@pytest.mark.parametrize(
+    "train_row",
+    [
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "Assistant", "content": "train answer"},
+            ]
+        },
+        {
+            "conversations": [
+                {"from": "human", "value": "q"},
+                {"from": "AI", "value": "train answer"},
+            ]
+        },
+        {
+            "messages": [
+                {"role": "user", "content": "q"},
+                {"role": "assistant", "content": "train answer"},
+            ]
+        },
+    ],
+)
+def test_cli_reports_overlap_for_capitalized_assistant_and_ai_roles(
+    tmp_path, monkeypatch, train_row
+):
+    result = _cli(
+        tmp_path,
+        monkeypatch,
+        [train_row],
+        [{"prompt": "q", "response": "eval answer"}],
+        "--json",
+    )
+    assert result.exit_code == 2, result.output
+    assert json.loads(result.stdout)["overlap_eval_rows"] == 1
+
+
 def test_multiturn_history_is_part_of_the_prompt():
     def chat(history, response):
         return {
@@ -183,6 +281,65 @@ def test_bad_input_cli_returns_three(tmp_path, monkeypatch, broken, reason):
     )
     assert result.exit_code == 3, result.output
     assert _plain(result.output) == f"Leakage input error: {reason}"
+
+
+def test_exact_index_stores_fixed_size_digests_instead_of_full_train_texts():
+    from soup_cli.utils.data_leakage import _build_exact_index
+
+    first_text = "x" * 65_536
+    second_text = "y" * 65_536
+    train = [{"prompt": first_text}, {"prompt": first_text}, {"prompt": second_text}]
+    index, near_index = _build_exact_index(train)
+    assert near_index is None
+    assert len(index) == 2
+    assert all(isinstance(key, bytes) and len(key) == 32 for key in index)
+    assert sorted(index.values()) == [(1, 2), (3, 1)]
+
+    report = _check(train, [{"prompt": first_text}, {"prompt": first_text[:-1] + "z"}])
+    assert report["overlap_eval_rows"] == 1
+    assert report["samples"] == [
+        {
+            "train_row": 1,
+            "eval_row": 1,
+            "train_matches": 2,
+            "prompt_preview": "x" * 160,
+        }
+    ]
+
+
+@pytest.mark.parametrize(
+    "target,error,expected,extra",
+    [
+        (
+            "soup_cli.utils.data_leakage.check_leakage",
+            MemoryError(),
+            "out of memory while checking leakage; use a smaller split",
+            ("--json",),
+        ),
+        (
+            "soup_cli.utils.data_score.load_jsonl_rows",
+            MemoryError("index allocation failed"),
+            "index allocation failed",
+            ("--json",),
+        ),
+        (
+            "soup_cli.utils.data_leakage.load_near_rows",
+            MemoryError(),
+            "out of memory while checking leakage; use a smaller split",
+            ("--near-duplicates", "--json"),
+        ),
+    ],
+)
+def test_memory_error_cli_returns_three_with_named_refusal(
+    tmp_path, monkeypatch, target, error, expected, extra
+):
+    def _boom(*_args, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(target, _boom)
+    result = _cli(tmp_path, monkeypatch, [{"text": "q"}], [{"text": "q"}], *extra)
+    assert result.exit_code == 3, result.output
+    assert _plain(result.output) == f"Leakage input error: {expected}"
 
 
 def test_sample_option_misuse_uses_gate_exit_three(tmp_path, monkeypatch):

@@ -8,6 +8,7 @@ sub-command rather than re-entering the Typer app in-process (matches the
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from typing import Optional
 
@@ -18,6 +19,7 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
+from soup_cli.utils.paths import quote_path
 from soup_cli.utils.terminal import strip_control
 
 console = Console()
@@ -26,6 +28,16 @@ console = Console()
 def _print_error(label: str, exc: BaseException) -> None:
     # A Text is not parsed as markup and has no emoji codes, so the message is shown as typed.
     console.print(Text.assemble((label, "red"), " ", strip_control(exc)))
+
+
+def _print_predictions_decode_error(predictions: str) -> None:
+    name = strip_control(os.path.basename(predictions))
+    console.print(
+        Text.assemble(
+            ("Predictions read failed:", "red"),
+            f" cannot read {quote_path(name)} as UTF-8. Save it as UTF-8 and retry.",
+        )
+    )
 
 
 app = typer.Typer(no_args_is_help=True)
@@ -260,7 +272,6 @@ def eval(
     parameters. With ``--sandbox`` each heuristic-passing row is also
     *executed* against a generated mock of the endpoint.
     """
-    import os
     import stat as _stat
 
     from soup_cli.utils.agent_forge import load_spec_file, parse_spec
@@ -325,6 +336,9 @@ def eval(
                         ]
                         if not invalid:
                             args_ok += 1
+    except UnicodeDecodeError as exc:
+        _print_predictions_decode_error(predictions)
+        raise typer.Exit(1) from exc
     except OSError as exc:
         _print_error("Predictions read failed:", exc)
         raise typer.Exit(1) from exc
@@ -406,6 +420,9 @@ def _eval_sandbox(predictions: str, tool_to_endpoint: dict, max_pred_lines: int)
                     arguments=args,
                 )
                 counts[cls] = counts.get(cls, 0) + 1
+    except UnicodeDecodeError as exc:
+        _print_predictions_decode_error(predictions)
+        raise typer.Exit(1) from exc
     except OSError as exc:
         _print_error("Predictions read failed:", exc)
         raise typer.Exit(1) from exc

@@ -158,6 +158,13 @@ soup export --model ./output --format gguf --no-install-deps --verbose
 
 Supported quantizations: `q4_0`, `q4_k_m`, `q5_k_m`, `q8_0`, `f16`, `f32`
 
+When export merges a LoRA adapter, it checks the local base model's `config.json`
+and the adapter's `tokenizer_config.json` independently. TorchAO export of a full
+local checkpoint checks both files in that checkpoint. Export can use a native
+Transformers model config or tokenizer when local metadata includes an `auto_map`
+entry. A tokenizer that has only a custom mapping requires explicit
+`--trust-remote-code`.
+
 GGUF export prints phase lines for toolchain lookup, dependency checking, adapter
 merge when needed, conversion and quantization when needed. `--verbose` additionally
 streams the converter and quantizer's combined stdout/stderr as lines arrive; the
@@ -903,6 +910,13 @@ soup serve --model meta-llama/Llama-3.1-70B-Instruct --backend vllm --auto-spec
 
 Cross-tokenizer speculative decoding is supported on the Transformers backend via Universal Assisted Decoding (UAD). When target and draft models use different tokenizers, Soup loads the draft tokenizer and routes through Transformers' cross-tokenizer candidate generator. This requires a `transformers` version supporting cross-tokenizer assisted decoding (Soup raises a clear error if the installed version lacks this capability). Same-tokenizer pairs continue using the native single-tokenizer assisted generation path.
 
+Soup compares the loaded tokenizer pair once at server startup. Both ordinary and streaming
+requests reuse that decision. Transformers may still read the vocabularies to initialize its
+own translation table on the first sampled cross-tokenizer request.
+Transformers 5.16.1 also checks the models' configured vocabulary sizes. With equal sizes it
+rejects a cross-tokenizer request even if token IDs differ. With different sizes it requires
+both tokenizers, even if they have identical token IDs.
+
 ### Train + measure your own draft (`soup draft`)
 
 The question nobody answers before enabling speculative decoding: *would the draft actually
@@ -949,7 +963,9 @@ instead, add `--sweep-k 1,2,3,5,8` (at most 8 values). It times assisted generat
 reports the measured best k beside the modelled one. The numbers are a single greedy run, and
 `soup serve` samples at temperature 0.7 by default, so treat the best k as a starting point.
 
-*Note: For cross-tokenizer drafts, the measured acceptance rate is a strict lower bound. A token boundary merge between the prompt and the first generated token can cause the score to read up to `1/n_gen` lower than its true value, but it will never over-report.*
+For cross-tokenizer drafts, Soup credits complete target tokens covered by the matching prefix of
+each proposal round. A mismatch ends credit for that round. A target token whose alignment cannot
+be verified stays in the denominator and earns no credit.
 
 `distill` runs logit KD through the existing `task: distill` trainer and emits a **dense** model
 (a PEFT adapter directory cannot be loaded as an `assistant_model`). When draft and target share a
@@ -958,8 +974,15 @@ automatically routes through cross-tokenizer Universal Logit Distillation (`uld_
 A `soup shrink` output makes a good draft base: same tokenizer by construction.
 
 **Cross-tokenizer measurement.** When tokenizers differ, raw token IDs cannot be compared directly.
-`soup draft measure` automatically detects mismatched tokenizers and evaluates acceptance by aligning
-decoded character spans (`count_accepted_spans`). For both same-tokenizer and cross-tokenizer pairs,
+Soup compares raw IDs only when both tokenizers report the same base vocabulary size, the same
+token-to-ID map (including added tokens), and matching encodings on its five probe strings.
+`soup draft measure` checks the draft's decoded continuation from the verified target prefix.
+After a mismatch, later tokens can earn credit when proposed again from the corrected prefix.
+JSON reports identify the method in `scoring_method` (`cross_tokenizer_prefix_v1` or
+`shared_token_ids_v1`). Older reports without this field retain their recorded values.
+An older cross-tokenizer score can be higher than a rerun. To update a CI baseline, rerun
+the same model and tokenizer revisions with the same prompts and generation settings.
+For both same-tokenizer and cross-tokenizer pairs,
 target generation neutralizes only `repetition_penalty` with `repetition_penalty=1.0` (Refs #345) so that draft proposals
 and target continuations are evaluated under consistent argmax rules; other generation processors
 (`no_repeat_ngram_size`, `encoder_repetition_penalty`, `min_new_tokens`, `bad_words_ids`, `suppress_tokens`,
@@ -1130,6 +1153,8 @@ soup serve --model ./output --structured-output regex --regex-pattern '\d{3}-\d{
 
 The `validate_json_schema` helper caps serialised size at 64KB and requires a top-level `type` field so malformed schemas fail fast at server startup, not per-request.
 
+Structured output, `--reasoning-parser`, `--trace-log` and `--record-thumbs` are applied on `--backend transformers` only. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused with exit 2, naming the flag, instead of serving unconstrained, unparsed, untraced responses (#1811).
+
 ### Continuous-Batching Dashboard + `/metrics`
 
 Track live server health:
@@ -1205,7 +1230,7 @@ still records the URL it was given.
 
 **Pages:**
 - **Dashboard** — view all experiment runs, loss charts, system info, multi-run comparison
-- **New Training** — create configs from templates or 187 ready-made recipes, validate, start training with live SSE log streaming and progress bar
+- **New Training** — create configs from templates or 188 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
 
@@ -1214,7 +1239,7 @@ still records the URL it was given.
 - **Enhanced Metrics** — 2x2 chart grid (loss, LR, grad_norm, throughput) + GPU memory chart, eval results table
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
-- **Config Builder** — recipe dropdown (187 recipes), config schema API for dynamic form generation
+- **Config Builder** — recipe dropdown (188 recipes), config schema API for dynamic form generation
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false
@@ -1313,7 +1338,7 @@ curl http://localhost:8000/v1/feedback -H "Content-Type: application/json" -d '{
 - **Ids:** the id is checked against the ids this process issued, not against the trace log (which is not read per request), so it works with or without `--trace-log`. The loop's own internal check (`X-Soup-Internal`) issues no id.
 - `POST /v1/thumbs` and `--record-thumbs` are unchanged.
 
-`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang` or `mii` they are refused at startup (exit 2, naming the flag) instead of being ignored.
+`--trace-log`, `--record-thumbs` and `--feedback-log` belong to the Transformers backend. With `--backend vllm`, `sglang`, `mii` or `mlx` they are refused at startup (exit 2, naming the flag) instead of being ignored.
 
 
 ## Internal Calls (`X-Soup-Internal`)
@@ -1357,6 +1382,8 @@ soup quantize ./out --to onnx -o ./out-onnx
 ```
 
 Prints the equivalent `soup export …` invocation (escaped via `shlex.quote`) for copy-paste. Intentionally does NOT in-process call `soup export` — Typer commands aren't safe to re-enter.
+
+Under `--to gguf`, `--bits` maps widths to `soup export --quant` defaults (`4` → `q4_k_m`, `5` → `q5_k_m`, `8` → `q8_0`, `16` → `f16`) and exits `2` for other widths; pass `q4_0` or `f32` directly to `soup export --quant` when needed. For `--to onnx` and `--to tensorrt`, `--bits` retains the `[1, 16]` check.
 
 
 ## Llama.cpp Proxy

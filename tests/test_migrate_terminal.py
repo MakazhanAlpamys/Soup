@@ -1,5 +1,6 @@
 """soup migrate prints the paths it was given as typed, not as Rich markup."""
 
+import shlex
 from pathlib import Path
 
 import pytest
@@ -7,6 +8,7 @@ from rich.console import Console
 from typer.testing import CliRunner
 
 from soup_cli.cli import app
+from soup_cli.commands.migrate import _next_train_hint
 from tests._windows_filenames import skip_colon_on_windows
 from tests.conftest import strip_ansi
 from tests.test_migrate import LLAMA_FACTORY_SFT
@@ -43,8 +45,20 @@ def source(tmp_path, monkeypatch) -> Path:
     return path
 
 
-@pytest.mark.parametrize("name", ["soup.yaml", "[red]soup.yaml", "[/].yaml", COLON_NAME])
-def test_migrate_reports_literal_output_path_after_writing(source, name):
+@pytest.mark.parametrize(
+    ("name", "argument"),
+    [
+        ("soup.yaml", "soup.yaml"),
+        ("[red]soup.yaml", '"[red]soup.yaml"'),
+        ("[/].yaml", '"[/].yaml"'),
+        pytest.param(
+            "missing:warning:.yaml",
+            "missing:warning:.yaml",
+            marks=skip_colon_on_windows,
+        ),
+    ],
+)
+def test_migrate_reports_literal_output_path_after_writing(source, name, argument):
     output = Path(name)
     output.parent.mkdir(parents=True, exist_ok=True)
 
@@ -55,7 +69,7 @@ def test_migrate_reports_literal_output_path_after_writing(source, name):
     text = _plain(result)
     # The receipt echoes the CLI argument, including its original separator spelling.
     assert f"Config written to {name}" in text
-    assert f"soup train --config {name}" in text
+    assert f"Next: soup train --config {argument}" in text
 
 
 def test_migrate_strips_controls_only_from_displayed_output_path(source):
@@ -67,7 +81,8 @@ def test_migrate_strips_controls_only_from_displayed_output_path(source):
     assert "meta-llama/Llama-3.1-8B-Instruct" in output.read_text(encoding="utf-8")
     text = _plain(result)
     assert "Config written to [bold]config.yaml" in text
-    assert "soup train --config [bold]config.yaml" in text
+    assert "Next: pass the path above as --config to soup train. Quote it for your shell." in text
+    assert "Next: soup train --config" not in text
     assert "\x9b" not in text and "\u202e" not in text
 
 
@@ -225,3 +240,90 @@ def test_migrate_warnings_are_shown_as_typed(source, monkeypatch, warning):
     text = _plain(result)
     assert f"! {warning.replace(_CONTROLS, '')}" in text
     assert "\x9b" not in text and "\u202e" not in text
+
+
+def test_migrate_hint_quotes_spaced_output_path_on_one_line(source, monkeypatch):
+    monkeypatch.setattr("soup_cli.commands.migrate.console", Console(width=40, height=100))
+    output = Path("run configs") / "my soup.yaml"
+    output.parent.mkdir()
+
+    result = _migrate(str(source), "--output", str(output), "--yes")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert output.is_file()
+    lines = strip_ansi(result.output).splitlines()
+    hint = next(line.removeprefix("Next: ") for line in lines if line.startswith("Next: "))
+    assert hint == f'soup train --config "{output.as_posix()}"'
+    assert shlex.split(hint) == ["soup", "train", "--config", output.as_posix()]
+
+
+def test_migrate_hint_quotes_markup_and_shell_metacharacters(source):
+    output = Path("run configs") / "config [green]&.yaml"
+    output.parent.mkdir()
+
+    result = _migrate(str(source), "--output", str(output), "--yes")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert output.is_file()
+    lines = strip_ansi(result.output).splitlines()
+    hint = next(line.removeprefix("Next: ") for line in lines if line.startswith("Next: "))
+    assert hint == f'soup train --config "{output.as_posix()}"'
+    assert shlex.split(hint) == ["soup", "train", "--config", output.as_posix()]
+
+
+def test_migrate_hint_uses_prose_for_shell_specific_output(source):
+    output = Path("config %done%.yaml")
+
+    result = _migrate(str(source), "--output", str(output), "--yes")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert output.is_file()
+    lines = strip_ansi(result.output).splitlines()
+    assert "✓ Config written to config %done%.yaml" in lines
+    assert "Next: pass the path above as --config to soup train. Quote it for your shell." in (
+        lines
+    )
+    assert not any(line.startswith("Next: soup train --config") for line in lines)
+
+
+@pytest.mark.parametrize(
+    ("output_path", "windows_separators", "expected"),
+    [
+        (
+            r"C:\Users\me\demo\soup.yaml",
+            True,
+            "Next: soup train --config C:/Users/me/demo/soup.yaml",
+        ),
+        (
+            r"C:\Users\me\demo run\soup.yaml",
+            True,
+            'Next: soup train --config "C:/Users/me/demo run/soup.yaml"',
+        ),
+        (
+            r"C:\Users\me\demo %TMP%\soup.yaml",
+            True,
+            "Next: pass the path above as --config to soup train. Quote it for your shell.",
+        ),
+        (
+            r"demo\run/soup.yaml",
+            False,
+            "Next: pass the path above as --config to soup train. Quote it for your shell.",
+        ),
+        (
+            "demo/soup.yaml",
+            False,
+            "Next: soup train --config demo/soup.yaml",
+        ),
+    ],
+    ids=[
+        "windows-plain",
+        "windows-spaces",
+        "windows-percent-prose",
+        "posix-backslash-prose",
+        "posix-plain",
+    ],
+)
+def test_migrate_next_train_hint_windows_and_posix_quoting(
+    output_path, windows_separators, expected
+):
+    assert _next_train_hint(output_path, windows_separators=windows_separators).plain == expected
