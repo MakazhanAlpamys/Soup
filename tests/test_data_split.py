@@ -367,6 +367,67 @@ class TestStratifiedSplitExactCounts:
         assert len(all_text) == len(set(all_text)) == 90
         assert set(all_text) == {f"sample {index}" for index in range(90)}
 
+    def test_stratify_keeps_int_and_string_categories_separate(
+        self, tmp_path
+    ):
+        """JSON int 1 and string "1" must stay separate strata (#3731).
+
+        Ten rows each of int ``1``, string ``"1"`` and control string ``"2"``,
+        split 3/3 absolute: each stratum contributes exactly one row to val
+        and one to test. On the old ``str()`` grouping the two ``"1"`` spellings
+        merged, so val could hold two rows of one type and none of the other.
+        """
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        data_file = tmp_path / "data.jsonl"
+        lines = []
+        for index in range(10):
+            lines.append(json.dumps({"text": f"int-1-{index}", "category": 1}))
+        for index in range(10):
+            lines.append(json.dumps({"text": f"str-1-{index}", "category": "1"}))
+        for index in range(10):
+            lines.append(json.dumps({"text": f"str-2-{index}", "category": "2"}))
+        data_file.write_text("\n".join(lines), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(data_file),
+                "--val", "3", "--test", "3",
+                "--stratify", "category", "--seed", "0", "--absolute",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        train = _read_jsonl(tmp_path / "data_train.jsonl")
+        val_rows = _read_jsonl(tmp_path / "data_val.jsonl")
+        test_rows = _read_jsonl(tmp_path / "data_test.jsonl")
+        assert (len(train), len(val_rows), len(test_rows)) == (24, 3, 3)
+
+        def category_counts(rows):
+            counts = {}
+            for row in rows:
+                key = (type(row["category"]).__name__, row["category"])
+                counts[key] = counts.get(key, 0) + 1
+            return counts
+
+        assert category_counts(val_rows) == {
+            ("int", 1): 1, ("str", "1"): 1, ("str", "2"): 1,
+        }
+        assert category_counts(test_rows) == {
+            ("int", 1): 1, ("str", "1"): 1, ("str", "2"): 1,
+        }
+        assert category_counts(train) == {
+            ("int", 1): 8, ("str", "1"): 8, ("str", "2"): 8,
+        }
+
+        all_text = [
+            row["text"] for split in (train, val_rows, test_rows) for row in split
+        ]
+        assert len(all_text) == len(set(all_text)) == 30
+
     def test_small_strata_respect_capacity_and_redistribute(self):
         from soup_cli.commands.data import _stratified_split
 

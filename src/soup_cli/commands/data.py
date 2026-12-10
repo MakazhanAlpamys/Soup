@@ -1642,6 +1642,20 @@ def _get_semantic_labels(
     return [f"cluster_{label}" for label in labels]
 
 
+def _stratify_group_key(value: object) -> tuple[str, object]:
+    """Grouping key for one stratify value that keeps JSON scalar types apart.
+
+    A bare ``str()`` would merge JSON ``1`` and ``"1"`` into one group, so the
+    key is tagged with the value's type name (``bool`` stays apart from
+    ``int`` because ``type(True)`` is ``bool``). Non-scalar values (lists,
+    dicts) fall back to a stable JSON rendering so they still group
+    deterministically.
+    """
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return (type(value).__name__, value)
+    return ("json", json.dumps(value, sort_keys=True, default=str))
+
+
 def _stratified_split(
     data: list, val_count: int, test_count: int,
     stratify_keys: str | list[str], seed: int | None = None,
@@ -1652,14 +1666,19 @@ def _stratified_split(
     With an explicit seed it shares the start of the stream used to shuffle
     the first group, but does not advance the row RNG, so the shuffle within
     each group matches v0.78.0. With ``seed=None``, both RNGs stay unseeded.
+
+    The explicit-field path groups by :func:`_stratify_group_key`, so JSON
+    scalars that only differ in type (``1`` vs ``"1"``) stay separate groups;
+    the split allocation and the missing-field (``"unknown"``) policy are
+    unchanged.
     """
     # Group by stratify keys
-    groups: dict[str, list[int]] = {}
+    groups: dict[object, list[int]] = {}
     for idx, row in enumerate(data):
         if isinstance(stratify_keys, list):
             key = str(stratify_keys[idx])
         else:
-            key = str(row.get(stratify_keys, "unknown"))
+            key = _stratify_group_key(row.get(stratify_keys, "unknown"))
         groups.setdefault(key, []).append(idx)
 
     rng = random.Random(seed)
