@@ -1642,6 +1642,22 @@ def _get_semantic_labels(
     return [f"cluster_{label}" for label in labels]
 
 
+def _category_key(value) -> tuple:
+    """Grouping key that keeps JSON-distinct values distinct.
+
+    ``str()`` collapses the JSON integer ``1`` and the JSON string ``"1"``
+    into one group; pairing the value's JSON type with the value keeps the
+    categories separate so a validation slice cannot omit one of them.
+    Unhashable JSON containers (lists/objects) fall back to a canonical
+    JSON rendering.
+    """
+    try:
+        hash(value)
+        return (type(value).__name__, value)
+    except TypeError:
+        return (type(value).__name__, json.dumps(value, sort_keys=True))
+
+
 def _stratified_split(
     data: list, val_count: int, test_count: int,
     stratify_keys: str | list[str], seed: int | None = None,
@@ -1654,12 +1670,12 @@ def _stratified_split(
     each group matches v0.78.0. With ``seed=None``, both RNGs stay unseeded.
     """
     # Group by stratify keys
-    groups: dict[str, list[int]] = {}
+    groups: dict[tuple, list[int]] = {}
     for idx, row in enumerate(data):
         if isinstance(stratify_keys, list):
             key = str(stratify_keys[idx])
         else:
-            key = str(row.get(stratify_keys, "unknown"))
+            key = _category_key(row.get(stratify_keys, "unknown"))
         groups.setdefault(key, []).append(idx)
 
     rng = random.Random(seed)
