@@ -942,3 +942,58 @@ class TestMissingStratifyField:
         assert res_ok.exit_code == 0, res_ok.output
         ok_val = Counter(row["category"] for row in _read_jsonl(tmp_path / "correct_val.jsonl"))
         assert ok_val == {"a": 1, "b": 1}
+
+
+class TestStratifyKeepsJsonTypesDistinct:
+    """#3731: --stratify must not merge the JSON integer 1 and the string "1"."""
+
+    def test_two_row_val_takes_one_row_per_json_type(self, tmp_path, monkeypatch):
+        from collections import Counter
+
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        rows = [{"id": i, "category": 1 if i < 5 else "1"} for i in range(10)]
+        src = tmp_path / "mixed.jsonl"
+        src.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(src),
+                "--absolute", "--val", "2", "--test", "0", "--seed", "42",
+                "--stratify", "category",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        val_rows = _read_jsonl(tmp_path / "mixed_val.jsonl")
+        assert len(val_rows) == 2
+        types = Counter(type(row["category"]).__name__ for row in val_rows)
+        assert types == {"int": 1, "str": 1}
+        # Output retains the original JSON types.
+        assert all(
+            (row["category"] == 1) != (row["category"] == "1") for row in val_rows
+        )
+
+    def test_output_preserves_original_json_types(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        rows = [{"id": i, "category": 1 if i < 5 else "1"} for i in range(10)]
+        src = tmp_path / "mixed.jsonl"
+        src.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            app,
+            ["data", "split", str(src), "--val", "20", "--stratify", "category"],
+        )
+        assert result.exit_code == 0, result.output
+        val_rows = _read_jsonl(tmp_path / "mixed_val.jsonl")
+        assert {row["category"] for row in val_rows} == {1, "1"}
+        train_rows = _read_jsonl(tmp_path / "mixed_train.jsonl")
+        assert all(row["category"] in (1, "1") for row in train_rows)
