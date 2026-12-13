@@ -291,6 +291,25 @@ def test_nll_batches_cannot_reorder_export_check_prompts(use_factories):
     assert prompts == original_order
 
 
+def test_failing_nll_callback_cannot_empty_the_callers_retry_batch():
+    prompts = ["First", "Second"]
+
+    def consume_batch(texts):
+        texts.clear()
+        raise RuntimeError("evaluation interrupted")
+
+    evaluator = FunctionModelEvaluator(lambda prompt: prompt, nll_fn=consume_batch)
+    with pytest.raises(RuntimeError, match="evaluation interrupted"):
+        run_export_check(
+            base_gen=evaluator,
+            ref_gen=evaluator,
+            exported_gen=evaluator,
+            prompts=prompts,
+        )
+
+    assert prompts == ["First", "Second"]
+
+
 class TestRunExportCheck:
     def test_intact_adapter_passes(self):
         def base_gen(_prompt: str) -> str:
