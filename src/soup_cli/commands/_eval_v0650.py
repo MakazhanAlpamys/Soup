@@ -533,7 +533,7 @@ def register(app: typer.Typer, console: Console) -> None:
             f"Model: [bold]{escape(model)}[/]\n"
             f"Profile: [bold]{escape(plan.size)}[/]\n"
             f"Selected: {len(plan.item_ids)} / {plan.total_items}\n"
-            f"Approx cost cut: {plan.cost_ratio:.1%}",
+            f"Approx cost cut: {1.0 - plan.cost_ratio:.1%}",
             title="IRT Subset",
             border_style="green",
         ))
