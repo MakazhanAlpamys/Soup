@@ -978,6 +978,34 @@ class TestStratifyKeepsJsonTypesDistinct:
             (row["category"] == 1) != (row["category"] == "1") for row in val_rows
         )
 
+    def test_unhashable_json_container_categories_stay_distinct(self, tmp_path, monkeypatch):
+        """The json.dumps fallback must also keep [1] and ["1"] separate."""
+        from collections import Counter
+
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        rows = [{"id": i, "category": [1] if i < 5 else ["1"]} for i in range(10)]
+        src = tmp_path / "mixed.jsonl"
+        src.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(src),
+                "--absolute", "--val", "2", "--test", "0", "--seed", "42",
+                "--stratify", "category",
+            ],
+        )
+        assert result.exit_code == 0, result.output
+
+        val_rows = _read_jsonl(tmp_path / "mixed_val.jsonl")
+        assert len(val_rows) == 2
+        rendered = Counter(json.dumps(row["category"]) for row in val_rows)
+        assert rendered == {"[1]": 1, '["1"]': 1}
+
     def test_output_preserves_original_json_types(self, tmp_path, monkeypatch):
         from typer.testing import CliRunner
 
