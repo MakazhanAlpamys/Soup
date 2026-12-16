@@ -160,7 +160,8 @@ def validate_and_stats(
             except _DROP_EXCEPTIONS as exc:
                 invalid_count += 1
                 if len(sample_reasons) < _MAX_REASON_SAMPLES:
-                    row_number = row_numbers[idx] if row_numbers is not None else idx + 1
+                    # Without a source map, preserve the SDK's zero-based row index.
+                    row_number = row_numbers[idx] if row_numbers is not None else idx
                     sample_reasons.append(f"row {row_number}: {exc}")
             else:
                 empty_turns = count_empty_assistant_turns(converted)
