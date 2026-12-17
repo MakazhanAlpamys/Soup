@@ -328,6 +328,7 @@
     "training.use_mod": false,
     "training.use_ring_attention": false,
     "training.verifiable_domain": null,
+    "training.verified_resume": false,
     "training.vision_grpo": false,
     "training.vllm_sleep_mode": false,
     "training.warmup_auto": false,

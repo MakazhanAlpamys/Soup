@@ -1968,6 +1968,18 @@ def train(
         )
         raise typer.Exit(1)
 
+    # #3705 — verified resume is a Transformers SFT contract. Refuse here,
+    # before any data is read, rather than letting the flag sit silently
+    # ignored on a backend or task that never checks it.
+    if cfg.training.verified_resume and not (
+        cfg.task == "sft" and cfg.backend == "transformers"
+    ):
+        console.print(
+            "[red]training.verified_resume covers Transformers SFT only.[/] "
+            "Remove it, or run task: sft on backend: transformers."
+        )
+        raise typer.Exit(1)
+
     # An unregistered data.chat_template name raises KeyError in the trainer,
     # after the model has loaded. Check it before anything is downloaded.
     from soup_cli.data.chat_templates import resolve_chat_template
