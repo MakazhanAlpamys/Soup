@@ -1299,15 +1299,13 @@ class TestReLoRAResumeRefusal:
             encoding="utf-8",
         )
 
-    def test_local_resume_is_rejected_before_checkpoint_resolution(
-        self, tmp_path, monkeypatch
-    ):
+    def test_local_non_bundle_resume_is_rejected(self, tmp_path):
         cfg = tmp_path / "soup.yaml"
         self._write_config(cfg)
-        monkeypatch.setattr(
-            "soup_cli.commands.train._resolve_resume_or_exit",
-            lambda *_args, **_kwargs: pytest.fail("checkpoint resolution should not run"),
-        )
+        checkpoint = tmp_path / "checkpoint-20"
+        checkpoint.mkdir()
+        # An adapter-only checkpoint has no ReLoRA training-state manifest.
+        (checkpoint / "adapter_config.json").write_text("{}", encoding="utf-8")
         result = runner.invoke(
             app,
             [
@@ -1315,12 +1313,12 @@ class TestReLoRAResumeRefusal:
                 "--config",
                 str(cfg),
                 "--resume",
-                str(tmp_path / "checkpoint"),
+                str(checkpoint),
                 "--dry-run",
             ],
         )
         assert result.exit_code == 1, (result.output, repr(result.exception))
-        assert "cannot resume" in result.output.lower()
+        assert "can resume only from a relora training-state" in result.output.lower()
         assert "relora_steps" in result.output
 
     def test_hf_resume_is_rejected_before_download(self, tmp_path, monkeypatch):

@@ -1365,6 +1365,44 @@ def prepare_lisa_checkpoint(trainer: Any, tcfg: Any, checkpoint_dir: str | None)
     callback.prepare_checkpoint(trainer.model, checkpoint_dir)
 
 
+def prepare_relora_checkpoint(trainer: Any, tcfg: Any, checkpoint_dir: str | None) -> None:
+    """Validate and stage only ReLoRA's checkpoint state before Trainer runs.
+
+    Mirrors :func:`prepare_lisa_checkpoint` (#3704): finds the one attached
+    :class:`ReLoRACallback`, checks its policy is the run's policy, then lets
+    the callback validate the training-state bundle and restore the
+    accumulated base weights and restart counters. A missing, corrupt or
+    mismatched bundle refuses here, before the Trainer takes another step.
+    """
+    if getattr(tcfg, "relora_steps", None) is None:
+        return
+    if checkpoint_dir is None:
+        return
+    from soup_cli.utils.relora import ReLoRACallback, ReLoRAPolicy
+    from soup_cli.utils.relora_checkpoint import ReLoRACheckpointError
+
+    callbacks = [
+        cb for cb in trainer.callback_handler.callbacks if isinstance(cb, ReLoRACallback)
+    ]
+    if len(callbacks) != 1:
+        raise RuntimeError(
+            "ReLoRA checkpoint preparation requires exactly one ReLoRA callback"
+        )
+    (callback,) = callbacks
+    expected = ReLoRAPolicy(
+        steps=int(tcfg.relora_steps),
+        warmup_ratio=float(tcfg.relora_warmup_ratio),
+        reset_optimizer=bool(tcfg.relora_reset_optimizer),
+        prune_ratio=float(tcfg.relora_prune_ratio),
+    )
+    if callback.policy != expected:
+        raise ReLoRACheckpointError(
+            "attached ReLoRA callback policy does not match the current "
+            "training policy. Set up a new trainer after changing ReLoRA settings."
+        )
+    callback.prepare_checkpoint(trainer.model, checkpoint_dir)
+
+
 def attach_curriculum_callback(
     trainer: Any,
     tcfg: Any,

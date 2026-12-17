@@ -565,9 +565,19 @@ retained for backward-compatible YAML but no longer prunes adapter weights.
 After training, Soup merges the active adapter into the already-accumulated
 in-memory base and saves the final output as a standalone dense model. Load or
 export that output directly; do not run `soup merge` on it. Intermediate
-checkpoint directories remain trainer artifacts, and `--resume` / `--hf-resume`
-are refused when `relora_steps` is configured because those checkpoints do not
-encode the accumulated restart state.
+checkpoint directories remain trainer artifacts. Since v0.78, a checkpoint
+directory can resume a ReLoRA run, but only when it carries a ReLoRA
+training-state bundle: each periodic `checkpoint-N` also saves the accumulated
+base weights (`relora_base.safetensors`), the current adapter factors
+(`relora_adapter.safetensors` — a restart re-initializes them, so only the
+saved values reproduce the run), and a versioned manifest
+(`relora_state.json`), and the restart counters ride in `trainer_state.json`.
+`--resume <checkpoint>` accepts such a bundle when its policy matches the
+run's; an adapter-only checkpoint, a policy mismatch, or a missing or corrupt
+bundle still refuses before any update. `--hf-resume` stays refused for
+ReLoRA runs: Hub checkpoints carry no bundle. The bundle costs one extra copy
+of the targeted base weights plus the adapter factors per checkpoint — measure
+it before enabling frequent saves on a large model.
 
 **Per-pattern rank/alpha** map module name patterns to integer ranks. Useful in MoE
 configs where expert FFNs need lower rank than attention. Caps: 256 keys × value 1024.

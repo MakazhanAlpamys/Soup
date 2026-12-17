@@ -278,7 +278,8 @@ UNSUPPORTED_RESUME_TASKS: frozenset[str] = frozenset({"unlearn"})
 #: (#3086 T-3): the ReLoRA check in ``train`` and each branch of
 #: :func:`_resume_refusal`. A refusal added there is named here too.
 RESUME_REFUSED_RUNS_HELP = (
-    "training.relora_steps is configured, for task: unlearn or task: ppo, and on "
+    "training.relora_steps is configured (unless the checkpoint is a ReLoRA "
+    "training-state checkpoint), for task: unlearn or task: ppo, and on "
     "backend: mlx for a full fine-tune (lora.r: 0) or task: grpo"
 )
 
@@ -312,6 +313,24 @@ def _resume_refusal(cfg: "SoupConfig", flag: str) -> str | None:
 
         return PPO_RESUME_REFUSAL.replace("--resume", flag)
     return None
+
+
+def _relora_resume_refusal(cfg: "SoupConfig", checkpoint_dir: str) -> str | None:
+    """Why ``checkpoint_dir`` cannot resume a ReLoRA run, or None when it can.
+
+    Torch-free: the gate reads only the bundle manifest, so the refusal lands
+    before any model is loaded. The full check (base layout, saved callback
+    state) runs later in ``prepare_relora_checkpoint``, once the model exists.
+    """
+    from soup_cli.utils.relora_checkpoint import relora_resume_refusal
+
+    policy = {
+        "steps": int(cfg.training.relora_steps),
+        "warmup_ratio": float(cfg.training.relora_warmup_ratio),
+        "reset_optimizer": bool(cfg.training.relora_reset_optimizer),
+        "prune_ratio": float(cfg.training.relora_prune_ratio),
+    }
+    return relora_resume_refusal(policy, checkpoint_dir)
 
 
 def _format_training_complete_loss(result: dict) -> str:
@@ -1961,10 +1980,14 @@ def train(
             receipt.refuse("soup.train.preflight_unsupported")
             raise typer.Exit(2)
 
-    if cfg.training.relora_steps is not None and (resume is not None or hf_resume):
+    # #3704: ReLoRA + --hf-resume still refuses — a Hub checkpoint carries no
+    # training-state bundle in this slice. --resume is decided after the
+    # checkpoint resolves below, where the bundle can be checked.
+    if cfg.training.relora_steps is not None and hf_resume:
         console.print(
-            "[red]ReLoRA runs cannot resume from checkpoints.[/] "
-            "Remove training.relora_steps or start a fresh run."
+            "[red]ReLoRA runs cannot resume from HF Hub checkpoints.[/] "
+            "Resume from a local ReLoRA training-state checkpoint with --resume, "
+            "or remove training.relora_steps."
         )
         raise typer.Exit(1)
 
@@ -2311,6 +2334,26 @@ def train(
 
     # --- Resolve resume checkpoint (fail fast before heavy operations) ---
     resume_from = _resolve_resume_or_exit(resume, cfg)
+
+    # #3704: a ReLoRA run may resume, but only from a ReLoRA training-state
+    # checkpoint whose manifest matches this run's policy. An adapter-only
+    # checkpoint still refuses: it cannot represent the merged base or the
+    # callback's re-warmup state. (`_resolve_resume_or_exit` above already
+    # exits when the checkpoint cannot be found, so `resume_from` is a path
+    # by the time this gate runs.)
+    if (
+        cfg.training.relora_steps is not None
+        and resume is not None
+        and resume_from is not None
+    ):
+        refusal = _relora_resume_refusal(cfg, resume_from)
+        if refusal is not None:
+            console.print(f"[red]{refusal}[/]")
+            raise typer.Exit(1)
+        console.print(
+            "[green]Resuming ReLoRA run from training-state checkpoint:[/] "
+            f"{resume_from}"
+        )
 
     from soup_cli.utils.training_output import training_output_dir
 
