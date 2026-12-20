@@ -39,8 +39,8 @@ def sweep_cli(tmp_path, monkeypatch):
     for key in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "RANK", "WORLD_SIZE",
                 "ACCELERATE_MIXED_PRECISION", "ACCELERATE_USE_DEEPSPEED", "ACCELERATE_USE_FSDP"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setattr(gpu, "detect_device", lambda: ("cpu", "CPU"))
-    monkeypatch.setattr(gpu, "get_gpu_info", lambda: {})
+    monkeypatch.setattr(gpu, "detect_device", lambda backend=None: ("cpu", "CPU"))
+    monkeypatch.setattr(gpu, "get_gpu_info", lambda backend=None: {})
     monkeypatch.setattr(gpu, "configure_mps_async_load", lambda device: None)
     (tmp_path / "rows.jsonl").write_text(
         '{"instruction":"hello", "output":"world"}\n', encoding="utf-8",
