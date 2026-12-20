@@ -114,6 +114,63 @@ class TestRegistry:
 
 
 # ---------------------------------------------------------------------------
+# Registered templates render a leading system turn like the models' own
+# ---------------------------------------------------------------------------
+
+
+def _render(name: str, messages: list[dict], add_generation_prompt: bool = False) -> str:
+    sandbox = pytest.importorskip("jinja2.sandbox")
+    from soup_cli.data.chat_templates import get_template
+
+    # The environment transformers renders chat templates with.
+    env = sandbox.ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+    return env.from_string(get_template(name)).render(
+        messages=messages, add_generation_prompt=add_generation_prompt
+    )
+
+
+_SYSTEM_CHAT = [
+    {"role": "system", "content": "You are a pirate."},
+    {"role": "user", "content": "Hi"},
+    {"role": "assistant", "content": "Arr"},
+]
+
+
+class TestSystemTurn:
+    def test_gemma3_puts_the_system_prompt_in_the_first_user_turn(self):
+        # Gemma 3 has no system role, so the system prompt must not become a
+        # model turn: the model would be trained as if it had said it.
+        assert _render("gemma3", _SYSTEM_CHAT) == (
+            "<start_of_turn>user\nYou are a pirate.\n\nHi<end_of_turn>\n"
+            "<start_of_turn>model\nArr<end_of_turn>\n"
+        )
+
+    def test_gemma3_without_a_system_turn_is_unchanged(self):
+        assert _render("gemma3", _SYSTEM_CHAT[1:], add_generation_prompt=True) == (
+            "<start_of_turn>user\nHi<end_of_turn>\n"
+            "<start_of_turn>model\nArr<end_of_turn>\n"
+            "<start_of_turn>model\n"
+        )
+
+    def test_deepseek_r1_keeps_the_system_prompt(self):
+        assert _render("deepseek-r1", _SYSTEM_CHAT) == (
+            "You are a pirate.<\uff5cUser\uff5c>Hi"
+            "<\uff5cAssistant\uff5c>Arr<\uff5cend\u2581of\u2581sentence\uff5c>"
+        )
+
+    def test_deepseek_r1_joins_several_system_prompts(self):
+        messages = [{"role": "system", "content": "A"}, *_SYSTEM_CHAT]
+        assert _render("deepseek-r1", messages, add_generation_prompt=True).startswith(
+            "A\n\nYou are a pirate.<\uff5cUser\uff5c>Hi"
+        )
+
+    def test_deepseek_r1_without_a_system_turn_is_unchanged(self):
+        assert _render("deepseek-r1", _SYSTEM_CHAT[1:]) == (
+            "<\uff5cUser\uff5c>Hi<\uff5cAssistant\uff5c>Arr<\uff5cend\u2581of\u2581sentence\uff5c>"
+        )
+
+
+# ---------------------------------------------------------------------------
 # Schema rejects Jinja directives that touch the filesystem
 # ---------------------------------------------------------------------------
 
