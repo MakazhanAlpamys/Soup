@@ -61,6 +61,7 @@ YAML_USERS = {
     "utils/build_dag.py": ("YAMLError",),
     "utils/checklist_dsl.py": ("YAMLError",),
     "utils/compile_tools.py": ("safe_dump",),
+    "utils/data_mix.py": ("safe_dump",),
     "utils/expectations.py": ("YAMLError",),
     "utils/iterative_dpo.py": ("safe_dump",),
     "utils/local_rl.py": ("safe_dump",),
