@@ -31,6 +31,9 @@ def compute_perplexity_scores(
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_name)
+    # Right padding: left padding makes the first real token a target
+    # predicted from a pad position, so scores change with batch size.
+    tokenizer.padding_side = "right"
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
