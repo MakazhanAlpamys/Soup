@@ -277,9 +277,11 @@ async function api(path, opts = {}) {
 
 function formatDuration(secs) {
   if (!secs) return '-';
-  if (secs < 60) return `${Math.round(secs)}s`;
-  if (secs < 3600) return `${Math.floor(secs / 60)}m ${Math.round(secs % 60)}s`;
-  return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`;
+  // Round once, then split, so 119.6 s reads "2m 0s" and not "1m 60s".
+  const total = Math.round(secs);
+  if (total < 60) return `${total}s`;
+  if (total < 3600) return `${Math.floor(total / 60)}m ${total % 60}s`;
+  return `${Math.floor(total / 3600)}h ${Math.floor((total % 3600) / 60)}m`;
 }
 
 function formatDate(iso) {
