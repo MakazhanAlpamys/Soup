@@ -118,6 +118,7 @@ def mix(
     if apply_recipe is not None:
         import yaml
 
+        from soup_cli.utils.data_mix import format_probability
         from soup_cli.utils.yaml_limits import set_yaml_error_filename
 
         try:
@@ -141,7 +142,7 @@ def mix(
                 value = float_with_overflow_check(weight, "weight")
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("weights must be finite and non-negative")
-                weights.append(f"{value:.6f}")
+                weights.append(format_probability(value))
         except ValueError as exc:
             console.print(
                 f"[red]apply failed: invalid data.interleave.probs in {for_terminal(apply_recipe)}"

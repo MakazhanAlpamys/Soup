@@ -591,6 +591,31 @@ def run_mix_optimizer(
 # --- Recipe writer --------------------------------------------------------
 
 
+def format_probability(value: float) -> str:
+    """Render a mixture probability as YAML without changing its value.
+
+    Six fixed decimals are kept when they are exact, so the common case stays
+    human-readable (0.2 renders as ``0.200000``). Anything that six decimals
+    cannot represent exactly falls back to the shortest round-tripping float
+    literal, with a ``.0`` forced into the mantissa of exponent notation so
+    YAML 1.1 keeps parsing it as a float (``1e-07`` alone loads as a string).
+
+    #3753: rounding 1/6 to ``0.166667`` made six equal weights sum to
+    1.000002, which the config loader rejects (tolerance 1e-6), and
+    ``--apply`` printed 0.0000001 as ``0.000000``.
+    """
+    fixed = f"{value:.6f}"
+    if float(fixed) == value:
+        return fixed
+    text = repr(float(value))
+    if "e" in text or "E" in text:
+        mantissa, _, exponent = text.partition("e")
+        if "." not in mantissa:
+            mantissa += ".0"
+        text = f"{mantissa}e{exponent}"
+    return text
+
+
 def render_mix_recipe_yaml(report: MixOptimizationReport) -> str:
     """Render an applied-mixture recipe snippet for human review.
 
@@ -657,7 +682,7 @@ def render_mix_recipe_yaml(report: MixOptimizationReport) -> str:
         lines.append("    strategy: probs")
         lines.append("    probs:")
         for w in report.best_weights:
-            lines.append(f"      - {w:.6f}")
+            lines.append(f"      - {format_probability(w)}")
         lines.append("  train:")
         for path in report.datasets:
             lines.append(f"    - {json.dumps(path)}")
