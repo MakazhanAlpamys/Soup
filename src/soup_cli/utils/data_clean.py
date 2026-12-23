@@ -19,20 +19,22 @@ from typing import Any, Dict, List, Optional, Tuple
 # C0 controls (strip under 0x20 except \t, \n, \r) + DEL (0x7F) + Unicode zero-width/BOM chars
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F\u200B\u200C\u200D\uFEFF]")
 
-# Common LLM preamble/boilerplate prefixes in assistant turns
+# Common LLM preamble/boilerplate prefixes in assistant turns.
+# Each opener must end at a word boundary: "Surely ...", "Sure-fire ...",
+# "As an airline pilot, ..." and "I am an aircraft engineer." are real answers.
 _BOILERPLATE_PREFIXES = [
     re.compile(
-        r"^(?:sure(?: thing)?|certainly|of course|happy to help|absolutely)[!,.]?\s*"
+        r"^(?:sure(?: thing)?|certainly|of course|happy to help|absolutely)(?![\w-])[!,.]?\s*"
         r"(?:here(?:'s| is)[^:\n]*:)?\s*",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^as an? (?:ai|artificial intelligence|large language model|assistant)[^,.\n]*[,.]?\s*"
+        r"^as an? (?:ai|artificial intelligence|large language model|assistant)\b[^,.\n]*[,.]?\s*"
         r"(?:i (?:can|will|would be happy to|am ready to) [^,.\n]*[,.]?\s*)?",
         re.IGNORECASE,
     ),
     re.compile(
-        r"^i am an? (?:ai|virtual assistant|automated system)[^,.\n]*[,.]?\s*",
+        r"^i am an? (?:ai|virtual assistant|automated system)\b[^,.\n]*[,.]?\s*",
         re.IGNORECASE,
     ),
 ]

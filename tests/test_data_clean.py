@@ -118,6 +118,43 @@ def test_strip_boilerplate_prefixes():
     assert cleaned == "Quantum computing uses qubits."
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Surely the simplest option is a list.",
+        "Sure-fire ways to sleep better: keep a schedule.",
+        "As an airline pilot, you must log every flight hour.",
+        "As an aid to memory, write the list down.",
+        "I am an aircraft engineer.",
+        "I am an automated systems engineer.",
+    ],
+)
+def test_strip_boilerplate_keeps_words_that_only_start_like_a_preamble(text):
+    """An opener inside a longer word is part of the answer, not a preamble."""
+    assert strip_boilerplate(text) == (text, False)
+
+    row = {"instruction": "Question?", "output": text}
+    cleaned, rules = clean_row(row, "alpaca", strip_ai_boilerplate=True)
+    assert cleaned == row
+    assert rules == []
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("Sure, use a list.", "use a list."),
+        ("Sure thing! Use a list.", "Use a list."),
+        ("Certainly! Here is the code: x = 1", "x = 1"),
+        ("As an AI, I can answer that. Paris.", "Paris."),
+        ("As an AI-powered assistant, I can help. Paris.", "Paris."),
+        ("I am an AI. Paris.", "Paris."),
+    ],
+)
+def test_strip_boilerplate_still_strips_whole_word_preambles(text, expected):
+    """The word boundary must not stop real preambles from being stripped."""
+    assert strip_boilerplate(text) == (expected, True)
+
+
 def test_strip_boilerplate_suffixes():
     """Verify common LLM sign-offs are stripped."""
     text = "Here is the answer. I hope this helps! Please let me know if you have any questions."
