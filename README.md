@@ -79,6 +79,41 @@ and still BETA —
   <sub>Llama-3.1-8B-Instruct + NF4, LoRA, batch 1, seq 512 on an RTX 3050 Laptop 4 GB — <b>3.32 GB peak, 119.6 tok/s</b> at 952 MHz (pre-repair, v0.72.2; post-#331: 208.6 tok/s at 1935 MHz in 2.40 GB, not directly comparable, @umran666, #1103). <a href="https://youtu.be/T1LCErE943E">Full video (90s)</a></sub>
 </p>
 
+## Soup in plain words (ELI5)
+
+The rest of this page assumes you already know the jargon. If you do not, this section is for
+you: what the words mean, who Soup is for, and what it does for you.
+
+**What is an LLM?** A *large language model* is a program trained on enormous amounts of text
+that can write prose and answer questions. ChatGPT is a product built on one; Llama, Qwen and
+Mistral are models you can download and run yourself.
+
+**What is "fine-tuning"?** A plain LLM is a generalist: it has read everything and mastered
+nothing in particular. Fine-tuning means showing it a few hundred or a few thousand examples
+from *your* world — your support tickets, your clinic's notes, your language — so it becomes
+much better at exactly that. The result is still the same model, just sharpened for your job.
+
+**What is a LoRA adapter?** You almost never rewrite the whole model to fine-tune it. Instead
+you train a tiny add-on file, an *adapter*, that sits next to the model: a few megabytes
+against the model's many gigabytes. Adapters are cheap to train, easy to swap, and safe to
+throw away — which is why fine-tuning is something a laptop can attempt.
+
+**Who is Soup for?** Anyone who wants that sharpened model without a GPU cluster and without
+a platform team — a developer with one consumer GPU, a student, a researcher, or a small team
+that has examples and a goal, and would rather not learn CUDA, SSH and YAML schema design on
+the way.
+
+**What does Soup actually do?** It turns fine-tuning into a checklist you can follow:
+
+1. `soup init` writes your config from a template — you fill in your model, your data, done.
+2. `soup train` fine-tunes the model on your examples, picking batch size, quantization and
+   other settings for your hardware so it fits and does not silently degrade.
+3. `soup ship` scores the result against the base model and tells you, with numbers, whether
+   the adapter actually made it better — before you rely on it.
+
+You start with `pip install "soup-cli[train]"`, and the [Quick Start](#quick-start) below is
+a complete working run.
+
 ## Why Soup?
 
 Training LLMs is still painful. Even experienced teams spend 30-50% of their time fighting
