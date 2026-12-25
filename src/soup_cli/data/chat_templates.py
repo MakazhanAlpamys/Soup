@@ -61,15 +61,33 @@ _MISTRAL = (
     "{% endfor %}"
 )
 
+# Gemma 3 has no system role: its official template puts the system prompt at
+# the start of the first turn after it, separated by a blank line.
 _GEMMA3 = (
+    "{% set system = namespace(content='') %}"
     "{% for message in messages %}"
+    "{% if message['role'] == 'system' %}"
+    "{% set system.content = message['content'] ~ '\\n\\n' %}"
+    "{% else %}"
     "<start_of_turn>{{ 'user' if message['role'] == 'user' else 'model' }}\n"
-    "{{ message['content'] }}<end_of_turn>\n"
+    "{{ system.content }}{{ message['content'] }}<end_of_turn>\n"
+    "{% set system.content = '' %}"
+    "{% endif %}"
     "{% endfor %}"
     "{% if add_generation_prompt %}<start_of_turn>model\n{% endif %}"
 )
 
+# DeepSeek-R1's official template writes the system prompts as plain text before
+# the first turn, with no role marker, joined by a blank line.
 _DEEPSEEK_R1 = (
+    "{% set system = namespace(content='') %}"
+    "{% for message in messages %}"
+    "{% if message['role'] == 'system' %}"
+    "{% set system.content = (system.content ~ '\\n\\n' if system.content else '')"
+    " ~ message['content'] %}"
+    "{% endif %}"
+    "{% endfor %}"
+    "{{ system.content }}"
     "{% for message in messages %}"
     "{% if message['role'] == 'user' %}"
     "<｜User｜>{{ message['content'] }}"
