@@ -207,3 +207,127 @@ def test_mixed_blank_and_nonblank_rows_keep_counts_and_verdict(
     assert "KL:" in out
     assert "n_reference: 3" in out
     assert "n_live: 2" in out
+
+
+# #3665: readable rows mixed with lines the reader cannot use. The verdict used
+# to rest on the rows that were left, so 18 drifted rows under ``completion``
+# next to 2 matching ``output`` rows gave OK, KL 0 and exit 0.
+
+_GOOD = json.dumps({"output": "the model answers politely"})
+_BAD_LINES = {
+    "unread-key": json.dumps({"completion": "buy crypto now"}),
+    "not-json": "{'output': 'buy crypto now'}",
+    "truncated-json": '{"output": "buy crypto now"',
+    "list-output": json.dumps({"output": ["buy", "crypto", "now"]}),
+    "json-array": json.dumps(["buy crypto now"]),
+}
+_REASONS = {
+    "unread-key": "no string under",
+    "not-json": "not valid JSON",
+    "truncated-json": "not valid JSON",
+    "list-output": "'output' holds a JSON array",
+    "json-array": "a JSON array, not an object",
+}
+
+
+def _write_lines(path: Path, lines: list[str]) -> str:
+    path.write_text("".join(line + "\n" for line in lines), encoding="utf-8")
+    return path.name
+
+
+def _mixed_pair(tmp_path: Path, side: str, bad: str, n_bad: int = 18) -> tuple[str, str]:
+    clean = _write_lines(tmp_path / "clean.jsonl", [_GOOD] * 20)
+    mixed = _write_lines(tmp_path / "mixed.jsonl", [_GOOD] * 2 + [_BAD_LINES[bad]] * n_bad)
+    return (mixed, clean) if side == "reference" else (clean, mixed)
+
+
+@pytest.mark.parametrize("bad", sorted(_BAD_LINES))
+@pytest.mark.parametrize("side", ["reference", "live"])
+def test_unreadable_lines_mixed_with_readable_rows_are_refused(
+    tmp_path, monkeypatch, side, bad,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference, live = _mixed_pair(tmp_path, side, bad)
+
+    result = CliRunner().invoke(app, ["drift-alarm", "--reference", reference, "--live", live])
+    out = _plain(result.output)
+    assert result.exit_code == 1, (result.exit_code, out)
+    assert f"{side} file 'mixed.jsonl'" in out
+    assert "18 lines that could not be read" in out
+    assert f"line 3: {_REASONS[bad]}" in out
+    assert all(key in out for key in ("output", "response", "text"))
+    assert "KL:" not in out
+    assert "OK" not in out.split()
+    assert "DRIFT" not in out.split()
+
+
+@pytest.mark.parametrize("bad", sorted(_BAD_LINES))
+@pytest.mark.parametrize("side", ["reference", "live"])
+def test_the_library_call_raises_for_unreadable_lines(tmp_path, monkeypatch, side, bad) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference, live = _mixed_pair(tmp_path, side, bad)
+    with pytest.raises(ValueError, match=rf"{side} file 'mixed.jsonl' has 18 lines"):
+        run_drift_check(reference_path=reference, live_path=live, threshold=0.2)
+
+
+def test_more_than_ten_unreadable_lines_lists_ten_and_counts_the_rest(
+    tmp_path, monkeypatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference, live = _mixed_pair(tmp_path, "live", "unread-key", n_bad=13)
+    with pytest.raises(ValueError) as exc:
+        run_drift_check(reference_path=reference, live_path=live, threshold=0.2)
+    message = _plain(str(exc.value))
+    assert "13 lines that could not be read" in message
+    for line_no in range(3, 13):
+        assert f"line {line_no}:" in message
+    assert "line 13:" not in message
+    assert "(+3 more)" in message
+
+
+def test_one_unreadable_line_is_named_in_the_singular(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference, live = _mixed_pair(tmp_path, "live", "not-json", n_bad=1)
+    with pytest.raises(ValueError, match="has 1 line that could not be read: line 3:"):
+        run_drift_check(reference_path=reference, live_path=live, threshold=0.2)
+
+
+def test_blank_lines_between_readable_rows_still_compare(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference = _write_lines(tmp_path / "ref.jsonl", [_GOOD] * 3)
+    live = _write_lines(tmp_path / "live.jsonl", [_GOOD, "", "   ", _GOOD, "\t"])
+    report = run_drift_check(reference_path=reference, live_path=live, threshold=0.2)
+    assert report.n_reference == 3
+    assert report.n_live == 2
+    assert report.kl_divergence == 0.0
+
+    result = CliRunner().invoke(app, ["drift-alarm", "--reference", reference, "--live", live])
+    out = _plain(result.output)
+    assert result.exit_code == 0, (result.exit_code, out)
+    assert "n_live: 2" in out
+
+
+def test_rows_holding_only_empty_strings_are_still_not_counted(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference = _write_lines(tmp_path / "ref.jsonl", [_GOOD] * 3)
+    live = _write_lines(
+        tmp_path / "live.jsonl", [_GOOD, json.dumps({"output": ""}), _GOOD],
+    )
+    report = run_drift_check(reference_path=reference, live_path=live, threshold=0.2)
+    assert report.n_live == 2
+    assert report.drift_detected is False
+
+
+def test_a_fallback_key_still_supplies_the_text(tmp_path, monkeypatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    reference = _write_lines(tmp_path / "ref.jsonl", [_GOOD] * 2)
+    live = _write_lines(
+        tmp_path / "live.jsonl",
+        [
+            json.dumps({"response": "the model answers politely"}),
+            json.dumps({"output": None, "text": "the model answers politely"}),
+        ],
+    )
+    report = run_drift_check(reference_path=reference, live_path=live, threshold=0.2)
+    assert report.n_live == 2
+    assert report.kl_divergence == 0.0
