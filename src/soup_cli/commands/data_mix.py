@@ -98,6 +98,7 @@ def mix(
     """BETA: optimise per-dataset mixture weights against a proxy run."""
     from soup_cli.utils.data_mix import (
         build_optimization_plan,
+        format_mix_probability,
         load_mix_recipe,
         render_mix_recipe_yaml,
         run_mix_optimizer,
@@ -141,7 +142,7 @@ def mix(
                 value = float_with_overflow_check(weight, "weight")
                 if not math.isfinite(value) or value < 0:
                     raise ValueError("weights must be finite and non-negative")
-                weights.append(f"{value:.6f}")
+                weights.append(format_mix_probability(value))
         except ValueError as exc:
             console.print(
                 f"[red]apply failed: invalid data.interleave.probs in {for_terminal(apply_recipe)}"

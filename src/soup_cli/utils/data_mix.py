@@ -53,6 +53,7 @@ __all__ = [
     "validate_datasets",
     "parse_budget",
     "build_optimization_plan",
+    "format_mix_probability",
     "render_mix_recipe_yaml",
     "write_mix_recipe",
     "run_mix_optimizer",
@@ -591,6 +592,43 @@ def run_mix_optimizer(
 # --- Recipe writer --------------------------------------------------------
 
 
+def format_mix_probability(value: float) -> str:
+    """Render an interleave probability as YAML that parses back unchanged.
+
+    ``data.interleave.probs`` is validated to sum to 1.0 (±1e-6) and to hold
+    each entry in (0.0, 1.0], so a recipe only round-trips if the weights it
+    stores survive being read back. Six decimal places keep the usual recipe
+    readable, but only when that is lossless:
+
+    * ten optimizer weights each rounded by up to 5e-7 drift the sum by up to
+      5e-6, past the tolerance, so ``soup data mix --optimize`` writes a
+      recipe Soup's own config loader then rejects (issue #3753);
+    * a weight below 5e-7 rounds away to ``0.000000``, which the
+      ``probs[i] must be in (0.0, 1.0]`` check rejects outright.
+
+    So emit the short form only when it is exact, and otherwise let PyYAML
+    write the float. ``repr`` is not a safe fallback here: ``repr(1e-07)`` is
+    ``'1e-07'``, which YAML 1.1 resolves to a *string* (its float pattern
+    wants a decimal point and a signed exponent), so the recipe would fail to
+    load for a second, more confusing reason. ``yaml.safe_dump`` emits
+    ``1.0e-07`` and reads back as a float.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(
+            f"value must be a real number, got {type(value).__name__}"
+        )
+    value = float(value)
+    if not math.isfinite(value):
+        raise ValueError(f"value must be finite, got {value!r}")
+    short = f"{value:.6f}"
+    if float(short) == value:
+        return short
+    import yaml
+
+    # A bare scalar document: "0.1\n...\n" — keep the scalar itself.
+    return yaml.safe_dump(value).strip().removesuffix("...").strip()
+
+
 def render_mix_recipe_yaml(report: MixOptimizationReport) -> str:
     """Render an applied-mixture recipe snippet for human review.
 
@@ -657,7 +695,7 @@ def render_mix_recipe_yaml(report: MixOptimizationReport) -> str:
         lines.append("    strategy: probs")
         lines.append("    probs:")
         for w in report.best_weights:
-            lines.append(f"      - {w:.6f}")
+            lines.append(f"      - {format_mix_probability(w)}")
         lines.append("  train:")
         for path in report.datasets:
             lines.append(f"    - {json.dumps(path)}")
