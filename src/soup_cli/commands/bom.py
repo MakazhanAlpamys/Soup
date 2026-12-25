@@ -12,6 +12,7 @@ from rich.console import Console
 from rich.markup import escape
 from rich.text import Text
 
+from soup_cli.commands._common import refuse_output_over_input
 from soup_cli.utils.bom import BomEntry, attach_energy, render_bom, write_bom
 from soup_cli.utils.energy import EnergyMeasurement
 from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
@@ -77,6 +78,20 @@ def emit_cmd(
             )
         )
         raise typer.Exit(2)
+
+    # --output must not land on --energy, including the derived names under
+    # --format both. Checked before anything is written (#3717).
+    if output is not None and energy_path is not None:
+        if fmt_lc == "both":
+            targets = [
+                ("--output", output + ".cdx.json"),
+                ("--output", output + ".spdx.json"),
+            ]
+        else:
+            targets = [("--output", output)]
+        refuse_output_over_input(
+            [("--energy", energy_path)], targets, console=console, exit_code=_EXIT_USAGE,
+        )
 
     measurement = None
     if energy_path is not None:
