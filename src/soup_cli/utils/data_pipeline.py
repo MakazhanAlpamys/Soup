@@ -932,6 +932,7 @@ INGEST_EXTENSIONS: FrozenSet[str] = frozenset({".pdf", ".docx", ".md", ".txt"})
 # record per section. A preamble before the first heading is emitted as a
 # record with ``section=None`` / ``level=None``. Pure function — no I/O.
 _MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+_MD_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _MAX_MD_SECTIONS = 10_000
 
 
@@ -968,7 +969,27 @@ def split_markdown_by_headings(text: str) -> List[Mapping[str, Any]]:
             }
         )
 
-    for line in lines:
+    # Fenced code blocks (``` or ~~~) are body text: a ``# comment`` inside one
+    # must not start a new section. A fence opener with no matching closer is
+    # not treated as a fence, so a stray marker does not swallow later headings.
+    no_close_min_len: Dict[str, int] = {}
+    idx = 0
+    while idx < len(lines):
+        line = lines[idx]
+        fence_match = _MD_FENCE_RE.match(line)
+        if fence_match:
+            fence = fence_match.group(1)
+            char = fence[0]
+            # A closer after a failed search for a run of length L also fails
+            # for any run of length >= L, so skip the rescan.
+            if len(fence) < no_close_min_len.get(char, len(fence) + 1):
+                end = _md_find_fence_close(lines, idx, fence)
+                if end is not None:
+                    body.extend(lines[idx : end + 1])
+                    idx = end + 1
+                    continue
+                no_close_min_len[char] = len(fence)
+        idx += 1
         m = _MD_HEADING_RE.match(line)
         if m:
             _flush()
@@ -981,6 +1002,23 @@ def split_markdown_by_headings(text: str) -> List[Mapping[str, Any]]:
             body.append(line)
     _flush()
     return sections
+
+
+def _md_find_fence_close(lines: List[str], start: int, opener: str) -> Optional[int]:
+    """Return the index of the bare closing fence for ``opener``, or ``None``.
+
+    CommonMark: the closer uses the same character, is at least as long as the
+    opener, and has no info string (only trailing whitespace after the fence).
+    """
+    char = opener[0]
+    for j in range(start + 1, len(lines)):
+        close_match = _MD_FENCE_RE.match(lines[j])
+        if not close_match:
+            continue
+        run = close_match.group(1)
+        if run[0] == char and len(run) >= len(opener) and not lines[j][close_match.end() :].strip():
+            return j
+    return None
 
 
 def detect_ingest_format(path: str) -> str:
