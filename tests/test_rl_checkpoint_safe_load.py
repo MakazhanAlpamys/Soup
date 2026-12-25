@@ -264,12 +264,46 @@ def test_load_optimizer_state_raises_the_named_error_and_does_not_run_the_payloa
     # Names the file, says it was refused and why, and says what to do.
     assert "optimizer.pt" in text, text
     assert "was refused" in text, text
-    assert "tensors and plain containers" in text, text
+    if shape == "legacy-format" and "zip file format" in text:
+        # torch 2.16+ refuses this layout before it reads what the pickle holds.
+        assert "older than 1.6" in text, text
+    else:
+        assert "tensors and plain containers" in text, text
     assert "Delete this file" in text, text
     assert "written by soup" in text, text
     assert "Traceback" not in text, text
     # A named refusal is a ValueError a caller can catch; it is not a bare pickle error.
     assert isinstance(excinfo.value, ValueError)
+
+
+def test_a_refusal_of_the_old_layout_does_not_call_the_file_corrupt_outright(cwd, monkeypatch):
+    """torch 2.16's own words, raised here so that every supported torch runs the branch."""
+    import pickle
+
+    import torch
+
+    from soup_cli.utils.rl_checkpoint import RLCheckpointLoadError, load_optimizer_state
+
+    opt_path = _optimizer_file()
+    torch.save(_adamw().state_dict(), opt_path, _use_new_zipfile_serialization=False)
+    calls = []
+
+    def refuse(path, **kwargs):
+        calls.append(kwargs)
+        raise pickle.UnpicklingError(
+            "Cannot use ``weights_only=True`` with a checkpoint that is not in the zipfile "
+            "format, such as one saved before PyTorch 1.6 or with "
+            "``_use_new_zipfile_serialization=False``."
+        )
+
+    monkeypatch.setattr(torch, "load", refuse)
+    with pytest.raises(RLCheckpointLoadError) as excinfo:
+        load_optimizer_state(opt_path)
+
+    text = str(excinfo.value)
+    assert "zip file format" in text and "older than 1.6" in text, text
+    assert "Delete this file" in text, text
+    assert [call["weights_only"] for call in calls] == [True], "the unsafe loader was tried"
 
 
 def test_a_raw_pickle_that_is_not_a_torch_file_is_refused_too(cwd):

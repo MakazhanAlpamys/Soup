@@ -1,6 +1,6 @@
 """Smoke test for the full training pipeline.
 
-Uses a tiny model (sshleifer/tiny-gpt2) to verify the entire flow:
+Uses a tiny model (hf-internal-testing/tiny-random-gpt2) to verify the entire flow:
 config → data loading → model setup → training → output.
 
 Marked as slow — skipped by default, run with: pytest -m smoke
@@ -69,17 +69,17 @@ def tiny_dpo_data(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def sft_config_yaml(tmp_path: Path, tiny_train_data: Path) -> Path:
-    """Create a minimal SFT config for smoke testing with tiny-gpt2.
+    """Create a minimal SFT config for smoke testing with tiny-random-gpt2.
 
     ``chat_template`` is set even though ``format`` already says chatml: the
-    two are separate fields, and tiny-gpt2 ships no template of its own. Since
+    two are separate fields, and tiny-random-gpt2 ships no template of its own. Since
     v0.36.0 the missing-template case is a hard error rather than the silent
     ``f"{role}: {content}"`` fallback that produced wrong loss labels.
     """
     config_path = tmp_path / "soup.yaml"
     output_dir = tmp_path / "output"
     config_path.write_text(
-        f"""base: sshleifer/tiny-gpt2
+        f"""base: hf-internal-testing/tiny-random-gpt2
 task: sft
 
 data:
@@ -149,11 +149,11 @@ output: {output_dir}
 
 @pytest.fixture
 def dpo_config_yaml(tmp_path: Path, tiny_dpo_data: Path) -> Path:
-    """Create a minimal DPO config for smoke testing with tiny-gpt2."""
+    """Create a minimal DPO config for smoke testing with tiny-random-gpt2."""
     config_path = tmp_path / "soup_dpo.yaml"
     output_dir = tmp_path / "output_dpo"
     config_path.write_text(
-        f"""base: sshleifer/tiny-gpt2
+        f"""base: hf-internal-testing/tiny-random-gpt2
 task: dpo
 
 data:
@@ -183,7 +183,7 @@ output: {output_dir}
 
 
 def test_sft_smoke(sft_config_yaml: Path):
-    """Full SFT training pipeline smoke test with tiny-gpt2."""
+    """Full SFT training pipeline smoke test with tiny-random-gpt2."""
     from soup_cli.config.loader import load_config
     from soup_cli.data.loader import load_dataset
     from soup_cli.trainer.sft import SFTTrainerWrapper
@@ -192,7 +192,7 @@ def test_sft_smoke(sft_config_yaml: Path):
     # 1. Load config
     cfg = load_config(sft_config_yaml)
     assert cfg.task == "sft"
-    assert cfg.base == "sshleifer/tiny-gpt2"
+    assert cfg.base == "hf-internal-testing/tiny-random-gpt2"
 
     # 2. Detect device
     device, device_name = detect_device()
@@ -268,7 +268,7 @@ def test_mlx_sft_smoke(mlx_sft_config_yaml: Path):
 
 
 def test_dpo_smoke(dpo_config_yaml: Path):
-    """Full DPO training pipeline smoke test with tiny-gpt2."""
+    """Full DPO training pipeline smoke test with tiny-random-gpt2."""
     from soup_cli.config.loader import load_config
     from soup_cli.data.loader import load_dataset
     from soup_cli.trainer.dpo import DPOTrainerWrapper
