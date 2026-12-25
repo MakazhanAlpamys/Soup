@@ -934,8 +934,10 @@ class HFCausalLMEvaluator:
         max_pos = getattr(self.model.config, "n_positions", None) or getattr(
             self.model.config, "max_position_embeddings", 2048
         )
+        # Keep the first real token at position zero for models with absolute positions.
         enc = self.tokenizer(
-            texts, return_tensors="pt", padding=True, truncation=True, max_length=max_pos
+            texts, return_tensors="pt", padding=True, padding_side="right",
+            truncation=True, max_length=max_pos,
         )
         input_ids = enc["input_ids"]
         attention_mask = enc["attention_mask"]
