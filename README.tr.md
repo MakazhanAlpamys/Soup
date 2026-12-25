@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:e6a4e2a06a8102eddef79a3659b3c6d50b95498c67a4937abb04db6657305811 -->
+<!-- synced-from: README.md sha256:a7c38798aa5e4bb2b7412a97ab51d7412711948b9eab0d274b37f49300154aff -->
 <p align="center">🌍 <a href="README.md">English</a> | <strong>Türkçe</strong> | <a href="README.ar.md">العربية</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh.md">中文</a></p>
 
 <p align="center">
@@ -379,21 +379,14 @@ olarak geliştirilir ve sürdürülür; bu belgelerdeki her performans rakamın�
 ölçülmüş olmasının nedeni budur.
 
 Soup size bir eğitim çalıştırması kazandırdıysa, [depoya yıldız vermek](https://github.com/MakazhanAlpamys/Soup)
-en çok işe yarar ve hiçbir maliyeti yoktur. Çalışmayı doğrudan finanse etmek isterseniz:
+en çok işe yarar ve hiçbir maliyeti yoktur.
 
-**[❤️ Bağış yapın](https://buy.stripe.com/4gMcN441k3pha3T19ye7m04)** — tek seferlik, istediğiniz
-miktarda (ödeme sayfasında *Tutarı değiştir* / *Change amount* seçeneğini kullanın). Ödemeler,
-bakımcının kayıtlı işletmesi **MePlay, Inc.** adına Stripe tarafından işlenir — ödeme sayfasında ve
-kart ekstrenizde "Soup" değil, bu ad görünür.
-
-Bağışlar, donanıma bağlı işler için GPU süresi satın alır — çoklu GPU, 8B+ doğrulama, Apple
-Silicon — tek bir 4 GB dizüstünün ulaşamadığı işler.
-
-Tam da bu kalemleri ilerletmenin diğer yolu **donanımın kendisidir**. Bunlar doğrulanmamış iddialar
+Tek bir 4 GB dizüstünün ulaşamadığı işler var: çoklu GPU, 8B+ doğrulama, Apple Silicon.
+Tam da bu kalemleri ilerleten şey **donanımın kendisidir**. Bunlar doğrulanmamış iddialar
 yerine dürüst "\<donanım\> gerektirir" kapılarının arkasında yayımlanır; dolayısıyla daha büyük bir
 makineye — ya da kullanılmayan GPU kredilerine — erişiminiz varsa,
 [`help wanted`](https://github.com/MakazhanAlpamys/Soup/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
-issue'lardan birini çalıştırıp sayıları paylaşmak, GPU süresini finanse etmek kadar yardımcı olur.
+issue'lardan birini çalıştırıp sayıları paylaşmak doğrudan yardımcı olur.
 Bu issue'lar, bugün donanım yüzünden tam olarak neyin engellendiğini söyler.
 
 ## Katkıda Bulunanlar

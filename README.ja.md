@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:e6a4e2a06a8102eddef79a3659b3c6d50b95498c67a4937abb04db6657305811 -->
+<!-- synced-from: README.md sha256:a7c38798aa5e4bb2b7412a97ab51d7412711948b9eab0d274b37f49300154aff -->
 <p align="center">🌍 <a href="README.md">English</a> | <a href="README.tr.md">Türkçe</a> | <a href="README.ar.md">العربية</a> | <strong>日本語</strong> | <a href="README.zh.md">中文</a></p>
 
 <p align="center">
@@ -373,20 +373,14 @@ Soup は Apache-2.0 で、無料です — そして、これからもそうあ�
 あるのはそのためです。
 
 Soup のおかげで学習を一回分節約できたなら、[リポジトリにスターを付けて](https://github.com/MakazhanAlpamys/Soup)
-いただくのが最も助けになり、費用もかかりません。開発に直接資金を提供したい場合は、次のとおりです。
+いただくのが最も助けになり、費用もかかりません。
 
-**[❤️ 寄付する](https://buy.stripe.com/4gMcN441k3pha3T19ye7m04)** — 単発で、金額は自由です（決済ページの
-*Change amount*（金額を変更）を使ってください）。支払いは、メンテナーの登記事業者である **MePlay, Inc.** の
-名義で Stripe が処理します。決済ページやカードの利用明細に表示されるのは「Soup」ではなく、この名前です。
-
-寄付は、ハードウェアが必要な作業 — マルチ GPU、8B 以上のモデルの検証、Apple Silicon — のための GPU 時間に
-充てられます。4 GB のノート PC 一台では手が届かない作業です。
-
-まさにそれらの項目を前に進めるもう一つの方法は、**ハードウェアそのもの**です。これらは、検証されていない
+4 GB のノート PC 一台では手が届かない作業があります。マルチ GPU、8B 以上のモデルの検証、Apple Silicon です。
+まさにそれらの項目を前に進めるのは、**ハードウェアそのもの**です。これらは、検証されていない
 主張ではなく、正直な「\<ハードウェア\>が必要」というゲートの背後で提供されています。そのため、より大きな
 マシンや、使われていない GPU クレジットにアクセスできるなら、
 [`help wanted`](https://github.com/MakazhanAlpamys/Soup/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
-の issue のいずれかを実行して数値を投稿することは、GPU 時間に資金を提供するのと同じくらい助けになります。
+の issue のいずれかを実行して数値を投稿することが、直接の助けになります。
 それらの issue には、現時点でハードウェアが原因で止まっているものが正確に書かれています。
 
 ## コントリビューター
