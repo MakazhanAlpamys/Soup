@@ -26,10 +26,12 @@ import random
 import re
 import shlex
 import stat
+import sys
 import tempfile
 import types
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from statistics import mean
 
 from soup_cli.eval.aider_polyglot import TASK_NAME as AIDER_POLYGLOT_TASK_NAME
 from soup_cli.eval.custom import TASK_NAME as CUSTOM_TASK_NAME
@@ -121,7 +123,10 @@ def _require_finite(value: object, *, field_name: str) -> float:
         raise TypeError(
             f"{field_name} must be a number, got {type(value).__name__}"
         )
-    f = float(value)
+    try:
+        f = float(value)
+    except OverflowError:
+        raise ValueError(f"{field_name} must be finite") from None
     if not math.isfinite(f):
         raise ValueError(f"{field_name} must be finite")
     return f
@@ -214,14 +219,25 @@ def paired_bootstrap_ci(
     rng = random.Random(seed)
     n = len(base_floats)
     deltas = [c - b for b, c in zip(base_floats, cand_floats)]
-    mean_delta = sum(deltas) / n
-    means: list = []
-    for _ in range(n_samples):
-        sample_sum = 0.0
-        for _ in range(n):
-            idx = rng.randrange(n)
-            sample_sum += deltas[idx]
-        means.append(sample_sum / n)
+    largest_delta = max(map(abs, deltas))
+    if not math.isfinite(largest_delta):
+        raise ValueError("paired score difference must be finite")
+
+    means: list[float] = []
+    if largest_delta > sys.float_info.max / (2 * n):
+        # A resample can repeat the largest delta. Use an overflow-safe mean
+        # when a floating-point sum could approach its limit.
+        mean_delta = mean(deltas)
+        for _ in range(n_samples):
+            means.append(mean(deltas[rng.randrange(n)] for _ in range(n)))
+    else:
+        mean_delta = sum(deltas) / n
+        for _ in range(n_samples):
+            sample_sum = 0.0
+            for _ in range(n):
+                idx = rng.randrange(n)
+                sample_sum += deltas[idx]
+            means.append(sample_sum / n)
     means.sort()
     alpha = (1.0 - ci_level) / 2.0
     lo_idx = max(0, int(alpha * n_samples))

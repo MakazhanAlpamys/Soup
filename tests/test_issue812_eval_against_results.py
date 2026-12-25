@@ -262,3 +262,41 @@ def test_rendered_hook_does_not_call_empty_series_a_regression(tmp_path, monkeyp
     assert "run-base" in output
     assert "run-candidate" in output
     assert "regression" not in output.lower()
+
+
+def test_against_rejects_unrepresentable_score_difference():
+    _save_score("run-base", "mmlu", -1e308)
+    _save_score("run-candidate", "mmlu", 1e308)
+
+    result = _against(
+        "run-base", "--candidate", "run-candidate", "--metric", "benchmark:mmlu", "--json-only",
+    )
+
+    assert result.exit_code == 3, (result.output, repr(result.exception))
+    assert "score difference must be finite" in " ".join(strip_ansi(result.output).split())
+
+
+@pytest.mark.parametrize("delta", [1e308, -1e308])
+def test_bootstrap_keeps_finite_mean_when_the_sum_overflows(delta: float):
+    from soup_cli.utils.eval_gate_hook import paired_bootstrap_ci
+
+    assert paired_bootstrap_ci([0.0, 0.0], [delta, delta], n_samples=100) == (delta,) * 3
+
+
+@pytest.mark.parametrize(
+    ("baseline", "candidate", "ci_level", "field"),
+    [
+        ([1 << 1024], [0], 0.95, "baseline[i]"),
+        ([0], [-(1 << 1024)], 0.95, "candidate[i]"),
+        ([0], [0], 1 << 1024, "ci_level"),
+    ],
+    ids=["baseline", "candidate", "confidence-level"],
+)
+def test_bootstrap_rejects_integers_outside_float_range(
+    baseline: list[float], candidate: list[float], ci_level: float, field: str,
+):
+    from soup_cli.utils.eval_gate_hook import paired_bootstrap_ci
+
+    with pytest.raises(ValueError) as exc:
+        paired_bootstrap_ci(baseline, candidate, ci_level=ci_level, n_samples=100)
+    assert str(exc.value) == f"{field} must be finite"
