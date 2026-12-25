@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:e6a4e2a06a8102eddef79a3659b3c6d50b95498c67a4937abb04db6657305811 -->
+<!-- synced-from: README.md sha256:e6a45892c1f77c83199436eb2cce24e312b7045423be20ad2059453a1aaf3c5e -->
 <p align="center">🌍 <a href="README.md">English</a> | <a href="README.tr.md">Türkçe</a> | <a href="README.ar.md">العربية</a> | <a href="README.ja.md">日本語</a> | <strong>中文</strong></p>
 
 <p align="center">
@@ -364,19 +364,13 @@ Soup 是 Apache-2.0，免费——并且会一直免费。它在一台 4 GB 笔�
 所以这些文档里的每个性能数字都是实测而非声称。
 
 如果 Soup 帮你省下了一次训练，[给仓库点 star](https://github.com/MakazhanAlpamys/Soup)
-帮助最大，也不花一分钱。如果你想直接资助这项工作：
+帮助最大，也不花一分钱。
 
-**[❤️ 捐赠](https://buy.stripe.com/4gMcN441k3pha3T19ye7m04)**——一次性，金额随意
-（在结账页用 *Change amount*）。付款由 Stripe 在维护者的注册企业 **MePlay, Inc.**
-名下处理——结账页和信用卡账单上显示的是这个名字，不是 "Soup"。
-
-捐款用于购买 GPU 时间，做那些受硬件门槛限制的工作——多卡、8B+ 验证、Apple
-Silicon——一台 4 GB 笔记本够不到的那些。
-
-另一条路就是**硬件本身**。这些工作项都挂着诚实的 "requires \<hardware\>" gate 而不是
+有些工作是一台 4 GB 笔记本够不到的：多卡、8B+ 验证、Apple Silicon。
+能推动这些工作项的正是**硬件本身**。它们都挂着诚实的 "requires \<hardware\>" gate 而不是
 未验证的声明，所以如果你能用到更大的机器——或者有闲置的 GPU 额度——跑一个
 [`help wanted`](https://github.com/MakazhanAlpamys/Soup/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
-issue 并把数字贴出来，和资助 GPU 时间的帮助一样大。那些 issue 写明了目前哪些工作
+issue 并把数字贴出来，就是直接的帮助。那些 issue 写明了目前哪些工作
 正卡在硬件上。
 
 ## 贡献者
