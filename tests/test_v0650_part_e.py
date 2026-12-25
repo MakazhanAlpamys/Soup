@@ -347,6 +347,19 @@ class TestIrtCli:
         assert result.exit_code == 0, (result.output, repr(result.exception))
         assert out.exists()
 
+    @pytest.mark.parametrize(("size", "cut"), [("full", "0.0%"), ("small", "70.0%")])
+    def test_irt_reports_cost_cut_not_kept_fraction(self, tmp_path, monkeypatch, size, cut):
+        from soup_cli.commands.eval import app
+        monkeypatch.chdir(tmp_path)
+        p = tmp_path / "responses.jsonl"
+        p.write_text("\n".join(
+            json.dumps({"item_id": f"q{i}", "correct": i % 2 == 0})
+            for i in range(10)
+        ))
+        result = CliRunner().invoke(app, ["irt-subset", str(p), "--size", size])
+        assert result.exit_code == 0, (result.output, repr(result.exception))
+        assert f"Approx cost cut: {cut}" in result.output
+
     def test_irt_unknown_size(self, tmp_path, monkeypatch):
         from soup_cli.commands.eval import app
         monkeypatch.chdir(tmp_path)
