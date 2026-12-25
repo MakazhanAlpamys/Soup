@@ -78,6 +78,46 @@ def test_ten_vs_five_ms_reports_half_latency_and_preserves_quality_gate(monkeypa
     assert events.index("close:before") < events.index("load:after")
 
 
+def test_factory_cannot_remove_tasks_from_quality_or_measurements(monkeypatch):
+    from soup_cli.eval.quant_check import run_performance_quant_check
+
+    before, after, _ = _fake_factories(monkeypatch, after_wrong=1)
+    tasks = _tasks(count=2)
+
+    def before_factory():
+        del tasks[0]
+        return before()
+
+    result = run_performance_quant_check(
+        before_factory=before_factory, after_factory=after, tasks=tasks,
+        device="cpu", warmup=0, repeats=1,
+    )
+
+    assert result.rows[0].verdict == "MAJOR"
+    assert result.rows[0].after == 0.5
+    assert result.performance.before.generated_token_samples == [[2], [2]]
+    assert result.performance.after.generated_token_samples == [[2], [2]]
+
+
+def test_factory_cannot_change_an_expected_answer_mid_comparison(monkeypatch):
+    from soup_cli.eval.quant_check import run_performance_quant_check
+
+    before, after, _ = _fake_factories(monkeypatch, after_wrong=1)
+    tasks = _tasks(count=1)
+
+    def after_factory():
+        tasks[0].expected = "wrong"
+        return after()
+
+    result = run_performance_quant_check(
+        before_factory=before, after_factory=after_factory, tasks=tasks,
+        device="cpu", warmup=0, repeats=1,
+    )
+
+    row = result.rows[0]
+    assert (row.before, row.after, row.verdict) == (1.0, 0.0, "MAJOR")
+
+
 def test_model_is_released_after_generation_failure(monkeypatch):
     from soup_cli.eval.quant_check import run_performance_quant_check
 
