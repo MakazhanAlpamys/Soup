@@ -382,6 +382,10 @@ class AsrTrainerWrapper:
             data_collator=collator,
             processing_class=self.processor.feature_extractor,
         )
+        # Whisper's loss is a plain CrossEntropyLoss mean that never reads
+        # num_items_in_batch, so keep training_step's 1 / G division (as
+        # classifier.py does); left True, loss and gradient came out G times.
+        self.trainer.model_accepts_loss_kwargs = False
 
         # #359 - the same exposure #336 fixed in sft.py: with LoRA the
         # no-decay optimizer group is empty, DeepSpeed drops it, and the LR
