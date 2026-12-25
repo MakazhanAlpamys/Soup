@@ -710,11 +710,10 @@ jobs:
 
       - name: Install training dependencies
         if: needs.plan.outputs.docs_only != 'true'
-        # torch>=2.6 is load-bearing, not belt-and-braces: sshleifer/tiny-gpt2
-        # ships only pytorch_model.bin, and transformers refuses torch.load
-        # below 2.6.0 under CVE-2025-32434. Removing this pin because "[dev]
-        # already pulls torch" breaks the job with a message naming the CVE
-        # rather than the cause.
+        # The smoke model must ship model.safetensors. sshleifer/tiny-gpt2, used
+        # here until 2026-12, ships only a pytorch_model.bin in the pre-1.6
+        # layout, which torch 2.16 no longer reads with weights_only=True. The
+        # fix for that is a safetensors model, never weights_only=False.
         # Ends with `plan`'s stack: pinned on a pull request, the newest at night.
         # CPU-only torch (2026-10-21), as in the `test` job: see the comment there.
         env:
@@ -728,8 +727,8 @@ jobs:
           from huggingface_hub import snapshot_download
 
           snapshot_download(
-              "sshleifer/tiny-gpt2",
-              allow_patterns=["*.json", "*.txt", "*.bin"],
+              "hf-internal-testing/tiny-random-gpt2",
+              allow_patterns=["*.json", "*.txt", "*.safetensors"],
           )
 
       - name: Run PyTorch smoke tests

@@ -313,6 +313,14 @@ def load_optimizer_state(path: str) -> dict:
                 "it holds objects other than tensors and plain containers "
                 "(a pickle that needs code to load)"
             )
+        elif isinstance(exc, pickle.UnpicklingError) and "zipfile format" in str(exc):
+            # torch 2.16 stopped reading the pre-1.6 layout with weights_only=True. It
+            # refuses any file that is not a zip before looking inside, so an old file and
+            # a damaged one cannot be told apart here.
+            reason = (
+                "it is not in the zip file format torch can read safely (it was written by "
+                "a torch older than 1.6, or it is truncated or corrupt)"
+            )
         else:
             reason = "it is truncated or corrupt"
         raise RLCheckpointLoadError(_refusal_message(path, reason)) from exc
