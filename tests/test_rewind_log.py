@@ -11,9 +11,11 @@ whose ``__float__`` raises, never by importing numpy/torch/mlx.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
+from weakref import ref
 
 import pytest
 from rich.console import Console
@@ -500,6 +502,35 @@ def test_dataset_fingerprint_key_order_independent_and_value_sensitive(tmp_path)
     assert fp_a != fp_c
     assert isinstance(fp_a, str)
     assert len(fp_a) == 64  # sha256 hex digest length
+
+
+@pytest.mark.parametrize("row_count", [0, 1, 3])
+def test_dataset_fingerprint_matches_original_json_encoding(row_count):
+    rows = [
+        {"key": "日本語", "nested": {"β": ["café", None], "a": True}},
+        {"sequence": (1, -100), "source": Path("data/train.jsonl")},
+        {"empty": {}, "line": "a\nb"},
+    ][:row_count]
+    encoded = json.dumps(rows, sort_keys=True, default=str, ensure_ascii=False).encode("utf-8")
+
+    assert dataset_fingerprint(iter(rows)) == hashlib.sha256(encoded).hexdigest()
+
+
+def test_dataset_fingerprint_releases_rows_while_reading():
+    class Row(dict):
+        pass
+
+    values = [{"row": i} for i in range(3)]
+
+    def lazy_rows():
+        seen = []
+        for value in values:
+            assert sum(row_ref() is not None for row_ref in seen) <= 1
+            row = Row(value)
+            seen.append(ref(row))
+            yield row
+
+    assert dataset_fingerprint(lazy_rows()) == dataset_fingerprint(values)
 
 
 class _CountingBatches(tuple):

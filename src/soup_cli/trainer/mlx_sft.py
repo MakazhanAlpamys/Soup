@@ -20,6 +20,7 @@ import json
 import math
 import os
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -149,7 +150,7 @@ class _MlxRewind:
 def _start_rewind(
     *,
     output_dir: Path,
-    rows: list,
+    rows: Sequence,
     optimizer: object,
     batch_size: int,
     grad_accum: int,
@@ -918,8 +919,12 @@ class MLXSFTTrainerWrapper:
             self._load_checkpoint_weights(resume_from_checkpoint)
 
         batch_size = _resolved_batch_size(cfg.training)
-        train_rows = list(self._dataset.get("train", []))
-        val_rows = list(self._dataset.get("val", []))
+        cached_labels = cfg.data.format == "pre_tokenized"
+        train_rows = self._dataset.get("train", [])
+        val_rows = self._dataset.get("val", [])
+        if not cached_labels:
+            train_rows = list(train_rows)
+            val_rows = list(val_rows)
         eval_every = cfg.training.eval_steps
         if 0 < len(val_rows) < batch_size and eval_every is None:
             # #1851: mlx-lm evaluates in whole batches of `batch_size` and raises
@@ -1007,7 +1012,6 @@ class MLXSFTTrainerWrapper:
         # via `train(loss=..., iterate_batches=...)`.
         from soup_cli.trainer.mlx_masking import MaskingPlan, plan_response_masking
 
-        cached_labels = cfg.data.format == "pre_tokenized"
         responses_only = bool(getattr(cfg.data, "train_on_responses_only", False))
         train_field = bool(getattr(cfg.data, "train_on_messages_with_train_field", False))
         mask_history = bool(getattr(cfg.data, "mask_history", False))
@@ -1026,8 +1030,8 @@ class MLXSFTTrainerWrapper:
         if cached_labels:
             from soup_cli.trainer.mlx_pretokenized import labeled_iterate_batches, labeled_loss
 
-            train_dataset = CacheDataset(self._dataset["train"])
-            val_dataset = CacheDataset(self._dataset["val"]) if val_rows else None
+            train_dataset = train_rows.batch_rows()
+            val_dataset = val_rows.batch_rows() if val_rows else None
             train_hooks = {"loss": labeled_loss, "iterate_batches": labeled_iterate_batches}
         elif use_token_mask:
             from soup_cli.trainer.mlx_masking import (

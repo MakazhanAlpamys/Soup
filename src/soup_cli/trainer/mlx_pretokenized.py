@@ -1,6 +1,10 @@
 """Validated cached IDs and explicit labels for native text SFT."""
 
+from array import array
 from collections.abc import Mapping, Sequence
+from functools import partial
+
+_TOKEN_FIELDS = ("input_ids", "labels", "attention_mask")
 
 
 def _integers(value, field, size=None):
@@ -10,7 +14,24 @@ def _integers(value, field, size=None):
         raise ValueError(f"{field} length must match input_ids")
     if any(type(item) is not int for item in value):
         raise ValueError(f"{field} must contain integer values, not bools or floats")
-    return list(value)
+    return value
+
+
+class _BatchRows:
+    """Expose validated token buffers directly to the native batch sampler."""
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __getitem__(self, index):
+        row = self._rows[index]
+        return row["input_ids"], row["labels"]
+
+    def itemlen(self, index):
+        return len(self._rows[index]["input_ids"])
 
 
 class PretokenizedDataset:
@@ -25,6 +46,8 @@ class PretokenizedDataset:
         from soup_cli.data.loss_mask import ensure_causal_loss_target
 
         self._data = []
+        # Keep the original integer range even for a vocabulary wider than signed int32.
+        pack_ids = partial(array, "i") if vocab_size <= 2**31 else list
         for index, row in enumerate(data, 1):
             try:
                 if not isinstance(row, Mapping):
@@ -35,7 +58,7 @@ class PretokenizedDataset:
                     label != -100 and (label < 0 or label >= vocab_size) for label in labels
                 ):
                     raise ValueError("input_ids/labels are outside the model vocabulary")
-                checked = {**row, "input_ids": tokens, "labels": labels}
+                checked = dict(row)
                 if "attention_mask" in row:
                     attention = _integers(row["attention_mask"], "attention_mask", len(tokens))
                     if any(value not in (0, 1) for value in attention):
@@ -44,8 +67,10 @@ class PretokenizedDataset:
                         raise ValueError("cached attention_mask requires right padding only")
                     if any(not keep and label != -100 for keep, label in zip(attention, labels)):
                         raise ValueError("padding must have ignored labels (-100)")
-                    checked["attention_mask"] = attention
+                    checked["attention_mask"] = array("b", attention)
                 ensure_causal_loss_target(labels[:max_length], max_length=max_length)
+                checked["input_ids"] = pack_ids(tokens)
+                checked["labels"] = pack_ids(labels)
                 self._data.append(checked)
             except (TypeError, ValueError) as exc:
                 raise ValueError(f"pre_tokenized row {index}: {exc}") from exc
@@ -54,10 +79,18 @@ class PretokenizedDataset:
         return len(self._data)
 
     def __getitem__(self, index):
-        return self._data[index]
+        if isinstance(index, slice):
+            return [self[i] for i in range(*index.indices(len(self)))]
+        return {
+            name: value.tolist() if name in _TOKEN_FIELDS and isinstance(value, array) else value
+            for name, value in self._data[index].items()
+        }
 
     def process(self, row):
         return row["input_ids"], row["labels"]
+
+    def batch_rows(self):
+        return _BatchRows(self._data)
 
 
 def labeled_iterate_batches(*args, **kwargs):
