@@ -617,6 +617,37 @@ def test_factory_run_with_gguf_exporter_no_evidence_when_adapter_changes_nothing
 
 
 @needs_fake_llama_cli
+@pytest.mark.parametrize("from_factories", [False, True], ids=["sdk", "factories"])
+@pytest.mark.parametrize("visible_delta", [False, True], ids=["token-only", "mixed"])
+def test_gguf_gate_requires_delta_visible_in_text(tmp_path, from_factories, visible_delta):
+    base = FunctionModelEvaluator(lambda _: GenerationOutput("base output", [1]))
+    reference = FunctionModelEvaluator(lambda p: GenerationOutput(
+        "adapted output" if "DELTA" in p else "base output", [2],
+    ))
+    exported = _gguf_factory(tmp_path)
+    prompts = ["plain prompt two"]
+    if visible_delta:
+        prompts.append("DELTA prompt one")
+    if from_factories:
+        result = run_export_check_from_factories(
+            base_factory=lambda: base, ref_factory=lambda: reference,
+            exported_factory=exported, prompts=prompts,
+        )
+    else:
+        result = run_export_check(
+            base_gen=base, ref_gen=reference, exported_gen=exported(), prompts=prompts,
+        )
+
+    assert result.passed is visible_delta
+    assert result.verdict == ("PASS" if visible_delta else "NO_EVIDENCE")
+    assert result.active_prompt_count == int(visible_delta)
+    assert result.rows[0].verdict == "INACTIVE"
+    assert result.rows[0].first_divergent_token is None
+    if visible_delta:
+        assert result.rows[1].verdict == "PASS"
+
+
+@needs_fake_llama_cli
 def test_factory_run_with_gguf_exporter_destroyed_delta_fails(tmp_path):
     """A GGUF that answers like the base model is DELTA_LOST, not a small drift."""
     result = run_export_check_from_factories(

@@ -2278,6 +2278,10 @@ Only Hugging Face safetensors (`.safetensors` or `.bin`) directories and standal
 
 ### Exit Codes
 
+For GGUF, a prompt counts as active only if the adapter changes the generated
+text. A difference in token IDs that decodes to the same text cannot be checked
+by the text-only GGUF evaluator.
+
 | Code | Status | Meaning |
 |---|---|---|
 | `0` | `PASS` | Adapter delta is preserved across active prompts and NLL (when `|base_nll - ref_nll| > 1e-4`), and agreement meets `--min-agreement`. |

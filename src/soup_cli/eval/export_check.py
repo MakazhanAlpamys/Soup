@@ -517,7 +517,10 @@ def _compare_one(
     ref_out = _normalize_completion(ref_res.text)
     exp_out = _normalize_completion(exp_res.text)
 
-    adapter_active = (base_out != ref_out) or (base_res.token_ids != ref_res.token_ids)
+    compare_tokens = not isinstance(exported_eval, LlamaCppGGUFBackendEvaluator)
+    adapter_active = base_out != ref_out or (
+        compare_tokens and base_res.token_ids != ref_res.token_ids
+    )
     agree_exp_ref = _char_overlap_ratio(exp_out, ref_out)
     agree_exp_base = _char_overlap_ratio(exp_out, base_out)
     first_div_char = _first_divergent_pos(exp_out, ref_out)
@@ -526,9 +529,8 @@ def _compare_one(
     # reports a divergence at 0 even when the texts are equal. The row
     # keeps the character position instead; the token column stays empty.
     first_div_tok = (
-        None
-        if isinstance(exported_eval, LlamaCppGGUFBackendEvaluator)
-        else _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+        _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+        if compare_tokens else None
     )
 
     if not adapter_active:
@@ -572,13 +574,17 @@ def _aggregate_rows_and_nll(
     run_export_check_from_factories.
     """
     rows: list[ExportCheckPromptRow] = []
+    compare_tokens = llama_cli is None
     for prompt, base_res, ref_res, exp_res in zip(prompts, base_outputs, ref_outputs, exp_outputs):
         # One trailing-newline rule for both sides (see _normalize_completion).
         base_out = _normalize_completion(base_res.text)
         ref_out = _normalize_completion(ref_res.text)
         exp_out = _normalize_completion(exp_res.text)
 
-        adapter_active = (base_out != ref_out) or (base_res.token_ids != ref_res.token_ids)
+        # A token-only delta must be observable in the export to count as evidence.
+        adapter_active = base_out != ref_out or (
+            compare_tokens and base_res.token_ids != ref_res.token_ids
+        )
         agree_exp_ref = _char_overlap_ratio(exp_out, ref_out)
         agree_exp_base = _char_overlap_ratio(exp_out, base_out)
         first_div_char = _first_divergent_pos(exp_out, ref_out)
@@ -587,9 +593,8 @@ def _aggregate_rows_and_nll(
         # against HF token IDs reports a divergence at 0 even when the
         # texts are equal. The row keeps the character position instead.
         first_div_tok = (
-            None
-            if llama_cli is not None
-            else _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+            _first_divergent_token(exp_res.token_ids, ref_res.token_ids)
+            if compare_tokens else None
         )
 
         if not adapter_active:
