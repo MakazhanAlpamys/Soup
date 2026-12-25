@@ -6358,11 +6358,11 @@ def _unsloth_flag_clause(training: "TrainingConfig") -> str:
 
 
 #: The tasks with a trainer on ``backend: mlx``: SFT through mlx-lm's tuner;
-#: DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model through Soup's own loops.
+#: DPO, ORPO, SimPO, KTO, GRPO, embedding, reward_model and distill through Soup's own loops.
 #: Validators that defer to :meth:`SoupConfig._validate_mlx_task_support` read this,
 #: not ``"sft"``.
 MLX_TASKS: frozenset[str] = frozenset({
-    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model",
+    "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model", "distill",
 })
 
 
@@ -6741,6 +6741,24 @@ class SoupConfig(BaseModel):
         tcfg = self.training
         if tcfg.quantization == "none":
             return self
+        if self.backend == "mlx" and self.task == "distill":
+            # This newly supported route never emitted legacy quantized run
+            # configs. Do not normalize an explicit unsupported request away
+            # before the native guard can see it. Preserve the unset default.
+            if "quantization" not in tcfg.model_fields_set and tcfg.load_in_8bit is not True:
+                tcfg.quantization = "none"
+                return self
+            if tcfg.load_in_8bit is True:
+                fix = (
+                    "Delete training.load_in_8bit: true, which sets quantization "
+                    "to 8bit, and any training.quantization line."
+                )
+            else:
+                fix = "set training.quantization: none"
+            raise ValueError(
+                f"training.quantization={tcfg.quantization!r} is not supported by "
+                f"task='distill' on backend='mlx': {fix}"
+            )
         # ``bnb_4bit_quant_storage`` is checked against ``quantization`` by a
         # TrainingConfig validator that has already run on the unresolved default,
         # so it passed; setting it is a request for 4-bit and is refused here
@@ -7832,6 +7850,11 @@ class SoupConfig(BaseModel):
                     "loads a text-only student and teacher and does not process "
                     f"vision or audio inputs; got modality={self.modality!r}."
                 )
+
+            if self.backend == "mlx":
+                from soup_cli.utils.mlx_distill import validate_native_distill
+
+                validate_native_distill(self)
 
             chunk_offenders = [
                 name
@@ -10465,7 +10488,7 @@ class SoupConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_mlx_task_support(self) -> "SoupConfig":
-        """MLX backend supports sft, dpo, orpo, simpo, kto, grpo, embedding and reward_model.
+        """Validate supported MLX tasks and their backend restrictions.
 
         SFT runs through mlx-lm's tuner; DPO, ORPO, SimPO, KTO, GRPO, embedding
         and reward_model use Soup's own loops in ``trainer/mlx_dpo.py`` /
@@ -10473,6 +10496,7 @@ class SoupConfig(BaseModel):
         ``trainer/mlx_grpo.py`` / ``trainer/mlx_embedding.py`` /
         ``trainer/mlx_reward_model.py``.
         Scalar preference aliases share their native task's scope restrictions.
+        Token distillation has its own native loop.
         Every other task is refused here rather than at ``train()`` time.
         """
         if self.backend != "mlx":
@@ -10524,7 +10548,8 @@ class SoupConfig(BaseModel):
         if task in MLX_TASKS:
             return self
         raise ValueError(
-            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding and reward_model; "
+            f"MLX backend only ships SFT, DPO, ORPO, SimPO, KTO, GRPO, embedding, reward_model "
+            "and token distillation; "
             f"task='{self.task}' has "
             "no trainer on backend='mlx'."
             f" Use backend=transformers for task={self.task}."
@@ -10981,13 +11006,13 @@ class SoupConfig(BaseModel):
 
         if self.training.eval_steps is None:
             return self
-        if self.backend == "mlx" and self.task not in ("sft", "embedding"):
+        if self.backend == "mlx" and self.task not in ("sft", "embedding", "distill"):
             # #1990 honours it for MLX SFT. The native preference loops evaluate
             # once per epoch and do not read it yet.
             raise ValueError(
                 f"training.eval_steps is not supported for task={self.task!r} on "
-                "backend='mlx': only task='sft' (#1990) and task='embedding' honour it there; "
-                "the MLX "
+                "backend='mlx': only task='sft' (#1990), task='embedding', and "
+                "task='distill' (#1979) honour it there; the MLX "
                 "preference loop evaluates once per epoch"
             )
         reason = EVAL_STEPS_UNSUPPORTED_TASKS.get(self.task)

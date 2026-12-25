@@ -36,6 +36,10 @@ class _MLXRegistry(dict):
             from soup_cli.trainer.mlx_grpo import MLXGRPOTrainerWrapper
 
             return MLXGRPOTrainerWrapper
+        if task == "distill":
+            from soup_cli.trainer.mlx_distill import MLXDistillTrainerWrapper
+
+            return MLXDistillTrainerWrapper
         if task == "embedding":
             from soup_cli.trainer.mlx_embedding import MLXEmbeddingTrainerWrapper
 
@@ -47,13 +51,15 @@ class _MLXRegistry(dict):
         raise KeyError(task)
 
     def __contains__(self, key: object) -> bool:
-        return key in ("sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model")
+        return key in self.keys()
 
     def __getitem__(self, key: str):
         return self._resolve(key)
 
     def keys(self):  # noqa: D401
-        return ("sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model")
+        return (
+            "sft", "dpo", "orpo", "simpo", "kto", "grpo", "embedding", "reward_model", "distill",
+        )
 
 
 MLX_TRAINER_REGISTRY: _MLXRegistry = _MLXRegistry()
