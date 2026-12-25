@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:e6a45892c1f77c83199436eb2cce24e312b7045423be20ad2059453a1aaf3c5e -->
+<!-- synced-from: README.md sha256:dddf5c03de40c3ed5b0735c6a77d629d85b6edb517ac0da2ede2a560e4be47db -->
 <p align="center">🌍 <a href="README.md">English</a> | <strong>Türkçe</strong> | <a href="README.ar.md">العربية</a> | <a href="README.ja.md">日本語</a> | <a href="README.zh.md">中文</a></p>
 
 <p align="center">
@@ -80,6 +80,41 @@ sınırlar, ardından akışlı bir modelin normal bir modelle bit düzeyinde ö
   <a href="https://youtu.be/T1LCErE943E"><img src="docs/assets/layer-streaming.gif" alt="4 GB bir kartta Llama-3.1-8B için soup train ön kontrolü: 32 katman boyunca RAM'e sabitlenmiş 3.60 GB'lık bir taban deposu ve iki adet 113 MB VRAM tamponu, ardından 119.6 tok/s'de ölçülen 3.32 GB tepe; 4 GB çizgisinin altında kalıyor (onarım öncesi satır, v0.72.2'de 952 MHz'de ölçüldü; #331 sonrası satır aşağıdaki açıklamada)"></a><br>
   <sub>Llama-3.1-8B-Instruct + NF4, LoRA, batch boyutu 1, dizi uzunluğu 512, RTX 3050 Laptop 4 GB üzerinde — <b>3.32 GB tepe, 119.6 tok/s</b>, 952 MHz'de (onarım öncesi, v0.72.2; #331 sonrası: 1935 MHz'de 208.6 tok/s, 2.40 GB, doğrudan karşılaştırılamaz, @umran666, #1103). <a href="https://youtu.be/T1LCErE943E">Tam video (90 sn)</a></sub>
 </p>
+
+## Soup'u basit kelimelerle (ELI5)
+
+Bu sayfanın geri kalanı bu terimleri zaten bildiğinizi varsayar. Bilmiyorsanız bu bölüm sizin
+için: kelimeler ne anlama geliyor, Soup kimin için ve sizin için ne yapıyor.
+
+**LLM nedir?** Büyük bir dil modeli, devasa miktarda metinle eğitilmiş, yazı yazabilen ve
+soru yanıtlayabilen bir programdır. ChatGPT böyle bir modelin üzerine kurulmuş bir üründür;
+Llama, Qwen ve Mistral ise indirip kendiniz çalıştırabileceğiniz modellerdir.
+
+**"Fine-tuning" nedir??** Ham bir LLM genelcidir: her şeyi okumuş ama hiçbir konuda özellikle
+ustalaşmamıştır. Fine-tuning, ona *sizin* dünyanızdan birkaç yüz ya da birkaç bin örnek
+göstermektir — destek kayıtlarınız, kliniğinizin notları, diliniz — böylece tam o işte çok
+daha iyi olur. Sonuç hâlâ aynı modeldir, sadece işiniz için bilenmiştir.
+
+**LoRA adaptörü nedir?** Modeli fine-tune etmek için neredeyse hiçbir zaman tamamını yeniden
+yazmazsınız. Bunun yerine modelin yanına oturan küçük bir ek dosya, bir *adaptör* eğitirsiniz:
+birkaç megabyte, modelin birçok gigabyte'ına karşı. Adaptörler eğitmesi ucuz, değiştirmesi
+kolay ve atması güvenlidir — bir laptopun fine-tuning denemesi yapabilmesi bu yüzdendir.
+
+**Soup kimin için?** Keskinleştirilmiş o modeli, GPU kümesi olmadan ve bir platform ekibi
+olmadan isteyen herkes — tek bir tüketici GPU'su olan bir geliştirici, bir öğrenci, bir
+araştırmacı, ya da elinde örnekler ve bir hedef olan, yolda CUDA, SSH ve YAML şema tasarımı
+öğrenmek istemeyen küçük bir ekip.
+
+**Soup gerçekte ne yapar?** Fine-tuning'i izleyebileceğiniz bir kontrol listesine dönüştürür:
+
+1. `soup init` config'inizi bir şablondan yazar — modelinizi, verinizi doldurun, bitti.
+2. `soup train` modeli örnekleriniz üzerinde fine-tune eder ve batch size, quantization gibi
+   ayarları donanımınız için seçer; hem sığar hem sessizce kötüleşmez.
+3. `soup ship` sonucu taban modelle puanlar ve adaptörün gerçekten iyileştirip
+   iyileştirmediğini sayılarla söyler — ona güvenmeden önce.
+
+`pip install "soup-cli[train]"` ile başlayın; aşağıdaki [Hızlı Başlangıç](#hızlı-başlangıç)
+baştan sona çalışan bir turdur.
 
 ## Neden Soup?
 
