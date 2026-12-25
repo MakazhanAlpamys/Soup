@@ -773,14 +773,15 @@ def _run_judge_task(
     if not validated_rows:
         raise ValueError(f"No judge prompts found in {task.prompts} for task '{task.name}'")
 
-    items: list[dict] = [
-        {
-            "prompt": prompt,
-            "response": generate_fn(prompt),
-            "category": category,
-        }
-        for prompt, category in validated_rows
-    ]
+    items: list[dict] = []
+    for index, (prompt, category) in enumerate(validated_rows, start=1):
+        response = generate_fn(prompt)
+        if not isinstance(response, str):
+            raise ValueError(
+                f"judge task {task.name!r} generation {index} must return text, "
+                f"got {type(response).__name__}"
+            )
+        items.append({"prompt": prompt, "response": response, "category": category})
 
     results = evaluator.evaluate_batch(items)
     # Normalise to [0, 1] using the judge's ACTUAL rubric scale (DEFAULT_RUBRIC

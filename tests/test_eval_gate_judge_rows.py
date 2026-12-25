@@ -207,3 +207,64 @@ def test_cli_invalid_input_does_not_replace_baseline(calls: dict[str, list]) -> 
     assert "Wrote stamped baseline" not in output
     assert Path("baseline.json").read_bytes() == original
     assert calls == {"generate": [], "judge": []}
+
+
+@pytest.mark.parametrize("output", [None, {"text": "synthetic"}])
+def test_gate_does_not_judge_non_text_generation(output: object, calls: dict[str, list]) -> None:
+    write_input({"prompt": "sample"})
+
+    def generate(prompt: str) -> object:
+        calls["generate"].append(prompt)
+        return output
+
+    result = gate.run_gate(gate.EvalSuite(suite="example", tasks=[task()]), generate_fn=generate)
+    assert not result.passed
+    assert result.task_results[0].score is None
+    assert (
+        f"judge task 'judge-control' generation 1 must return text, got {type(output).__name__}"
+        == result.task_results[0].error
+    )
+    assert calls == {"generate": ["sample"], "judge": []}
+
+
+@pytest.mark.parametrize("output", ["", "synthetic"])
+def test_gate_keeps_text_generation(output: str, calls: dict[str, list]) -> None:
+    write_input({"prompt": "sample"})
+    result = gate.run_gate(
+        gate.EvalSuite(suite="example", tasks=[task()]), generate_fn=lambda _: output,
+    )
+    assert result.passed
+    assert result.task_results[0].score == 1.0
+    assert f"## Response\n{output}\n\n" in calls["judge"][0]
+
+
+@pytest.mark.parametrize(
+    ("generated", "exit_code"), [(None, 1), ("", 0)], ids=["missing-output", "empty-text"],
+)
+def test_cli_baseline_requires_text_generation(
+    generated: str | None, exit_code: int, calls: dict[str, list],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    write_input({"prompt": "sample"})
+    write_suite()
+    original = b'{"scores":{"judge-control":0.75}}\n'
+    baseline = Path("baseline.json")
+    baseline.write_bytes(original)
+    monkeypatch.setattr(
+        quant_check, "make_model_generator", lambda _model: lambda _prompt: generated,
+    )
+
+    result = CliRunner().invoke(app, [
+        "eval", "gate", "--suite", "gate.yaml", "--model", "synthetic",
+        "--write-baseline", str(baseline),
+    ])
+
+    output = " ".join(strip_ansi(result.output).split())
+    if generated is None:
+        assert baseline.read_bytes() == original
+        assert "generation 1 must return text, got NoneType" in output
+        assert not calls["judge"]
+    else:
+        assert json.loads(baseline.read_text(encoding="utf-8"))["scores"] == {"judge-control": 1.0}
+        assert len(calls["judge"]) == 1
+    assert result.exit_code == exit_code
