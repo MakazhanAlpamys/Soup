@@ -444,3 +444,17 @@ def test_the_install_plan_keeps_its_green_border(coloured):
 
     assert result.exit_code == 0, (result.output, repr(result.exception))
     assert "\x1b[32m│\x1b[0m torch==2.5.1 " in result.output
+
+
+@pytest.mark.parametrize("output_arg", ["soup-env.lock", "./soup-env.lock"], ids=["exact", "dot"])
+def test_fix_refuses_output_aliasing_lock_file(workdir, output_arg):
+    lock = _lock()
+    write_lock(lock, "soup-env.lock")
+    before = Path("soup-env.lock").read_bytes()
+
+    result = _env("fix", "--lock", "soup-env.lock", "--output", output_arg)
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "is the same file as --lock" in " ".join(strip_ansi(result.output).split())
+    assert Path("soup-env.lock").read_bytes() == before
+    assert read_lock("soup-env.lock") == lock

@@ -27,7 +27,7 @@ from soup_cli.utils.env_lock import (
     write_lock,
     write_requirements_txt,
 )
-from soup_cli.utils.paths import is_under_cwd
+from soup_cli.utils.paths import ensure_distinct_paths, is_under_cwd
 from soup_cli.utils.terminal import strip_control, terminal_text
 
 console = Console()
@@ -255,6 +255,19 @@ def env_fix_cmd(
     v0.71.1 emits the install commands for manual copy/paste (or scripting)
     rather than shelling out to a package manager (v0.71.1 #209).
     """
+    if output is not None:
+        if "\x00" in output:
+            console.print("[red]output path must not contain null bytes[/]")
+            raise typer.Exit(2)
+        if not is_under_cwd(output):
+            _refuse(f"output {output!r} is outside cwd")
+            raise typer.Exit(2)
+        try:
+            ensure_distinct_paths([("--lock", lock_path)], [("--output", output)])
+        except ValueError as exc:
+            _refuse(exc)
+            raise typer.Exit(2) from exc
+
     try:
         lock = read_lock(lock_path)
     except FileNotFoundError:
@@ -286,12 +299,6 @@ def env_fix_cmd(
     )
 
     if output is not None:
-        if "\x00" in output:
-            console.print("[red]output path must not contain null bytes[/]")
-            raise typer.Exit(2)
-        if not is_under_cwd(output):
-            _refuse(f"output {output!r} is outside cwd")
-            raise typer.Exit(2)
         try:
             write_requirements_txt(lock, output)
         except (TypeError, ValueError) as exc:
