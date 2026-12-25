@@ -1236,6 +1236,14 @@ soup train --config soup.yaml --resume auto
 soup train --config soup.yaml --resume ./output/checkpoint-500
 ```
 
+For single-process Transformers SFT and continued pretraining, an explicit local
+resume checks the standard unsharded Trainer checkpoint, including a LoRA training
+checkpoint. If only one of `optimizer.pt` and `scheduler.pt` is present, Soup
+names the missing file and stops before training. Choose an intact checkpoint to
+continue with the saved optimizer and learning-rate schedule. Both files can be
+absent from an intentional model-only save. Those saves, auto and Hub selection,
+and sharded or DeepSpeed checkpoints keep their existing loader behavior.
+
 `backend: mlx` writes and resumes a different checkpoint shape: a
 step-numbered `NNNNNNN_adapters.safetensors` file (or the final
 `adapters.safetensors`) directly under `output`, not a `checkpoint-N`
