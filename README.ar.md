@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:a7c38798aa5e4bb2b7412a97ab51d7412711948b9eab0d274b37f49300154aff -->
+<!-- synced-from: README.md sha256:e6a45892c1f77c83199436eb2cce24e312b7045423be20ad2059453a1aaf3c5e -->
 <p align="center">🌍 <a href="README.md">English</a> | <a href="README.tr.md">Türkçe</a> | <strong>العربية</strong> | <a href="README.ja.md">日本語</a> | <a href="README.zh.md">中文</a></p>
 
 <p align="center">
