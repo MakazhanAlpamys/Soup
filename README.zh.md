@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:e6a45892c1f77c83199436eb2cce24e312b7045423be20ad2059453a1aaf3c5e -->
+<!-- synced-from: README.md sha256:dddf5c03de40c3ed5b0735c6a77d629d85b6edb517ac0da2ede2a560e4be47db -->
 <p align="center">🌍 <a href="README.md">English</a> | <a href="README.tr.md">Türkçe</a> | <a href="README.ar.md">العربية</a> | <a href="README.ja.md">日本語</a> | <strong>中文</strong></p>
 
 <p align="center">
@@ -78,6 +78,34 @@ NF4 达到 **952 MHz 下 119.6 tok/s，峰值 3.32 GB**（修复前）——与�
   <a href="https://youtu.be/T1LCErE943E"><img src="docs/assets/layer-streaming.gif" alt="在 4 GB 卡上对 Llama-3.1-8B 执行 soup train 的预检：3.60 GB 基座固定在内存中跨 32 层流转，配两个 113 MB 显存缓冲，实测峰值 3.32 GB、119.6 tok/s，停在 4 GB 线以内（修复前的那组数据，测于 v0.72.2，952 MHz；#331 修复后的那组数据见下方说明）"></a><br>
   <sub>Llama-3.1-8B-Instruct + NF4、LoRA、batch 1、seq 512，RTX 3050 Laptop 4 GB——<b>峰值 3.32 GB，119.6 tok/s</b>，952 MHz（修复前，v0.72.2；#331 修复后：1935 MHz 下 208.6 tok/s，2.40 GB，不可直接比较，@umran666，#1103）。<a href="https://youtu.be/T1LCErE943E">完整视频（90 秒）</a></sub>
 </p>
+
+## 用大白话说（ELI5）
+
+本页其余部分默认你已经了解这些术语。如果你还不了解，这一节就是为你准备的：这些词是什么意思、Soup
+适合谁、它能为你做什么。
+
+**什么是 LLM？** 大语言模型是用海量文本训练出来的程序，能写文章、回答问题。ChatGPT 是构建在这种模型
+之上的产品；Llama、Qwen 和 Mistral 则是可以自己下载运行的模型。
+
+**什么是“微调”？** 未经微调的 LLM 是个通才：什么都读过，但没有哪一样特别精通。微调就是给它看几百到
+几千条来自*你的*世界的示例——你的客服工单、你诊所的病历、你的语言——让它在具体这件事上好得多。结果
+还是同一个模型，只是为你的工作磨利了。
+
+**什么是 LoRA 适配器？** 微调时几乎从不重写整个模型，而是训练一个很小的附加文件，即*适配器*，和模型
+放在一起：几 MB 对模型的几十 GB。适配器训练便宜、方便更换、随时可以丢弃——这正是笔记本也敢尝试微调
+的原因。
+
+**Soup 适合谁？** 想要磨利后的模型、却没有 GPU 集群也没有平台团队的人——手里有一块消费级 GPU 的开发
+者、学生、研究者，或者有数据、有目标的小团队，不想在半路上被迫学会 CUDA、SSH 和 YAML schema 设计。
+
+**Soup 到底做什么？** 它把微调变成一份照着做就行的清单：
+
+1. `soup init` 从模板生成你的配置——填上模型和数据，完成。
+2. `soup train` 在你的示例上微调模型，并根据你的硬件自动选择 batch size、量化等设置，既跑得起来，也不
+   会悄悄降级。
+3. `soup ship` 把结果和基础模型对比打分，用数字告诉你适配器是否真的更好——在你依赖它之前。
+
+从 `pip install "soup-cli[train]"` 开始，下面的[快速开始](#快速开始)就是一次完整可跑的流程。
 
 ## 为什么选择 Soup
 
