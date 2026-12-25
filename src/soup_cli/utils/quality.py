@@ -12,7 +12,7 @@ def compute_perplexity_scores(
     model_name: str = "gpt2",
     batch_size: int = 8,
     max_length: int = 512,
-) -> list[float]:
+) -> list[Optional[float]]:
     """Compute perplexity scores for a list of texts using a language model.
 
     Lower perplexity = more "normal" text (the model finds it predictable).
@@ -25,7 +25,9 @@ def compute_perplexity_scores(
         max_length: Max tokens per text.
 
     Returns:
-        List of perplexity scores (one per text).
+        List of perplexity scores (one per text). A text with zero causal
+        targets (it tokenizes to at most one token) has no loss to score,
+        so its entry is None rather than a fabricated 1.0.
     """
     import torch
     from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -74,10 +76,13 @@ def compute_perplexity_scores(
 
             # Mask padding tokens and compute per-sample mean loss
             masked_loss = per_token_loss * shift_mask.float()
-            sample_lengths = shift_mask.sum(dim=1).float().clamp(min=1)
-            sample_loss = masked_loss.sum(dim=1) / sample_lengths
+            target_counts = shift_mask.sum(dim=1)
+            sample_loss = masked_loss.sum(dim=1) / target_counts.float().clamp(min=1)
 
-            for loss_val in sample_loss:
+            for loss_val, targets in zip(sample_loss, target_counts):
+                if targets.item() == 0:
+                    scores.append(None)
+                    continue
                 ppl = math.exp(min(loss_val.item(), 100))  # cap to avoid overflow
                 scores.append(ppl)
 
@@ -189,8 +194,11 @@ def filter_by_quality(
     removed = []
     for idx, row in enumerate(data):
         remove = False
-        if perplexity_scores is not None and perplexity_scores[idx] > perplexity_threshold:
-            remove = True
+        if perplexity_scores is not None:
+            ppl = perplexity_scores[idx]
+            # No score (zero causal targets) cannot pass a threshold check.
+            if ppl is None or ppl > perplexity_threshold:
+                remove = True
         if coherence_scores is not None and coherence_scores[idx] < coherence_threshold:
             remove = True
 
