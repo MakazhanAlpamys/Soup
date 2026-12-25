@@ -28,6 +28,7 @@ from typing import TYPE_CHECKING, Any, Callable, List, Mapping, Optional
 from soup_cli.utils.paths import (
     atomic_write_text,
     enforce_under_cwd_and_no_symlink,
+    ensure_distinct_paths,
 )
 
 if TYPE_CHECKING:
@@ -130,6 +131,11 @@ class DistillPromptPlan:
             self, "strategy", validate_distill_strategy(self.strategy)
         )
         _validate_output_path(self.output_path)
+        # The dataset is written with an atomic replace, so an output that
+        # names the traces file would swap the traces for the distilled rows.
+        ensure_distinct_paths(
+            [("traces_path", self.traces_path)], [("output_path", self.output_path)]
+        )
 
 
 def build_distill_prompt_plan(
