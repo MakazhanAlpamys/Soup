@@ -127,6 +127,25 @@ def emit_cmd(
             console.print(Text(f"Invalid output: {strip_control(exc)}", style="red"))
             raise typer.Exit(_EXIT_USAGE) from exc
 
+    # --output (or its .sig sidecar) must not land on the signing key itself:
+    # the key is read before the write, so an aliased --output would replace
+    # the private-key PEM with the attestation JSON (#3727).
+    if output is not None and normalized_backend == "ed25519":
+        from soup_cli.commands._common import refuse_output_over_input
+
+        key_path = key or os.environ.get("SOUP_SIGNING_KEY")
+        if key_path:
+            sidecar_path = output + _SIGNATURE_SUFFIX
+            refuse_output_over_input(
+                [("--key", key_path)],
+                [
+                    ("--output", output),
+                    ("signature sidecar", sidecar_path),
+                ],
+                console=console,
+                exit_code=_EXIT_USAGE,
+            )
+
     text = render_attestation(st)
 
     try:
