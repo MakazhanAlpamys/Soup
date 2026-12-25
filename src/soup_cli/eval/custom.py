@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -35,6 +36,28 @@ class EvalTask:
     category: str = "default"
     scoring: str = "exact"
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+def compute_custom_suite_id(tasks: Iterable[EvalTask]) -> str:
+    """Return a deterministic content hash identifying a custom eval task suite.
+
+    Hashes canonical task definitions independent of file path or filename so
+    copies of the same task file share one suite_id while distinct suites differ.
+    """
+    payload = [
+        {
+            "prompt": task.prompt,
+            "expected": task.expected,
+            "category": task.category,
+            "scoring": task.scoring,
+            "metadata": task.metadata,
+        }
+        for task in tasks
+    ]
+    encoded = json.dumps(
+        payload, sort_keys=True, ensure_ascii=True, separators=(",", ":"),
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:12]
 
 
 @dataclass

@@ -6,9 +6,11 @@ import csv
 import io
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
 
+from soup_cli.eval.custom import TASK_NAME as CUSTOM_TASK_NAME
 from soup_cli.eval.results import newest_eval_rows
 from soup_cli.utils.csv_safe import spreadsheet_safe
 
@@ -109,6 +111,39 @@ def build_leaderboard_from_tracker(
     return leaderboard
 
 
+def _extract_suite_id(row: Mapping[str, Any]) -> Optional[str]:
+    """Return the custom suite identity from a stored eval row's details_json."""
+    raw = row.get("details_json")
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        details = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(details, Mapping):
+        return None
+    suite_id = details.get("suite_id")
+    return suite_id if isinstance(suite_id, str) and suite_id else None
+
+
+def _compare_custom_suites(
+    suite_a: Optional[str],
+    suite_b: Optional[str],
+) -> tuple[bool, Optional[str]]:
+    """Decide whether two custom eval rows can be delta-compared and return any note."""
+    if suite_a is not None and suite_b is not None:
+        if suite_a == suite_b:
+            return True, None
+        return (
+            False,
+            f"custom: suites differ ({suite_a} vs {suite_b}); skipping regression comparison.",
+        )
+    return (
+        True,
+        "custom: suite identity is unknown for at least one legacy row.",
+    )
+
+
 def compare_runs(
     tracker: object,
     run_id_1: str,
@@ -116,40 +151,54 @@ def compare_runs(
 ) -> dict:
     """Compare eval results between two runs.
 
-    Returns dict with per-benchmark comparison and deltas.
+    Returns dict with per-benchmark comparison, deltas, regressions, and notes.
     """
     results_1 = tracker.get_eval_results(run_id=run_id_1)
     results_2 = tracker.get_eval_results(run_id=run_id_2)
 
-    scores_1: dict[str, float] = {}
+    rows_1: dict[str, dict[str, Any]] = {}
     for row in newest_eval_rows(results_1):
-        scores_1[row["benchmark"]] = _require_finite_score(
+        _require_finite_score(
             row["score"], f"run {run_id_1!r}, benchmark {row['benchmark']!r}",
         )
+        rows_1[row["benchmark"]] = row
 
-    scores_2: dict[str, float] = {}
+    rows_2: dict[str, dict[str, Any]] = {}
     for row in newest_eval_rows(results_2):
-        scores_2[row["benchmark"]] = _require_finite_score(
+        _require_finite_score(
             row["score"], f"run {run_id_2!r}, benchmark {row['benchmark']!r}",
         )
+        rows_2[row["benchmark"]] = row
 
-    all_benchmarks = sorted(set(scores_1.keys()) | set(scores_2.keys()))
+    all_benchmarks = sorted(set(rows_1.keys()) | set(rows_2.keys()))
 
     comparisons = []
     regressions = []
+    notes = []
     for bench in all_benchmarks:
-        score_a = scores_1.get(bench)
-        score_b = scores_2.get(bench)
+        row_a = rows_1.get(bench)
+        row_b = rows_2.get(bench)
+        score_a = row_a["score"] if row_a is not None else None
+        score_b = row_b["score"] if row_b is not None else None
         delta = None
         if score_a is not None and score_b is not None:
-            delta = score_b - score_a
-            if not math.isfinite(delta):
-                raise ValueError(
-                    f"runs {run_id_1!r} and {run_id_2!r}, benchmark {bench!r}: "
-                    "score delta must be finite"
+            should_compare = True
+            if bench == CUSTOM_TASK_NAME:
+                should_compare, note = _compare_custom_suites(
+                    _extract_suite_id(row_a),
+                    _extract_suite_id(row_b),
                 )
-            if delta < -0.01:
-                regressions.append(bench)
+                if note is not None:
+                    notes.append(note)
+            if should_compare:
+                delta = score_b - score_a
+                if not math.isfinite(delta):
+                    raise ValueError(
+                        f"runs {run_id_1!r} and {run_id_2!r}, benchmark {bench!r}: "
+                        "score delta must be finite"
+                    )
+                if delta < -0.01:
+                    regressions.append(bench)
 
         comparisons.append({
             "benchmark": bench,
@@ -164,6 +213,7 @@ def compare_runs(
         "comparisons": comparisons,
         "regressions": regressions,
         "has_regressions": len(regressions) > 0,
+        "notes": notes,
     }
 
 
