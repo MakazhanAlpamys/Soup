@@ -42,6 +42,15 @@ def _apply_rewrite(
 ) -> dict:
     new_row = dict(row)
     for k, v in row.items():
+        # The top-level ``label`` is the row's class (docs/training.md:
+        # string, integer, or list of labels), not sample text. Rewriting
+        # it would change the class — e.g. translating "positive" to
+        # "positif" — and the augmented row would fail validation against
+        # the original vocabulary (#3725). Non-string labels are already
+        # untouched by the isinstance check below; skip the field outright
+        # so the class is preserved for every label type.
+        if k == "label":
+            continue
         if isinstance(v, str) and v:
             new_row[k] = rewrite(v)
     return new_row

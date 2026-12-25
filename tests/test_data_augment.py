@@ -305,5 +305,95 @@ class TestAugmentProviderPacing:
         assert seen[1] - seen[0] >= 1.0
 
 
+# ---------------------------------------------------------------------------
+# String classification labels are preserved (#3725)
+# ---------------------------------------------------------------------------
+
+class TestAugmentPreservesStringLabel:
+    """`data augment` must not rewrite a classification row's ``label``.
+
+    The shared flat-row rewrite sent every non-empty string to the
+    provider, so ``--strategy translate --lang fr`` turned the label
+    ``"positive"`` into ``"positif"`` and the augmented row then failed
+    validation against the original vocabulary. Only the sample text is
+    rewritten; the label keeps the row's class.
+    """
+
+    class TranslationStub:
+        """Deterministic local stand-in for a translate provider."""
+
+        def __init__(self):
+            self.inputs: list[str] = []
+
+        def generate(self, prompt: str) -> str:
+            text = prompt.split("\n\n", 1)[1]
+            self.inputs.append(text)
+            return {
+                "This movie is delightful.": "Ce film est délicieux.",
+                "positive": "positif",
+            }[text]
+
+    def _run_augment(self, tmp_path, monkeypatch, label):
+        from soup_cli.config.schema import SoupConfig
+        from soup_cli.trainer.classifier import (
+            validate_classification_dataset,
+        )
+
+        monkeypatch.chdir(tmp_path)
+        row = {"text": "This movie is delightful.", "label": label}
+        (tmp_path / "in.jsonl").write_text(
+            json.dumps(row) + "\n", encoding="utf-8"
+        )
+        config = SoupConfig(
+            base="fixture/base", task="classifier",
+            data={"train": "in.jsonl"},
+            training={"quantization": "none", "num_labels": 2,
+                      "label_names": ["negative", "positive"]},
+        )
+        validate_classification_dataset(config, {"train": [row]})
+        provider = self.TranslationStub()
+        monkeypatch.setattr(
+            "soup_cli.commands.data._load_augment_provider",
+            lambda *args, **kwargs: provider,
+        )
+        result = runner.invoke(app, [
+            "--no-audit-log", "--no-telemetry", "data", "augment",
+            "--input", "in.jsonl", "--output", "out.jsonl",
+            "--strategy", "translate", "--lang", "fr",
+        ])
+        assert result.exit_code == 0, result.output
+        rows = [
+            json.loads(line)
+            for line in (tmp_path / "out.jsonl").read_text().splitlines()
+        ]
+        assert len(rows) == 2 and rows[0] == row
+        assert rows[1]["text"] == "Ce film est délicieux."
+        return config, provider, rows
+
+    def test_translate_keeps_string_label(self, tmp_path, monkeypatch):
+        from soup_cli.trainer.classifier import (
+            validate_classification_dataset,
+        )
+
+        config, provider, rows = self._run_augment(
+            tmp_path, monkeypatch, "positive"
+        )
+        # The provider only ever sees the sample text, never the label.
+        assert provider.inputs == ["This movie is delightful."]
+        assert rows[1]["label"] == "positive"
+        # The augmented dataset validates against the original vocabulary.
+        validate_classification_dataset(config, {"train": rows})
+
+    def test_translate_keeps_integer_label(self, tmp_path, monkeypatch):
+        from soup_cli.trainer.classifier import (
+            validate_classification_dataset,
+        )
+
+        config, provider, rows = self._run_augment(tmp_path, monkeypatch, 1)
+        assert provider.inputs == ["This movie is delightful."]
+        assert rows[1]["label"] == 1
+        validate_classification_dataset(config, {"train": rows})
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
