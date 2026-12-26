@@ -7711,9 +7711,7 @@ class SoupConfig(BaseModel):
         are refused by their own dedicated validators.)
         Architecture allowlist, disk-tier host-staging fit, and layer-shape count
         are checked later at setup when the run is set up.
-       """
-
-
+    """
         tcfg = self.training
         if not tcfg.stream_layers:
             # Footgun: a non-default stream_* while streaming is off almost
