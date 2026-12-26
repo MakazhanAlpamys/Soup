@@ -272,7 +272,7 @@ def _configs_to_verify(config: Optional[str], templates: bool):
     if config:
         path = Path(config)
         if not path.is_file():
-            err_console.print(f"[red]Config not found:[/] {for_terminal(config)}")
+            err_console.print(f"[red]Config not found:[/] {for_terminal(config)}", emoji=False)
             raise typer.Exit(EXIT_USAGE_ERROR)
         try:
             text = read_text_limited(
