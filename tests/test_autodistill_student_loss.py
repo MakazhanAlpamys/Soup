@@ -418,3 +418,132 @@ def test_real_causal_student_optimizer_update_matches_dense_teacher_objective(lo
         updated = predict(model)
         assert not torch.equal(updated, initial_predictions)
         torch.testing.assert_close(updated, predict(reference), rtol=2e-5, atol=1e-8)
+
+
+@pytest.mark.parametrize("checkpoint", [False, True])
+@pytest.mark.parametrize("chunk", [2, 8])
+def test_mixed_selected_lengths_and_full_vocab_rows_match_oracle_gradients(checkpoint, chunk):
+    import torch
+
+    row_sparse_short = _capture((1.2, -0.4, 0.3, -0.8), top_k=1, temperature=0.8, target=0)
+    row_sparse_forced = _capture((0.5, 1.4, -0.2, 0.1), top_k=1, temperature=1.5, target=2)
+    row_full_vocab = _capture((-0.3, 0.9, 0.2, 1.1), top_k=4, temperature=1.1, target=3)
+    row_sparse_three = _capture((0.8, -0.1, 1.3, 0.4), top_k=2, temperature=2.0, target=3)
+    rows = [row_sparse_short, row_sparse_forced, row_full_vocab, row_sparse_three]
+    assert [len(row.selected_token_ids) for row in rows] == [1, 2, 4, 3]
+
+    logits = torch.linspace(-0.9, 1.3, 16, dtype=torch.float64).reshape(4, 4).requires_grad_()
+    result = _loss(logits, rows, chunk=chunk, checkpoint=checkpoint, ce=0.35, kd=0.65)
+    assert result.token_count == 4
+    result.total.backward()
+
+    expected_ce = 0.0
+    expected_kd = 0.0
+    expected_grads = []
+    for index, row in enumerate(rows):
+        row_logits = logits.detach()[index]
+        q_ce = torch.softmax(row_logits, dim=0)
+        q_kd = torch.softmax(row_logits / row.temperature, dim=0)
+        expected_ce += -math.log(q_ce[row.target_token_id].item())
+        probs = dict(zip(row.selected_token_ids, map(math.exp, row.teacher_log_probabilities)))
+        omitted = set(range(4)) - set(probs)
+        row_kd = sum(prob * math.log(prob / q_kd[tok].item()) for tok, prob in probs.items())
+        if omitted:
+            q_tail = sum(q_kd[tok].item() for tok in omitted)
+            row_kd += row.tail_mass * math.log(row.tail_mass / q_tail)
+            tail_weights = {tok: row.tail_mass * q_kd[tok].item() / q_tail for tok in omitted}
+        else:
+            tail_weights = {}
+        expected_kd += row_kd
+        expected_grads.append([
+            (
+                0.35 * (q_ce[tok].item() - (1.0 if tok == row.target_token_id else 0.0))
+                + (0.65 / row.temperature) * (
+                    q_kd[tok].item() - probs.get(tok, tail_weights.get(tok, 0.0))
+                )
+            ) / 4.0
+            for tok in range(4)
+        ])
+
+    assert result.ce.item() == pytest.approx(expected_ce / 4.0, abs=1e-12)
+    assert result.kd.item() == pytest.approx(expected_kd / 4.0, abs=1e-12)
+    torch.testing.assert_close(
+        logits.grad,
+        torch.tensor(expected_grads, dtype=torch.float64),
+        rtol=1e-12,
+        atol=1e-12,
+    )
+    assert torch.autograd.gradcheck(
+        lambda values: _loss(values, rows, chunk=chunk, checkpoint=False).total,
+        (logits.detach().clone().requires_grad_(),),
+    )
+
+
+def test_captured_token_loss_allocates_constant_index_tensors_across_rows(monkeypatch):
+    import torch
+
+    from soup_cli.autodistill.student_loss import captured_token_loss
+
+    rows = [_capture((0.2 * step, -0.5, 1.4, 0.8), top_k=1, target=step % 4)
+            for step in range(32)]
+    tensor_calls = []
+    real_tensor = torch.tensor
+
+    def spy_tensor(*args, **kwargs):
+        tensor_calls.append(args)
+        return real_tensor(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "tensor", spy_tensor)
+
+    logits = torch.randn(32, 4, dtype=torch.float64, requires_grad=True)
+    loss = captured_token_loss(
+        logits, rows, ce_weight=0.3, kd_weight=0.7,
+        token_chunk_size=4, checkpoint_chunks=True,
+    )
+    loss.total.backward()
+    # Batched packing allocates a constant tensor count (<= 8) independent of N=32;
+    # per-row tensor construction in _chunk_sums would allocate O(N) tensors.
+    assert len(tensor_calls) <= 8
+
+
+def test_unvalidated_model_copy_and_model_construct_controls_stay_refused():
+    import torch
+
+    from soup_cli.autodistill.contract import CaptureToken
+
+    row = _capture()
+    mutated_after_load = _capture()
+    object.__setattr__(mutated_after_load, "tail_mass", 0.99)
+
+    for bad_copy in (
+        row.model_copy(update={"tail_mass": 0.99}),
+        row.model_copy(update={"target_token_id": True}),
+        row.model_copy(
+            update={
+                "trajectory_kind": "student_rollout",
+                "student_sampled_token_id": row.target_token_id,
+            }
+        ),
+        _capture(top_k=4).model_copy(update={"tail_mass": 1e-12}),
+        mutated_after_load,
+    ):
+        with pytest.raises(ValueError):
+            _loss(torch.zeros(1, 4), [bad_copy])
+
+    for bad_construct in (
+        CaptureToken.model_construct(**{**row.model_dump(), "tail_mass": 0.99}),
+        CaptureToken.model_construct(**{**row.model_dump(), "target_token_id": True}),
+        CaptureToken.model_construct(
+            **{
+                **row.model_dump(),
+                "trajectory_kind": "student_rollout",
+                "student_sampled_token_id": row.target_token_id,
+            }
+        ),
+        CaptureToken.model_construct(
+            **{**_capture(top_k=4).model_dump(), "tail_mass": 1e-12}
+        ),
+    ):
+        with pytest.raises(ValueError):
+            _loss(torch.zeros(1, 4), [bad_construct])
+

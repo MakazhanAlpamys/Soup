@@ -18,7 +18,7 @@ import pytest
 from typer.testing import CliRunner
 
 from soup_cli.commands.data import app
-from tests.conftest import strip_ansi
+from tests.conftest import make_cli_runner, strip_ansi
 
 GOOD = {"instruction": "A sufficiently long question", "output": "A useful answer"}
 GOOD2 = {**GOOD, "instruction": "Another sufficiently long question"}
@@ -159,3 +159,74 @@ def test_an_invalid_json_line_is_listed_once(tmp_path, extension):
     assert code == 0, out
     listing = out.split("Issues found:", 1)[1]
     assert listing.count("invalid JSON on line 2") == 1
+
+
+# ---------------------------------------------------------------------------
+# #3194: --json prints one report built from the totals the gate used
+# ---------------------------------------------------------------------------
+
+
+def _validate_json(path: Path, *extra: str):
+    result = make_cli_runner().invoke(app, ["validate", str(path), *extra, "--json"])
+    return result.exit_code, result.stdout
+
+
+@pytest.mark.parametrize(("minimum", "expected_code"), [("0.5", 0), ("1", 2)])
+def test_json_report_counts_the_invalid_json_line(tmp_path, extension, minimum, expected_code):
+    if extension == "json":
+        pytest.skip("a .json array is parsed whole; an invalid file is a load error")
+    path = _write(tmp_path, extension, [GOOD], raw_lines=["{not json"])
+    code, stdout = _validate_json(
+        path, "--format", "alpaca", "--min-valid-fraction", minimum,
+    )
+    assert code == expected_code, stdout
+    report = json.loads(stdout)
+    assert report["format"] == "alpaca"
+    assert report["valid_rows"] == 1
+    assert report["total"] == 2
+    assert any("invalid JSON on line 2" in issue for issue in report["issues"])
+
+
+def test_json_report_resolves_an_auto_detected_format(tmp_path, extension):
+    path = _write(tmp_path, extension, [GOOD, GOOD2])
+    code, stdout = _validate_json(path)
+    assert code == 0, stdout
+    report = json.loads(stdout)
+    assert report["format"] == "alpaca"
+    assert (report["valid_rows"], report["total"], report["skipped_rows"]) == (2, 2, 0)
+    assert report["issues"] == []
+
+
+def test_json_report_for_a_file_with_no_usable_rows(tmp_path, extension):
+    path = _write(tmp_path, extension, JUNK)
+    code, stdout = _validate_json(path, "--format", "alpaca")
+    assert code == 2, stdout
+    report = json.loads(stdout)
+    assert (report["valid_rows"], report["total"], report["skipped_rows"]) == (0, 4, 4)
+    assert any("no object rows remain" in issue for issue in report["issues"])
+
+
+def test_json_input_errors_keep_exit_3_and_print_no_report(tmp_path, extension):
+    code, stdout = _validate_json(tmp_path / f"missing.{extension}", "--format", "alpaca")
+    assert code == 3
+    assert stdout == ""
+
+    path = _write(tmp_path, extension, JUNK)
+    code, stdout = _validate_json(path)
+    assert code == 3
+    assert stdout == ""
+
+
+def test_json_and_result_json_are_refused_together(tmp_path, extension):
+    path = _write(tmp_path, extension, [GOOD])
+    code, stdout = _validate_json(path, "--format", "alpaca", "--result-json")
+    assert code == 3
+    assert stdout == ""
+
+
+def test_human_output_without_json_is_unchanged(tmp_path, extension):
+    path = _write(tmp_path, extension, [GOOD, 42])
+    code, out = _validate(path, "--format", "alpaca")
+    assert code == 0, out
+    assert "1/2 rows valid" in out
+    assert not out.lstrip().startswith("{")

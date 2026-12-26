@@ -109,7 +109,7 @@ read the [v0.77.0 release notes](https://github.com/MakazhanAlpamys/Soup/release
 - **More on Apple Silicon.** Native MLX chat, merge, selective loss masks, preprocessing caches,
   vocabulary expansion, RoPE extension and dense Llama SFT.
 - **Layer streaming does more.** A forward-only inference mode, pre-quantised NF4 import, and BCO,
-  IPO and `task: preference` training on a streamed base.
+  IPO and `task: preference` with a single loss train on a streamed base.
 - **VRAM estimates that fit short rows.** A padded SFT run is priced by its longest row, 8-bit
   checkpointing, cuBLAS workspaces and a distillation teacher are charged, and the pre-flight says
   why a fit is not checked.
@@ -121,7 +121,8 @@ read the [v0.77.0 release notes](https://github.com/MakazhanAlpamys/Soup/release
 creates the repository private (`--push-public` to change that). An enabled eval gate on MLX,
 `prm`, `unlearn` or `moe_lora_routing` is refused. `soup serve --max-tokens` stops at 16384.
 `soup adapters merge` weights and the `tool_call_args_subset` score changed, so merges and ship
-verdicts can differ. Evidence files written by `soup ship` are version 2, which v0.77.x refuses.
+verdicts can differ. Evidence files written by `soup ship` are version 2 when they carry the new
+per-row, function-scored or judge detail, and v0.77.x refuses those.
 
 Older highlights live on the [GitHub Releases](https://github.com/MakazhanAlpamys/Soup/releases) page.
 
@@ -287,6 +288,7 @@ soup train  --config soup.yaml        # train (SFT/DPO/GRPO/PPO/KTO/ORPO/SimPO/I
 soup infer  --model ./output --input prompts.jsonl --output results.jsonl   # batch inference
 soup chat   --model ./output          # interactive chat
 soup serve  --model ./output          # OpenAI-compatible API server
+soup serve  --backend mlx --model ./mlx-output  # native dense text model / LoRA on Apple Silicon
 soup ui                               # local browser dashboard
 soup merge  --adapter ./output        # merge LoRA into the base model
 soup export --model ./output --format gguf           # export for deployment
@@ -371,22 +373,15 @@ single 4 GB laptop, which is why every performance number in these docs is measu
 claimed.
 
 If Soup saved you a training run, [starring the repo](https://github.com/MakazhanAlpamys/Soup)
-helps most, and it costs nothing. If you would like to fund the work directly:
+helps most, and it costs nothing.
 
-**[❤️ Donate](https://buy.stripe.com/4gMcN441k3pha3T19ye7m04)** — one-off, any amount (use
-*Change amount* on the checkout page). Payments are processed by Stripe under the maintainer's
-registered business, **MePlay, Inc.** — that name, not "Soup", is what appears on the checkout
-page and on your card statement.
-
-Donations buy GPU time for the hardware-gated work — multi-GPU, 8B+ validation, Apple Silicon —
-that a single 4 GB laptop cannot reach.
-
-The other way to move exactly those items is **hardware itself**. They ship behind honest
+A single 4 GB laptop cannot reach some of the work: multi-GPU, 8B+ validation, Apple Silicon.
+What moves exactly those items is **hardware itself**. They ship behind honest
 "requires \<hardware\>" gates rather than unverified claims, so if you have access to a bigger
 box — or GPU credits going unused — running one of the
 [`help wanted`](https://github.com/MakazhanAlpamys/Soup/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
-issues and posting the numbers helps as much as funding the GPU time would. Those issues say
-exactly what is blocked on hardware today.
+issues and posting the numbers helps directly. Those issues say exactly what is blocked on
+hardware today.
 
 ## Contributors
 

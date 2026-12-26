@@ -11,11 +11,15 @@ from tests.conftest import strip_ansi
 
 
 def _fake_factories(monkeypatch, *, after_wrong=0, variable=False, fail=False):
+    import types
+
     from soup_cli.eval import quant_performance
 
     clock = [0.0]
     events = []
-    monkeypatch.setattr(quant_performance.time, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(
+        quant_performance, "time", types.SimpleNamespace(perf_counter=lambda: clock[0])
+    )
 
     class Generator:
         device = "cpu"
@@ -84,6 +88,63 @@ def test_model_is_released_after_generation_failure(monkeypatch):
             device="cpu", warmup=1, repeats=3,
         )
     assert events == ["load:before", "generate:before", "close:before"]
+
+
+def test_generator_without_close_keeps_the_generation_error():
+    from soup_cli.eval.custom import EvalTask
+    from soup_cli.eval.quant_performance import measure_model
+
+    class NoClose:
+        device = "cpu"
+        dtype = "float32"
+        last_generated_tokens = 0
+
+        def __call__(self, prompt):
+            raise RuntimeError("generation failed")
+
+    with pytest.raises(RuntimeError, match="generation failed"):
+        measure_model(
+            NoClose, [EvalTask(prompt="1", expected="ok")],
+            device="cpu", warmup=0, repeats=1,
+        )
+
+
+def test_generator_and_bound_close_are_released_before_probe_release(monkeypatch):
+    import weakref
+
+    from soup_cli.eval import quant_performance
+    from soup_cli.eval.custom import EvalTask
+    from soup_cli.eval.quant_performance import measure_model
+
+    references = []
+    events = []
+
+    class Closable:
+        device = "cpu"
+        dtype = "float32"
+        last_generated_tokens = 1
+
+        def __call__(self, prompt):
+            return "ok"
+
+        def close(self):
+            events.append("close")
+
+    def factory():
+        generator = Closable()
+        references.append(weakref.ref(generator))
+        return generator
+
+    def release(probe):
+        assert references[0]() is None
+        events.append("release")
+
+    monkeypatch.setattr(quant_performance._MemoryProbe, "release", release)
+    measure_model(
+        factory, [EvalTask(prompt="1", expected="ok")],
+        device="cpu", warmup=0, repeats=1,
+    )
+    assert events == ["close", "release"]
 
 
 def test_no_generator_reference_survives_into_the_second_load(monkeypatch):
@@ -216,6 +277,46 @@ def test_performance_renderers_include_units_and_noise_information(monkeypatch):
     assert "N/A" in markdown
     assert "ranges overlap" in markdown
     assert "Quality alone" in render_table(result).caption
+
+
+@pytest.mark.parametrize(("before_count", "after_count", "zero_sides"), [
+    (0, 2, "before"),
+    (2, 0, "after"),
+    (0, 0, "before, after"),
+    (2, 2, None),
+])
+def test_performance_reports_which_side_generated_no_tokens(
+    monkeypatch, before_count, after_count, zero_sides,
+):
+    from rich.console import Console
+
+    from soup_cli.eval.quant_check import render_markdown, render_table, run_performance_quant_check
+
+    make_before, make_after, _ = _fake_factories(monkeypatch)
+
+    def generator_with_count(factory, count):
+        generator = factory()
+        generator.last_generated_tokens = count
+        return generator
+
+    result = run_performance_quant_check(
+        before_factory=lambda: generator_with_count(make_before, before_count),
+        after_factory=lambda: generator_with_count(make_after, after_count),
+        tasks=_tasks(1), device="cpu", warmup=0, repeats=1,
+    )
+    assert result.rows[0].verdict == "OK"
+    data = json.loads(result.to_json())["performance"]
+    assert data["before"]["generated_tokens"] == before_count
+    assert data["after"]["generated_tokens"] == after_count
+    table_output = StringIO()
+    Console(file=table_output, force_terminal=True, width=110).print(render_table(result))
+    for rendered in (table_output.getvalue(), render_markdown(result)):
+        normalized = " ".join(strip_ansi(rendered).split())
+        if zero_sides is None:
+            assert "No tokens generated" not in normalized
+        else:
+            sentence = f"No tokens generated ({zero_sides})."
+            assert normalized.count(sentence) == 1
 
 
 def test_overlapping_repeat_ranges_are_not_presented_as_a_clear_speed_change(monkeypatch):

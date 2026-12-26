@@ -166,6 +166,7 @@ def create_sglang_runtime(
     mem_fraction_static: float = 0.88,
     dtype: str = "auto",
     trust_remote_code: bool = False,
+    base_revision: Optional[str] = None,
 ):
     """Create an SGLang Runtime for serving.
 
@@ -182,6 +183,7 @@ def create_sglang_runtime(
             passes the result here. This was previously an unconditional
             ``True`` at both call sites, so the SGLang backend ran a model's
             custom code whether or not the user opted in.
+        base_revision: Recorded Hub commit for the LoRA base and its tokenizer.
 
     Returns:
         (runtime, runtime_model_name, lora_name) tuple. ``lora_name`` is the
@@ -205,6 +207,7 @@ def create_sglang_runtime(
     # and splits one that holds ``=`` into a name and a different path.
     if is_adapter and base_model:
         lora_name = "adapter"  # the name the vLLM backend gives its LoRARequest
+        revision_kwargs = {"revision": base_revision} if base_revision is not None else {}
         runtime = sgl.Runtime(
             model_path=base_model,
             tp_size=tensor_parallel_size,
@@ -212,6 +215,7 @@ def create_sglang_runtime(
             dtype=dtype,
             trust_remote_code=trust_remote_code,
             lora_paths=[f"{lora_name}={model_path}"],
+            **revision_kwargs,
         )
         runtime_model_name = base_model
     else:

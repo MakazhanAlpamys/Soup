@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
+from soup_cli.utils.jsonl_lines import jsonl_lines
+
 MAX_PROMPT_BYTES = 1024 * 1024
 MAX_PROMPTS = 32
 MAX_PROMPT_TOKENS = 512
@@ -50,8 +52,13 @@ def load_validation_prompts(path: Path) -> list[str]:
         text = data.decode("utf-8-sig")
     except (OSError, UnicodeError) as exc:
         raise OnnxValidationError(f"Cannot read --prompts: {exc}") from exc
+    if path.suffix.lower() == ".json":
+        raise OnnxValidationError(
+            "--prompts does not support .json. Use .txt with one prompt per line "
+            "or .jsonl with one prompt object per line."
+        )
     prompts = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(jsonl_lines(text), 1):
         if not line.strip():
             continue
         if path.suffix.lower() == ".jsonl":

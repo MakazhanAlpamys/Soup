@@ -101,8 +101,8 @@ def measure(layer, dtype, rounding=None, rows=ROWS, seed=1234,
 
 def decide(packed, switch, rounding, log=None):
     """Run the check on the first layer of ``packed`` (``model.prepare``'s result) when the run's
-    switch is "auto" and nothing has been decided yet; record the verdict on ``switch``. Returns
-    whether int8 is on."""
+    switch is an "auto" mode and nothing has been decided yet; record the verdict on ``switch``.
+    Returns whether int8 is on."""
     from .layers import uses_int8
 
     if not switch.needs_check:
@@ -117,12 +117,12 @@ def decide(packed, switch, rounding, log=None):
     except Exception as exc:  # noqa: BLE001 - no check, no int8: the safe side
         switch.decide(False)
         if log:
-            log(f"int8_backward=auto -> off (the gradient check failed: {exc!r})")
+            log(f"int8_backward={switch.mode} -> off (the gradient check failed: {exc!r})")
         return False
     threshold = rounding.cosine_min
     passed = switch.decide(cosine >= threshold, cosine, rel)
     if log:
-        log(f"int8_backward=auto -> {'on' if passed else 'off'} (MLP d_x, int8 vs "
+        log(f"int8_backward={switch.mode} -> {'on' if passed else 'off'} (MLP d_x, int8 vs "
             f"{str(packed.dtype)[6:]} path on layer 0: cosine {cosine:.6f}, rel err {rel:.4f}; "
             f"threshold {threshold}{', stochastic rounding' if rounding.grad else ''})")
     return passed

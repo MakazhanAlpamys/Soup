@@ -28,10 +28,11 @@ The trainer wiring (a hook on the causal LM's ``forward``) lives outside this pa
 """
 
 import os
+from contextlib import ExitStack
 
 import torch
 
-from . import budget, hostembed, int8check, offload, selftest
+from . import budget, hostembed, int8check, int8forward, offload, selftest
 from . import model as packed_model
 from .layout import step_reserve_bytes
 from .offload import PinnedPool, Stash
@@ -53,7 +54,9 @@ class PackedRun:
         self.packed = None
         self.model = None
         self.device = None
+        self.dtype = None  # the compute dtype of the layers (a trainer's autocast must match it)
         self.tokens = None
+        self.park_pending = False  # the plan keeps a table off the GPU and none is parked yet
         self.link = None  # measured PCIe speed, bytes/s, when something crosses it
         self.steps_packed = 0
         self.steps_stock = 0
@@ -61,10 +64,13 @@ class PackedRun:
         self.closed = False
 
     # -- setup ----------------------------------------------------------------------------------
-    def prepare(self, model, dtype, tokens, architectures=OPEN_ARCHITECTURES):
+    def prepare(self, model, dtype, tokens, architectures=OPEN_ARCHITECTURES, park=True):
         """Read the model, run the start-up checks, make the memory plan and place what it says.
 
-        ``tokens``: the most tokens a step can hold (batch size x max length). Raises
+        ``tokens``: the most tokens a step can hold (batch size x max length). ``park=False``
+        leaves the tables the plan keeps off the GPU where they are until :meth:`park_tables`
+        (a trainer that has not yet been built or prepared by accelerate must not see a
+        parameter on the host). Raises
         :class:`~soup_cli.kernels.packed_lora.model.UnsupportedError` for a model the kernels do not
         handle, and :class:`~soup_cli.kernels.packed_lora.budget.BudgetTooSmallError` for a budget
         the floor does not fit; the caller turns either into an error or into the stock step
@@ -72,6 +78,7 @@ class PackedRun:
         causal = packed_model.unwrap(model)
         packed = packed_model.prepare(causal, dtype, architectures)
         self.model, self.packed, self.tokens = causal, packed, int(tokens)
+        self.dtype = dtype
         self.device = packed.layers[0].pack.scale2.device
         self.log(packed_model.describe(packed))
         problems = selftest.kernel_problems(dtype, self.device) + selftest.decode_problems(
@@ -81,6 +88,8 @@ class PackedRun:
                 "the kernel self-test failed: " + "; ".join(problems))
         if self.int8.needs_check:
             int8check.decide(packed, self.int8, self.rounding, self.log)
+        if self.int8.wants_forward:
+            self._check_int8_forward(packed)
         n_layers = len(packed.layers)
         int8_on = self.int8.enabled() and self.tokens > 16
         if self.policy.gpu_budget_bytes is not None:
@@ -90,12 +99,14 @@ class PackedRun:
                                     acts)
             if self.plan.head_gpu and self.plan.embed_gpu:
                 self.log("all tables stay on the GPU")
-            else:
+            elif park:
                 self._park_tables()
+            else:
+                self.park_pending = True
         n_host = 0
         if self.policy.activations != "resident":
             n_host = n_layers if self.plan is None else n_layers - self.plan.k
-        if n_host or (self.tables is not None and self.tables.any_active()):
+        if n_host or self.park_pending or (self.tables is not None and self.tables.any_active()):
             self.link = offload.measure_link()  # something crosses PCIe: how fast?
             if offload.is_slow(self.link):
                 self.log(f"PCIe is slow ({self.link / 1e9:.1f} GB/s): "
@@ -108,6 +119,20 @@ class PackedRun:
         if self.plan is not None:
             self.log(self.plan.describe())
         return packed
+
+    def _check_int8_forward(self, packed):
+        """Refuse a run that asked for the int8 forward and cannot have it (no silent fallback)."""
+        problem = int8forward.problem(self.int8.enabled(), self.tokens, packed.hidden)
+        if problem is None:
+            from .triton import int8fwd
+
+            problem = int8fwd.kernel_problem(packed.layers[0], packed.dtype)
+            torch.cuda.empty_cache()  # the check's decoded weight must not stay reserved
+        if problem is not None:
+            raise packed_model.UnsupportedError(problem)
+        notice = int8forward.width_notice(packed.hidden)
+        if notice:
+            self.log(notice)
 
     def _tables_args(self):
         causal = self.model
@@ -186,23 +211,33 @@ class PackedRun:
             self.tables.restore(embed_p, head_p, self.device)
 
     def park_tables(self):
-        """Park the tables again after :meth:`restore_tables`."""
-        if self.tables is not None and self.plan is not None:
+        """Park the tables the plan keeps off the GPU: the first time after ``prepare(park=False)``,
+        and again after :meth:`restore_tables`."""
+        if self.plan is not None and not self.closed and (
+                self.tables is not None or self.park_pending):
+            self.park_pending = False
             self._park_tables()
 
     # -- end ------------------------------------------------------------------------------------
     def close(self):
-        """Give the pinned host memory back and put every table on the GPU. Safe to call twice."""
+        """Restore the tables and release pinned memory even if restoration fails.
+
+        A table that could not be restored remains a valid, pageable CPU parameter.
+        The restoration error propagates and the run remains closed.
+        """
         if self.closed:
             return
         self.closed = True
-        if self.tables is not None:
-            self.restore_tables()
-            self.tables.close()
-        if self.stash is not None:
-            self.stash.close()
-        self.pool.close()
-        self.stash = self.tables = self.plan = self.packed = None
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(self.pool.close)
+                if self.stash is not None:
+                    cleanup.callback(self.stash.close)
+                if self.tables is not None:
+                    cleanup.callback(self.tables.close)
+                    self.restore_tables()
+        finally:
+            self.stash = self.tables = self.plan = self.packed = None
 
 
 def packed_model_layer_bytes(packed, tokens, int8):

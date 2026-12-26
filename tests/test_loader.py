@@ -15,6 +15,28 @@ def test_load_jsonl(sample_alpaca_data: Path):
     assert data[0]["instruction"] == "What is Python?"
 
 
+@pytest.mark.parametrize("reader_name", ["load_raw_data", "_load_jsonl", "_iter_jsonl"])
+@pytest.mark.parametrize("skip_non_object", [True, False])
+def test_jsonl_readers_preserve_retained_source_lines(
+    tmp_path: Path, reader_name: str, skip_non_object: bool,
+) -> None:
+    from soup_cli.data import loader
+
+    path = tmp_path / "data.jsonl"
+    first, last = {"text": "first"}, {"text": "last"}
+    path.write_text(
+        "\ufeff\n" + json.dumps(first) + "\nnot JSON\n42\n\n" + json.dumps(last) + "\n",
+        encoding="utf-8",
+    )
+    row_numbers = []
+    rows = list(getattr(loader, reader_name)(
+        path, skip_non_object=skip_non_object, row_numbers=row_numbers,
+    ))
+
+    assert rows == ([first, last] if skip_non_object else [first, 42, last])
+    assert row_numbers == ([2, 6] if skip_non_object else [2, 4, 6])
+
+
 def test_load_json(tmp_path: Path):
     """Load JSON array file."""
     path = tmp_path / "data.json"

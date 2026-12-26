@@ -4,6 +4,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.conftest import strip_ansi
+
 
 @pytest.fixture
 def bounded_random_choice(monkeypatch):
@@ -227,6 +229,17 @@ class TestGenerateCombinations:
         combos = _generate_combinations(params, "random", max_runs=None)
         assert len(combos) == 10
 
+    @pytest.mark.parametrize("strategy", ["grid", "random"])
+    @pytest.mark.parametrize("bad_max", [0, -1, -5, False, True])
+    def test_generate_combinations_rejects_non_positive_or_bool_max_runs(
+        self, strategy, bad_max
+    ):
+        """Direct callers must reject max_runs < 1 or booleans (#2826)."""
+        from soup_cli.commands.sweep import _generate_combinations
+
+        with pytest.raises(ValueError, match="max_runs"):
+            _generate_combinations({"lr": [1e-5, 2e-5]}, strategy, bad_max)
+
 
 class TestSetNestedParam:
     """Test nested parameter setting with shortcuts."""
@@ -380,7 +393,6 @@ class TestSweepCLI:
             "--dry-run",
         ])
         assert result.exit_code == 0, result.output
-        from .conftest import strip_ansi
 
         plain = " ".join(strip_ansi(result.output).split())
         assert "Runs: 4" in plain
@@ -420,6 +432,198 @@ class TestSweepCLI:
             "--strategy", "bayesian",
         ])
         assert result.exit_code != 0
+
+    @pytest.mark.parametrize("strategy", ["grid", "random"])
+    @pytest.mark.parametrize("bad_max", ["0", "-1", "-5"])
+    @pytest.mark.parametrize("missing_config", [False, True])
+    def test_sweep_rejects_non_positive_max_runs_before_planning(
+        self, tmp_path, strategy, bad_max, missing_config
+    ):
+        """`--max-runs 0` and negatives must exit 2 before config load or plan (#2826)."""
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        if missing_config:
+            config_path = tmp_path / "does_not_exist.yaml"
+        else:
+            config_path = tmp_path / "soup.yaml"
+            config_path.write_text(
+                "base: test-model\ndata:\n  train: ./data.jsonl\n",
+                encoding="utf-8",
+            )
+
+        result = CliRunner().invoke(
+            app,
+            [
+                "sweep",
+                "--config",
+                str(config_path),
+                "--param",
+                "lr=1e-5,2e-5,5e-5",
+                "--param",
+                "epochs=1,2",
+                "--strategy",
+                strategy,
+                "--max-runs",
+                bad_max,
+                "--dry-run",
+            ],
+        )
+        plain = " ".join(strip_ansi(result.output).split())
+        assert result.exit_code == 2, plain
+        assert "--max-runs" in plain, plain
+        assert "Sweep Plan" not in plain, plain
+        assert "Runs:" not in plain, plain
+
+    def test_sweep_max_runs_controls_and_no_upper_bound(self, tmp_path):
+        """Valid `--max-runs` values (including >10000) and unset remain unchanged."""
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        config_file = tmp_path / "soup.yaml"
+        config_file.write_text(
+            "base: test-model\ndata:\n  train: ./data.jsonl\n",
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+
+        for strategy in ("grid", "random"):
+            capped = runner.invoke(
+                app,
+                [
+                    "sweep",
+                    "--config",
+                    str(config_file),
+                    "--param",
+                    "lr=1e-5,2e-5,5e-5",
+                    "--param",
+                    "epochs=1,2",
+                    "--strategy",
+                    strategy,
+                    "--max-runs",
+                    "2",
+                    "--dry-run",
+                ],
+            )
+            plain_capped = " ".join(strip_ansi(capped.output).split())
+            assert capped.exit_code == 0, plain_capped
+            assert "Runs: 2" in plain_capped, plain_capped
+
+            high_cap = runner.invoke(
+                app,
+                [
+                    "sweep",
+                    "--config",
+                    str(config_file),
+                    "--param",
+                    "lr=1e-5,2e-5,5e-5",
+                    "--param",
+                    "epochs=1,2",
+                    "--strategy",
+                    strategy,
+                    "--max-runs",
+                    "20000",
+                    "--dry-run",
+                ],
+            )
+            plain_high = " ".join(strip_ansi(high_cap.output).split())
+            assert high_cap.exit_code == 0, plain_high
+            assert "Runs: 6" in plain_high, plain_high
+
+        unset_grid = runner.invoke(
+            app,
+            [
+                "sweep",
+                "--config",
+                str(config_file),
+                "--param",
+                "lr=1e-5,2e-5,5e-5",
+                "--param",
+                "epochs=1,2",
+                "--strategy",
+                "grid",
+                "--dry-run",
+            ],
+        )
+        assert unset_grid.exit_code == 0
+        assert "Runs: 6" in " ".join(strip_ansi(unset_grid.output).split())
+
+        unset_random = runner.invoke(
+            app,
+            [
+                "sweep",
+                "--config",
+                str(config_file),
+                "--param",
+                "lr=1e-5,2e-5,3e-5,4e-5,5e-5,6e-5",
+                "--param",
+                "epochs=1,2",
+                "--strategy",
+                "random",
+                "--dry-run",
+            ],
+        )
+        assert unset_random.exit_code == 0
+        assert "Runs: 10" in " ".join(strip_ansi(unset_random.output).split())
+
+    def test_sweep_config_zero_n_runs_falls_back_to_max_runs(self, tmp_path, monkeypatch):
+        """`n_runs: 0` in sweep YAML still delegates to `--max-runs` and honors `min=1`."""
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "soup.yaml").write_text(
+            "base: test-model\ndata:\n  train: ./data.jsonl\n",
+            encoding="utf-8",
+        )
+        (tmp_path / "sweep.yaml").write_text(
+            "strategy: grid\nn_runs: 0\nparams:\n  lr: [1e-5, 2e-5]\n  epochs: [1, 2]\n",
+            encoding="utf-8",
+        )
+        runner = CliRunner()
+
+        two_runs = runner.invoke(
+            app,
+            [
+                "sweep",
+                "--config",
+                "soup.yaml",
+                "--sweep-config",
+                "sweep.yaml",
+                "--max-runs",
+                "2",
+                "--dry-run",
+            ],
+        )
+        assert two_runs.exit_code == 0, two_runs.output
+        assert "Runs: 2" in " ".join(strip_ansi(two_runs.output).split())
+
+        unset_runs = runner.invoke(
+            app,
+            ["sweep", "--config", "soup.yaml", "--sweep-config", "sweep.yaml", "--dry-run"],
+        )
+        assert unset_runs.exit_code == 0, unset_runs.output
+        assert "Runs: 4" in " ".join(strip_ansi(unset_runs.output).split())
+
+        zero_runs = runner.invoke(
+            app,
+            [
+                "sweep",
+                "--config",
+                "soup.yaml",
+                "--sweep-config",
+                "sweep.yaml",
+                "--max-runs",
+                "0",
+                "--dry-run",
+            ],
+        )
+        plain_zero = " ".join(strip_ansi(zero_runs.output).split())
+        assert zero_runs.exit_code == 2, plain_zero
+        assert "Runs:" not in plain_zero, plain_zero
 
 
 def test_a_failed_arm_prints_its_error_verbatim(

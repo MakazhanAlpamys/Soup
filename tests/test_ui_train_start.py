@@ -219,9 +219,20 @@ def test_child_can_read_config_while_running(tmp_path: pathlib.Path) -> None:
 def test_train_status_reports_config_path_during_run(tmp_path: pathlib.Path) -> None:
     """Control test: /api/train/status returns running=True and config_path during a run."""
     client = ui_client()
+    release = tmp_path / "release-train-status"
+    script = (
+        "import sys, time\n"
+        "from pathlib import Path\n"
+        "release = Path(sys.argv[1])\n"
+        "deadline = time.monotonic() + 30.0\n"
+        "while not release.exists():\n"
+        "    if time.monotonic() >= deadline:\n"
+        "        raise SystemExit('test did not release the training process')\n"
+        "    time.sleep(0.025)\n"
+    )
     with patch(
         "soup_cli.ui.app._resolve_train_argv",
-        return_value=[sys.executable, "-c", "import time; time.sleep(1.0)"],
+        return_value=[sys.executable, "-c", script, str(release)],
     ):
         response = client.post(
             "/api/train/start",
@@ -230,14 +241,19 @@ def test_train_status_reports_config_path_during_run(tmp_path: pathlib.Path) -> 
         )
         assert response.status_code == 200
 
+    proc = ui_app_module._train_process
+    assert proc is not None
+    try:
         status_response = client.get("/api/train/status", headers=_auth_headers())
         assert status_response.status_code == 200
         status_data = status_response.json()
         assert status_data["running"] is True
         assert status_data["config_path"] is not None
         assert os.path.exists(status_data["config_path"])
-
+    finally:
+        release.touch()
         _wait_for_run_completion(10.0)
+    assert proc.returncode == 0
 
 
 class FakeStdout:

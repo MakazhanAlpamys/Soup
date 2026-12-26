@@ -1,6 +1,8 @@
 """soup runs prints run names and curriculum-history file names as typed, not as Rich markup."""
 
 import os
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -76,6 +78,19 @@ def test_runs_list_strips_controls_from_each_cell(db, field):
     assert "\x9b" not in text and "\u202e" not in text
 
 
+@pytest.mark.parametrize("show", [False, True], ids=["list", "show"])
+def test_runs_display_stopped_training(db: Path, show: bool) -> None:
+    run_id = _start(db, run_id="demo-run")
+    with closing(sqlite3.connect(db)) as conn, conn:
+        conn.execute("UPDATE runs SET status = 'stopped' WHERE run_id = ?", (run_id,))
+
+    args = ["runs", "show", run_id, "--no-plot"] if show else ["runs"]
+    result = runner.invoke(app, args)
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert "stopped" in _plain(result).split()
+
+
 def _curve(db: Path, history: str):
     run_id = _start(db)
     return runner.invoke(app, ["runs", "curriculum-curve", run_id, "--history", history])
@@ -98,6 +113,23 @@ def test_curriculum_curve_strips_controls_from_a_missing_history_file(db):
     text = _plain(result)
     assert "curriculum_history.jsonl not found: x[bold]h.jsonl" in text
     assert "\x9b" not in text and "\u202e" not in text
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param('{"step": 1, "weights": [0.5, 0.5]}\n'.encode("utf-16"), id="utf16"),
+        pytest.param(b'{"step": 1, "weights": [0.5, 0.5]}\n\xff\n', id="invalid-byte"),
+    ],
+)
+def test_curriculum_curve_names_a_history_file_that_cannot_be_decoded(db, payload):
+    name = "history [red].jsonl"
+    Path(name).write_bytes(payload)
+
+    result = _curve(db, name)
+
+    assert result.exit_code == 1
+    assert f"Cannot read curriculum history {name!r} as UTF-8." in _plain(result)
 
 
 _SYMLINK_NAMES = [

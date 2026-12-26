@@ -14,6 +14,7 @@ v0.26.0 Soup Cans under ``.soup-loops/``.
 
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import re
@@ -1246,10 +1247,31 @@ def read_state(path: Optional[str] = None) -> LoopState:
         raise ValueError(f"state file is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise ValueError("state file root must be a JSON object")
-    # Drop keys we don't recognise so a forward-compat dump can still load
-    # backwards (the alternative is mass-rejecting on any unknown field).
     allowed = set(LoopState.__dataclass_fields__.keys())
-    filtered = {k: v for k, v in data.items() if k in allowed}
+    unknown = sorted(set(data) - allowed)
+    if unknown:
+        details = []
+        allowed_fields = sorted(allowed)
+        shown_unknown = unknown[:5]
+        for key in shown_unknown:
+            nearest = (
+                difflib.get_close_matches(key, allowed_fields, n=1, cutoff=0.6)
+                if len(key) <= 128
+                else []
+            )
+            if nearest:
+                details.append(
+                    f"unknown loop.yaml key {_brief(key)}; did you mean {nearest[0]!r}?"
+                )
+            else:
+                details.append(
+                    f"unknown loop.yaml key {_brief(key)}; it is not a supported field"
+                )
+        remaining = len(unknown) - len(shown_unknown)
+        if remaining:
+            details.append(f"and {remaining} more unknown keys")
+        raise ValueError("; ".join(details))
+    filtered = data
     if "production_version" not in data:
         _number_versions_of_old_state(filtered)
     try:
@@ -1273,6 +1295,29 @@ def _number_versions_of_old_state(fields: dict) -> None:
         fields["previous_production_version"] = version - 1
     fields["production_version"] = version
     fields["latest_version"] = version
+
+
+def refuse_existing_state(path: Optional[str] = None, *, force: bool = False) -> None:
+    """Raise :exc:`FileExistsError` when a loop already exists at the state path.
+
+    Lets ``soup loop init`` refuse before it creates or tightens
+    ``.soup-loops/adapters`` (#3062): a refused init must leave the folder as
+    it found it. A symlink at the state path does not count here — it falls
+    through to :func:`init_state`, which refuses it itself — and an unreadable
+    path is left to ``init_state`` too, so this never masks its error.
+    """
+    target = path if path is not None else default_state_path()
+    try:
+        st = os.lstat(target)
+    except OSError:
+        return
+    if stat.S_ISLNK(st.st_mode):
+        return
+    if not force:
+        raise FileExistsError(
+            f"loop state already exists at {os.path.basename(target)} "
+            "(re-run with --force to overwrite)"
+        )
 
 
 def init_state(

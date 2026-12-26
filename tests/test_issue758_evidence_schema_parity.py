@@ -120,6 +120,47 @@ EVIDENCE_CORPUS = (
             "checkpoint_step": None,
         },
     },
+    {
+        # #2520: a reference-judged leg records its judge mode and template (schema version 2).
+        "schema_version": 2,
+        "task": {
+            "mode": "pairwise", "base": 0.50, "tuned": 0.75,
+            "judge_mode": "reference",
+            "judge_template": {"id": "pairwise.reference", "version": 1},
+        },
+        "benchmarks": {"mini_mmlu": {"base": 0.70, "tuned": 0.71}},
+    },
+    {
+        # #2571: --gate loop-v2 gated evidence with per-edit inputs and pairwise style note.
+        "schema_version": 2,
+        "task": {"mode": "pairwise", "base": 0.50, "tuned": 0.70},
+        "benchmarks": {"mini_mmlu": {"base": 0.70, "tuned": 0.72}},
+        "gate": "loop-v2",
+        "canary_decides": False,
+        "corrections": {
+            "fixed": 5, "broken": 0, "ties": 0, "n_edits": 5, "n_paraphrases": 10,
+            "p_value": 1 / 32,
+            "scoring": {"method": "added_recall", "threshold": 0.5, "template": None},
+            "outcome": "pass",
+            "edits": [
+                {"edit_id": f"e{i}", "old_hits": 0, "new_hits": 2, "n_paraphrases": 2}
+                for i in range(1, 6)
+            ],
+        },
+        "held_out": {
+            "better": 1, "worse": 0, "ties": 4, "n": 5, "p_value": 1.0,
+            "scoring": {"method": "added_recall", "threshold": 0.5, "template": None},
+            "outcome": "weak",
+            "style": {"preferred_new": 4, "preferred_old": 1, "n": 5, "p_value": 0.375},
+            "edits": [
+                {"edit_id": "h1", "old_recall": 0.25, "new_recall": 0.75},
+                *[
+                    {"edit_id": f"h{i}", "old_recall": 0.5, "new_recall": 0.5}
+                    for i in range(2, 6)
+                ],
+            ],
+        },
+    },
 )
 
 
@@ -185,6 +226,51 @@ def test_corpus_covers_every_registered_evidence_field():
                 evidence["task"]["paired"].keys()
                 for evidence in EVIDENCE_CORPUS
                 if "paired" in evidence["task"]
+            )
+        ),
+        "corrections": set().union(
+            *(
+                evidence["corrections"].keys()
+                for evidence in EVIDENCE_CORPUS
+                if "corrections" in evidence
+            )
+        ),
+        "correction_edit": set().union(
+            *(
+                edit.keys()
+                for evidence in EVIDENCE_CORPUS
+                if "corrections" in evidence
+                for edit in evidence["corrections"]["edits"]
+            )
+        ),
+        "held_out": set().union(
+            *(
+                evidence["held_out"].keys()
+                for evidence in EVIDENCE_CORPUS
+                if "held_out" in evidence
+            )
+        ),
+        "held_out_edit": set().union(
+            *(
+                edit.keys()
+                for evidence in EVIDENCE_CORPUS
+                if "held_out" in evidence
+                for edit in evidence["held_out"]["edits"]
+            )
+        ),
+        "loop_scoring": set().union(
+            *(
+                evidence[section]["scoring"].keys()
+                for evidence in EVIDENCE_CORPUS
+                for section in ("corrections", "held_out")
+                if section in evidence
+            )
+        ),
+        "loop_style": set().union(
+            *(
+                evidence["held_out"]["style"].keys()
+                for evidence in EVIDENCE_CORPUS
+                if "held_out" in evidence and "style" in evidence["held_out"]
             )
         ),
     }
@@ -339,6 +425,34 @@ MALFORMED_CORPUS = (
         },
         "benchmarks": {},
     },
+    {
+        # #2520: judge_mode without judge_template.
+        "schema_version": 2,
+        "task": {"mode": "judge_score", "base": 0.5, "tuned": 0.6, "judge_mode": "reference"},
+        "benchmarks": {},
+    },
+    {
+        # #2520: a metric leg has no judge.
+        "schema_version": 2,
+        "task": {
+            "mode": "metric", "base": 0.5, "tuned": 0.6, "judge_mode": "reference",
+            "judge_template": {"id": "judge_score.reference", "version": 1},
+        },
+        "benchmarks": {},
+    },
+    {
+        # #2571: gated field without gate name, and gated block with bad count.
+        "schema_version": 2,
+        "task": {"mode": "metric", "base": 0.5, "tuned": 0.6},
+        "benchmarks": {},
+        "canary_decides": False,
+    },
+    {
+        "schema_version": 2,
+        "task": {"mode": "metric", "base": 0.5, "tuned": 0.6},
+        "benchmarks": {},
+        "gate": "loop-v3",
+    },
 )
 
 
@@ -351,28 +465,29 @@ def _write_evidence(tmp_path, payload: object) -> None:
 def _mcp_verdict(tmp_path, monkeypatch, payload: object) -> dict:
     monkeypatch.chdir(tmp_path)
     _write_evidence(tmp_path, payload)
-    return tool_ship_evidence(
-        {
-            "evidence": EVIDENCE_FILENAME,
-            "forgetting_threshold": FORGETTING_THRESHOLD,
-        }
-    )
+    req = {
+        "evidence": EVIDENCE_FILENAME,
+        "forgetting_threshold": FORGETTING_THRESHOLD,
+    }
+    if isinstance(payload, dict) and isinstance(payload.get("gate"), str):
+        req["gate"] = payload["gate"]
+    return tool_ship_evidence(req)
 
 
 def _cli_verdict(tmp_path, monkeypatch, payload: object):
     monkeypatch.chdir(tmp_path)
     _write_evidence(tmp_path, payload)
-    result = CliRunner().invoke(
-        ship_cmd.app,
-        [
-            "--evidence",
-            EVIDENCE_FILENAME,
-            "--forgetting-threshold",
-            str(FORGETTING_THRESHOLD),
-            "--output",
-            CLI_OUTPUT_FILENAME,
-        ],
-    )
+    args = [
+        "--evidence",
+        EVIDENCE_FILENAME,
+        "--forgetting-threshold",
+        str(FORGETTING_THRESHOLD),
+        "--output",
+        CLI_OUTPUT_FILENAME,
+    ]
+    if isinstance(payload, dict) and isinstance(payload.get("gate"), str):
+        args.extend(["--gate", payload["gate"]])
+    result = CliRunner().invoke(ship_cmd.app, args)
     output_path = tmp_path / CLI_OUTPUT_FILENAME
     output = (
         json.loads(output_path.read_text(encoding="utf-8"))
@@ -390,7 +505,9 @@ def test_all_readers_report_every_verdict_field_identically(
     from soup_cli.utils.ship_verdict import verdict_from_evidence
 
     canonical = verdict_from_evidence(
-        evidence, forgetting_threshold=FORGETTING_THRESHOLD
+        evidence,
+        forgetting_threshold=FORGETTING_THRESHOLD,
+        gate=evidence.get("gate"),
     )
     cli_result, cli = _cli_verdict(
         tmp_path, monkeypatch, copy.deepcopy(evidence)
@@ -439,7 +556,9 @@ def test_schema_keys_are_derived_from_the_canonical_serializer(evidence):
     from soup_cli.utils.ship_verdict import verdict_from_evidence
 
     canonical = verdict_from_evidence(
-        evidence, forgetting_threshold=FORGETTING_THRESHOLD
+        evidence,
+        forgetting_threshold=FORGETTING_THRESHOLD,
+        gate=evidence.get("gate"),
     )
     replay = verdict_to_evidence(
         canonical,

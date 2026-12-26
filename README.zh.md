@@ -1,4 +1,4 @@
-<!-- synced-from: README.md sha256:aa2170df59636760e0235b87cddf967a14e932605ed3abb16480115d99db6e40 -->
+<!-- synced-from: README.md sha256:e6a45892c1f77c83199436eb2cce24e312b7045423be20ad2059453a1aaf3c5e -->
 <p align="center">🌍 <a href="README.md">English</a> | <a href="README.tr.md">Türkçe</a> | <a href="README.ar.md">العربية</a> | <a href="README.ja.md">日本語</a> | <strong>中文</strong></p>
 
 <p align="center">
@@ -107,7 +107,7 @@ NF4 达到 **952 MHz 下 119.6 tok/s，峰值 3.32 GB**（修复前）——与�
 - **Apple Silicon 上支持更多。** 原生 MLX 对话、合并、选择性损失掩码、预处理缓存、词表扩展、
   RoPE 扩展和稠密 Llama SFT。
 - **分层流式能做更多。** 仅前向的推理模式、预量化 NF4 的导入，以及在流式基座上的 BCO、IPO 和
-  `task: preference` 训练。
+  单一损失的 `task: preference` 训练。
 - **更贴合短行的 VRAM 估算。** 带填充的 SFT 运行按其最长一行估算，计入 8 位的检查点、cuBLAS 工作区和
   蒸馏教师模型，预检还会说明为什么没有检查是否放得下。
 - **8 个新配方**（共 181 个），以及用于 Qwen2 QLoRA SFT 的 Triton 内核库（没有配置键）。
@@ -116,7 +116,8 @@ NF4 达到 **952 MHz 下 119.6 tok/s，峰值 3.32 GB**（修复前）——与�
 **需要了解的行为变化。** `training` 的数值字段中的布尔值会被拒绝。`--push-as` 创建的仓库默认为私有
 （用 `--push-public` 改变）。在 MLX、`prm`、`unlearn` 或 `moe_lora_routing` 上启用 eval gate 会被拒绝。
 `soup serve --max-tokens` 上限为 16384。`soup adapters merge` 的权重和 `tool_call_args_subset` 的得分
-发生了变化，因此合并和 ship 的结论可能不同。`soup ship` 写出的证据文件为第 2 版，v0.77.x 会拒绝它。
+发生了变化，因此合并和 ship 的结论可能不同。`soup ship` 写出的证据文件在包含新的逐行、函数打分或 judge 细节时为第 2 版，v0.77.x 会拒绝这类
+文件。
 
 更早的更新记录在 [GitHub Releases](https://github.com/MakazhanAlpamys/Soup/releases) 页面。
 
@@ -279,6 +280,7 @@ soup train  --config soup.yaml        # 训练（SFT/DPO/GRPO/PPO/KTO/ORPO/SimPO
 soup infer  --model ./output --input prompts.jsonl --output results.jsonl   # 批量推理
 soup chat   --model ./output          # 交互式对话
 soup serve  --model ./output          # OpenAI 兼容 API 服务
+soup serve  --backend mlx --model ./mlx-output  # Apple Silicon 原生稠密文本模型 / LoRA
 soup ui                               # 本地浏览器仪表盘
 soup merge  --adapter ./output        # 把 LoRA 合进基座模型
 soup export --model ./output --format gguf           # 导出用于部署
@@ -362,19 +364,13 @@ Soup 是 Apache-2.0，免费——并且会一直免费。它在一台 4 GB 笔�
 所以这些文档里的每个性能数字都是实测而非声称。
 
 如果 Soup 帮你省下了一次训练，[给仓库点 star](https://github.com/MakazhanAlpamys/Soup)
-帮助最大，也不花一分钱。如果你想直接资助这项工作：
+帮助最大，也不花一分钱。
 
-**[❤️ 捐赠](https://buy.stripe.com/4gMcN441k3pha3T19ye7m04)**——一次性，金额随意
-（在结账页用 *Change amount*）。付款由 Stripe 在维护者的注册企业 **MePlay, Inc.**
-名下处理——结账页和信用卡账单上显示的是这个名字，不是 "Soup"。
-
-捐款用于购买 GPU 时间，做那些受硬件门槛限制的工作——多卡、8B+ 验证、Apple
-Silicon——一台 4 GB 笔记本够不到的那些。
-
-另一条路就是**硬件本身**。这些工作项都挂着诚实的 "requires \<hardware\>" gate 而不是
+有些工作是一台 4 GB 笔记本够不到的：多卡、8B+ 验证、Apple Silicon。
+能推动这些工作项的正是**硬件本身**。它们都挂着诚实的 "requires \<hardware\>" gate 而不是
 未验证的声明，所以如果你能用到更大的机器——或者有闲置的 GPU 额度——跑一个
 [`help wanted`](https://github.com/MakazhanAlpamys/Soup/issues?q=is%3Aissue+is%3Aopen+label%3A%22help+wanted%22)
-issue 并把数字贴出来，和资助 GPU 时间的帮助一样大。那些 issue 写明了目前哪些工作
+issue 并把数字贴出来，就是直接的帮助。那些 issue 写明了目前哪些工作
 正卡在硬件上。
 
 ## 贡献者

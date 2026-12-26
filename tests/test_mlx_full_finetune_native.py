@@ -422,8 +422,16 @@ def test_invalid_loss_refused_before_update_and_checkpoint_patch_restored(
         return value * float("nan"), count
 
     monkeypatch.setattr(mlx_masking, "masked_loss", invalid_loss)
-    with pytest.raises(FloatingPointError, match="empty or non-finite supervised loss"):
+    with pytest.raises(FloatingPointError) as caught:
         wrapper.train()
+    message = str(caught.value)
+    if invalid == "zero_tokens":
+        assert "micro-batch 1 has no supervised tokens" in message
+        assert f"data.max_length={config.data.max_length}" in message
+        assert "Raise data.max_length" in message
+    else:
+        assert "non-finite supervised loss at micro-batch 1" in message
+        assert "Raise data.max_length" not in message
     assert captured[0].step.item() == 0
     assert type(wrapper.model.layers[0]).__call__ is original_call
     assert not (tmp_path / "out" / "model.safetensors").exists()

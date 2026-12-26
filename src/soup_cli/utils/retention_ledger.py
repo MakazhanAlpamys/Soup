@@ -540,7 +540,12 @@ def read_ledger_text(path: str) -> str:
     if not os.path.lexists(path):
         raise LedgerNotFoundError(f"--ledger {quote_path(path)} does not exist")
     with _open_regular(path, "--ledger") as handle:
-        data = handle.read(MAX_LEDGER_BYTES + 1)
+        try:
+            data = handle.read(MAX_LEDGER_BYTES + 1)
+        except OSError as exc:
+            raise LedgerError(
+                f"--ledger {quote_path(path)} cannot be read: {type(exc).__name__}: {exc}"
+            ) from exc
     if len(data) > MAX_LEDGER_BYTES:
         raise LedgerError(f"--ledger {quote_path(path)} exceeds {MAX_LEDGER_BYTES} bytes")
     try:
@@ -627,7 +632,12 @@ def read_control_bytes(path: str, field: str) -> bytes:
     if not os.path.lexists(path):
         raise LedgerError(f"{field} {quote_path(path)} does not exist")
     with _open_regular(path, field) as handle:
-        data = handle.read(MAX_CONTROL_FILE_BYTES + 1)
+        try:
+            data = handle.read(MAX_CONTROL_FILE_BYTES + 1)
+        except OSError as exc:
+            raise LedgerError(
+                f"{field} {quote_path(path)} cannot be read: {type(exc).__name__}: {exc}"
+            ) from exc
     if len(data) > MAX_CONTROL_FILE_BYTES:
         raise LedgerError(f"{field} {quote_path(path)} exceeds {MAX_CONTROL_FILE_BYTES} bytes")
     return data
@@ -662,8 +672,11 @@ def changed_message(name: str, expected: str, actual: str, path: str) -> str:
     return (
         f"control task {_show(name)} changed: the ledger recorded sha256 {expected} but "
         f"{quote_path(path)} now hashes to {actual}. A silently swapped control set would "
-        "fake retention; restore the original file, or register the new one under a new "
-        "task name."
+        "fake retention. Restore the exact original bytes to keep using this ledger. "
+        "You can add another task name once all original controls match their registered "
+        "bytes and pass validation. To replace an unusable control, start a new ledger "
+        "(--ledger NEW.json), register the controls, and record the first version with "
+        "--record and without --require-history."
     )
 
 

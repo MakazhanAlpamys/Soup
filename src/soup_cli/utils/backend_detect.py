@@ -86,35 +86,49 @@ def detect_backend(model_path: str, *, env: Optional[dict] = None) -> str:
     `model_path` must be a non-empty str; on traversal / NUL / missing dir
     the helper falls back to `transformers` silently.
     """
+    return detect_backend_with_source(model_path, env=env)[0]
+
+
+def detect_backend_with_source(
+    model_path: str, *, env: Optional[dict] = None
+) -> tuple[str, str]:
+    """Probe `model_path` and return ``(backend, source)``.
+
+    `source` is ``"env"`` when the backend came from the `SOUP_BENCH_BACKEND`
+    hint, else ``"auto"`` (MLX weights, `model_type`, or the transformers
+    fallback). Callers that refuse an explicitly chosen backend need the
+    source: an env hint is a choice, like a flag, while auto-resolution is
+    not (#1811).
+    """
     if not isinstance(model_path, str) or not model_path:
-        return "transformers"
+        return "transformers", "auto"
     if "\x00" in model_path:
-        return "transformers"
+        return "transformers", "auto"
 
     env = env if env is not None else os.environ
     hint = env.get("SOUP_BENCH_BACKEND")
     if isinstance(hint, str) and hint:
         canonical = hint.strip().lower()
         if canonical in SUPPORTED_BACKENDS:
-            return canonical
+            return canonical, "env"
 
     # Containment guard — only probe paths inside cwd. Out-of-cwd paths
     # are still benched; we just skip the local-file probe.
     if not is_under_cwd(model_path):
-        return "transformers"
+        return "transformers", "auto"
     real = os.path.realpath(model_path)
     model_dir = Path(real)
     if not model_dir.is_dir():
-        return "transformers"
+        return "transformers", "auto"
 
     if _has_mlx_weights(model_dir):
-        return "mlx"
+        return "mlx", "auto"
 
     config = _read_config_json(model_dir)
     if config:
         # MLX configs sometimes carry `mlx`-prefixed model_type.
         model_type = str(config.get("model_type") or "").lower()
         if any(kw in model_type for kw in _MLX_KEYWORDS):
-            return "mlx"
+            return "mlx", "auto"
 
-    return "transformers"
+    return "transformers", "auto"

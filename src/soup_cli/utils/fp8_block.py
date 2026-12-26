@@ -431,6 +431,33 @@ def check_source_quantization(
     return block
 
 
+#: Printed when an FP8 block base is sharded NF4 with an explicit double-quant.
+FP8_DOUBLE_QUANT_WARNING = (
+    "training.bnb_4bit_use_double_quant=true on an FP8 block-quantised base sharded as NF4: "
+    "some weight blocks exceed the reconstruction bound (0.17 x the block absmax) that they "
+    "keep with double-quant off; leave it unset for off, at about 0.37 bit per parameter more."
+)
+
+
+def resolve_fp8_double_quant(
+    requested: Optional[bool], *, fp8_block: Optional[Tuple[int, int]], quant_nf4: bool
+) -> bool:
+    """The NF4 double-quant setting a layer-streamed run uses.
+
+    ``requested`` is ``training.bnb_4bit_use_double_quant`` as written (``None`` when
+    unset). Every source but a block-scaled FP8 one, and every run that does not shard
+    NF4, keeps the shipped default: on unless ``False``. An FP8 block source sharded NF4
+    is off unless an explicit ``True`` asks for it: with it on, the nested absmax
+    quantisation exceeds the per-block reconstruction bound on some blocks
+    (``tests/test_fp8_nf4_double_quant_bound.py``;
+    ``benchmarks/double-quant-prevalence-m5-2026-10-13.md`` on DeepSeek-V3 and Kimi K2
+    weights).
+    """
+    if fp8_block is None or not quant_nf4:
+        return requested is not False
+    return requested is True
+
+
 def quantised_format_of(key: str) -> Optional[str]:
     """The quantiser a key's suffix belongs to (:data:`QUANTISED_KEY_SUFFIXES`), or None."""
     for suffix, name in QUANTISED_KEY_SUFFIXES:

@@ -37,6 +37,8 @@ _DEEPSPEED_REFUSING = {
     "csm.py",
     # #1976: names deepspeed_config only to refuse it in __init__ (one MLX process).
     "mlx_grpo.py",
+    # Native encoder rejects this keyword in __init__; it never builds an HF trainer.
+    "mlx_embedding.py",
 }
 
 
@@ -84,13 +86,21 @@ class TestGuardCoverage:
             "with LoRA it dies at the first lr_scheduler.step() (#359)."
         )
 
-    #: Modules that forward a ``deepspeed_config`` without calling the guard,
+    #: Modules that touch a ``deepspeed_config`` without calling the guard,
     #: because they build no trainer of their own. Today: ``preference.py``
     #: forwards it into five wrappers that each carry the guard, and
     #: ``dispatch.py`` (#1213) forwards it to whichever wrapper it resolves.
+    #: ``packed_lora_setup.py`` is a mixin of ``SFTTrainerWrapper`` that only
+    #: reads ``self.deepspeed_config`` to name the sharding for its start-up
+    #: check; the trainer is built, and the guard attached under
+    #: ``if self.deepspeed_config:``, in ``sft.py``.
+    #: ``stream_setup.py`` is likewise a mixin: it only reads
+    #: ``self.deepspeed_config`` to label the optimizer backend for the adapter
+    #: preflight and assigns no ``self.trainer``; the streamed trainer is built
+    #: and guarded by the wrapper that mixes it in.
     #: Named here so that the next such module has to be argued for rather than
     #: slipping through a regex that stopped matching.
-    _GUARD_EXEMPT = {"preference.py", "dispatch.py"}
+    _GUARD_EXEMPT = {"preference.py", "dispatch.py", "packed_lora_setup.py", "stream_setup.py"}
 
     def test_no_deepspeed_capable_module_quietly_loses_the_guard(self):
         """Closes the rebind evasion: ``_BUILDS_TRAINER`` requires the
@@ -459,7 +469,7 @@ def test_deepspeed_refusing_exemption_is_earned():
     from soup_cli.config.schema import SoupConfig
     from soup_cli.trainer.csm import CSMTrainerWrapper
 
-    assert _DEEPSPEED_REFUSING == {"csm.py", "mlx_grpo.py"}
+    assert _DEEPSPEED_REFUSING == {"csm.py", "mlx_grpo.py", "mlx_embedding.py"}
     config = SoupConfig(
         base="sesame/csm-1b", task="tts", modality="audio_out",
         data={"train": "speech.jsonl", "format": "audio"},

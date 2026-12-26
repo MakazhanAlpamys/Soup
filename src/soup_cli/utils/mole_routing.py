@@ -462,15 +462,16 @@ def load_mole_manifest(directory: str) -> MoleServeManifest:
     return _manifest_from_dict(data)
 
 
-def _model_supports_cache(model: object) -> bool:
-    """Capability probe: can this model take a per-call KV cache? (#262)
+def _supports_forward_parameters(model: object, *names: str) -> bool:
+    """Probe explicit, keyword-able forward parameters, unwrapping PEFT for inspection.
 
-    Requires BOTH ``past_key_values`` and ``use_cache`` as EXPLICIT params on
-    the forward signature — a bare ``**kwargs`` does not count (a model that
-    merely swallows the kwarg would silently ignore the cache). PEFT wrappers
+    Each requested name must be declared as a keyword-able parameter. A bare
+    ``**kwargs`` or ``**cache`` does NOT count — a model that merely swallows the
+    kwarg would silently ignore the cache and routing would feed one token per
+    step against an empty context. A positional-only parameter would raise
+    TypeError if passed by name. PEFT wrappers
     (``PeftModel.forward(*args, **kwargs)``) are probed through
-    ``get_base_model()`` so real HF causal LMs get the cached path. Never
-    raises.
+    ``get_base_model()`` so real HF causal LMs get the cached path. Never raises.
     """
     import inspect
 
@@ -488,7 +489,52 @@ def _model_supports_cache(model: object) -> bool:
         params = inspect.signature(forward).parameters
     except (TypeError, ValueError):
         return False
-    return "past_key_values" in params and "use_cache" in params
+    # Only a declared parameter that accepts a keyword can be passed by name.
+    # ``**cache`` would silently swallow the kwarg without using it (#3519).
+    keyword_names = {
+        name
+        for name, param in params.items()
+        if param.kind
+        in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
+    }
+    return all(name in keyword_names for name in names)
+
+
+def _kv_cache_parameter(model: object) -> Optional[str]:
+    """The explicit name of the model's per-call KV cache parameter.
+
+    Newer Transformers forwards declare and return ``cache``: 5.24.1 already
+    uses that spelling, while ``past_key_values`` is accepted through a
+    deprecation decorator that names 5.40.0. A bare ``**kwargs`` or ``**cache``
+    never counts (#3519).
+    """
+    for name in ("past_key_values", "cache"):
+        if _supports_forward_parameters(model, name):
+            return name
+    return None
+
+
+def _model_supports_cache(model: object) -> bool:
+    """Capability probe: can this model take a per-call KV cache? (#262, #3519)
+
+    Requires BOTH an explicit, keyword-able cache parameter (``past_key_values``
+    or ``cache``) and ``use_cache`` on the forward signature — a bare ``**kwargs``
+    does not count (a model that merely swallows the kwarg would silently ignore
+    the cache). PEFT wrappers are probed through ``get_base_model()``. Never
+    raises.
+    """
+    return _kv_cache_parameter(model) is not None and _supports_forward_parameters(
+        model, "use_cache"
+    )
+
+
+def _output_cache(output: object, name: str):
+    """Read the cache the model returned, under either spelling (#3519)."""
+    cache = getattr(output, name, None)
+    if cache is None:
+        other = "cache" if name == "past_key_values" else "past_key_values"
+        cache = getattr(output, other, None)
+    return cache
 
 
 @dataclass
@@ -500,12 +546,14 @@ class _MoleKvState:
     top-k masking simply falls behind; when it becomes active again it is fed
     the missed tokens in one catch-up forward (caches stay in lockstep with
     the sequence without paying for inactive adapters every step).
-    ``enabled`` flips off when the model ignores ``use_cache`` (no
-    ``past_key_values`` on the output) — the call degrades to the legacy
-    full-re-forward path.
+    ``enabled`` flips off when the model ignores ``use_cache`` (no cache on
+    the output) — the call degrades to the legacy full-re-forward path.
+    ``cache_name`` is the forward/output spelling this model declares
+    (``past_key_values`` or ``cache``, #3519).
     """
 
     enabled: bool = True
+    cache_name: Optional[str] = None
     base_cache: Any = None
     base_len: int = 0
     caches: dict = field(default_factory=dict)
@@ -589,23 +637,26 @@ class LoadedMole:
         Feeds each forward only the tokens its cache has not seen yet
         (``input_ids[:, cached_len:]``) with the FULL attention mask, so the
         base/router and every active adapter pay one-token cost per step
-        instead of re-processing the whole sequence. Falls back to the legacy
-        path (and disables the state) when the model ignores ``use_cache``.
+        instead of re-processing the whole sequence. The cache is passed and
+        read under whichever spelling the model declares (``past_key_values``
+        or ``cache``, #3519). Falls back to the legacy path (and disables the
+        state) when the model ignores ``use_cache``.
         """
         import torch
 
         model = self.model
+        cache_name = state.cache_name or "past_key_values"
         seq_len = int(input_ids.shape[1])
         base_delta = input_ids[:, state.base_len:]
         with torch.no_grad(), model.disable_adapter():
             base_out = model(
                 input_ids=base_delta,
                 attention_mask=attention_mask,
-                past_key_values=state.base_cache,
                 use_cache=True,
                 output_hidden_states=True,
+                **{cache_name: state.base_cache},
             )
-        new_base_cache = getattr(base_out, "past_key_values", None)
+        new_base_cache = _output_cache(base_out, cache_name)
         if new_base_cache is None:
             state.enabled = False
             return self._blended_last_logits(input_ids, attention_mask)
@@ -628,10 +679,10 @@ class LoadedMole:
                 out_i = model(
                     input_ids=delta_i,
                     attention_mask=attention_mask,
-                    past_key_values=state.caches.get(i),
                     use_cache=True,
+                    **{cache_name: state.caches.get(i)},
                 )
-            cache_i = getattr(out_i, "past_key_values", None)
+            cache_i = _output_cache(out_i, cache_name)
             if cache_i is None:
                 state.enabled = False
                 model.set_adapter(self.adapter_names[0])
@@ -680,7 +731,11 @@ class LoadedMole:
             temperature, bool
         ) and float(temperature) > 0.0
         with self._lock:
-            state = _MoleKvState() if _model_supports_cache(self.model) else None
+            state = (
+                _MoleKvState(cache_name=_kv_cache_parameter(self.model))
+                if _model_supports_cache(self.model)
+                else None
+            )
             for _ in range(int(max_new_tokens)):
                 if state is not None and state.enabled:
                     logits = self._blended_last_logits_cached(seq, attn, state)

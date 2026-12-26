@@ -3,6 +3,7 @@
 import json
 from pathlib import Path
 
+import pytest
 from typer.testing import CliRunner
 
 from soup_cli.cli import app
@@ -268,3 +269,133 @@ class TestAdapterDiscovery:
         config = _read_adapter_config(adapter_path)
         assert config["base_model_name_or_path"] == "test-model"
         assert config["r"] == 32
+
+
+# #2003: scoring bundles must stop before the first LM-consumer operation.
+@pytest.mark.parametrize("artifact_kind", ["root", "payload", "recorded-base"])
+@pytest.mark.parametrize(
+    "function_name, argument, first_work_line, list_input",
+    [
+        ("info", "adapter", "adapter_path = Path(adapter).resolve()", False),
+        ("compare", "adapter1", "path1 = Path(adapter1).resolve()", False),
+        ("compare", "adapter2", "path1 = Path(adapter1).resolve()", False),
+        ("diff", "adapter_a", "from soup_cli.utils.adapter_diff import (", False),
+        ("diff", "adapter_b", "from soup_cli.utils.adapter_diff import (", False),
+        (
+            "merge",
+            "adapters",
+            "from soup_cli.utils.adapter_merge import SUPPORTED_STRATEGIES, merge_adapters",
+            True,
+        ),
+        ("blame", "adapter_dir", "from soup_cli.utils.blame import (", False),
+        (
+            "scan",
+            "adapter",
+            "from soup_cli.utils.adapter_scan import render_report_text, scan_adapter",
+            False,
+        ),
+        ("audit", "adapter", "import contextlib", False),
+        ("check_cmd", "adapter", "from soup_cli.utils.adapter_check import (", False),
+    ],
+)
+def test_reward_bundle_refused_before_work(
+    tmp_path,
+    function_name,
+    argument,
+    first_work_line,
+    list_input,
+    artifact_kind,
+):
+    from importlib import import_module
+
+    from tests.reward_guard_helpers import assert_reward_guard
+
+    root = tmp_path / "reward"
+    root.mkdir()
+    if artifact_kind == "payload":
+        (root / "reward.safetensors").write_bytes(b"broken")
+    else:
+        (root / "reward_model.json").write_text("broken")
+    if artifact_kind == "recorded-base":
+        import json
+
+        adapter = tmp_path / "lm-adapter"
+        adapter.mkdir()
+        (adapter / "adapter_config.json").write_text(
+            json.dumps({"base_model_name_or_path": str(root)})
+        )
+        root = adapter
+    function = getattr(import_module("soup_cli.commands.adapters"), function_name)
+    value = [str(root)] if list_input else str(root)
+    kwargs = {}
+    kwargs[argument] = value
+    assert_reward_guard(function, kwargs, first_work_line)
+
+
+@pytest.mark.parametrize("marker", ["reward_model.json", "manifest.json"])
+def test_reward_subtrees_are_not_listed(tmp_path, marker):
+    from soup_cli.commands.adapters import _find_adapters
+
+    reward = tmp_path / "reward"
+    _create_adapter(reward / "bundles" / "old-adapter")
+    (reward / marker).write_text('{"artifact_type": "mlx_reward_model"}', encoding="utf-8")
+    ordinary = _create_adapter(tmp_path / "ordinary")
+    assert _find_adapters(tmp_path) == [ordinary]
+
+
+def test_list_keeps_real_adapter_beside_unrelated_reward_tensor(tmp_path):
+    transformers = pytest.importorskip("transformers")
+    peft = pytest.importorskip("peft")
+    import torch
+    from safetensors.torch import save_file
+
+    from tests.conftest import strip_ansi
+
+    base = transformers.LlamaForCausalLM(transformers.LlamaConfig(
+        vocab_size=16, hidden_size=8, intermediate_size=16, num_hidden_layers=1,
+        num_attention_heads=2, num_key_value_heads=2,
+    ))
+    adapter = peft.get_peft_model(base, peft.LoraConfig(r=2, target_modules=["q_proj"]))
+    adapter.save_pretrained(tmp_path / "real-lora", save_embedding_layers=False)
+    save_file({"unrelated": torch.zeros(1)}, tmp_path / "reward.safetensors")
+
+    result = runner.invoke(app, ["adapters", "list", str(tmp_path)])
+    assert result.exit_code == 0, result.output
+    output = strip_ansi(result.output)
+    assert "real-lora" in output
+    assert "Found 1 adapter(s)." in output
+
+
+@pytest.mark.parametrize("pointer", ["malformed", '{"artifact_type": "other"}'])
+def test_list_keeps_walking_past_unrelated_pointer(tmp_path, pointer):
+    from soup_cli.commands.adapters import _find_adapters
+
+    _create_adapter(tmp_path / "nested" / "ordinary")
+    (tmp_path / "reward_model.json").write_text(pointer, encoding="utf-8")
+    assert _find_adapters(tmp_path) == [tmp_path / "nested" / "ordinary"]
+
+
+def test_list_keeps_adapter_whose_recorded_base_is_a_reward_bundle(tmp_path):
+    from soup_cli.commands.adapters import _find_adapters
+
+    reward = tmp_path / "reward"
+    reward.mkdir()
+    (reward / "reward_model.json").write_text(
+        '{"artifact_type": "mlx_reward_model"}', encoding="utf-8",
+    )
+    adapter = _create_adapter(tmp_path / "ordinary", base_model=str(reward))
+    assert _find_adapters(tmp_path) == [adapter]
+
+
+def test_reward_arithmetic_refused_before_expression(tmp_path, monkeypatch):
+    from soup_cli.commands.adapters import arithmetic
+    from tests.reward_guard_helpers import assert_reward_guard
+
+    monkeypatch.chdir(tmp_path)
+    root = tmp_path / 'reward'
+    root.mkdir()
+    (root / 'reward_model.json').write_text('corrupt')
+    assert_reward_guard(
+        arithmetic, {'expression': 'a', 'adapter': [f'a={root}']},
+        'terms = parse_expression(expression, set(mapping))',
+    )

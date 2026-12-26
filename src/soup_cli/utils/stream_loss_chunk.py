@@ -9,9 +9,10 @@ that shape at the backward peak. With a 128 256-token vocabulary that is
 Here the head and the loss run ``chunk`` positions at a time. Each chunk runs
 the head, takes the cross-entropy sum, takes the gradient on its own slice of
 the hidden states and drops its logits; the slices fill one ``[batch, seq,
-hidden]`` tensor that the backward pass hands on. No graph over the logits
-outlives its chunk, so the logits term is ``vocab x chunk x batch`` and no
-longer depends on the sequence length.
+hidden]`` tensor that the backward pass hands on. An FP16 projection is
+recomputed in backward so AMP scales the gradient before it rounds to FP16.
+No graph over the logits outlives its chunk, so the logits term is
+``vocab x chunk x batch`` and no longer depends on the sequence length.
 
 The per-token terms are the ones ``ForCausalLMLoss`` computes. What differs is
 the order of the final sum and the shape of each matmul, so the loss and the
@@ -24,6 +25,15 @@ from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
 IGNORE_INDEX = -100
+
+#: Positions the pre-flight charges for the logits of a Cut Cross-Entropy step. The kernel
+#: never builds the logits; one chunk's worth keeps the forecast conservative.
+CCE_CHARGE_CHUNK = 256
+
+#: The two losses the hook can run: ``chunked`` (``training.stream_loss_chunk``) and ``cce``
+#: (``training.use_cut_ce`` under ``stream_layers``).
+IMPL_CHUNKED = "chunked"
+IMPL_CCE = "cce"
 
 
 @dataclass(frozen=True)
@@ -50,13 +60,25 @@ def shift_for_next_token(labels: Any, ignore_index: int = IGNORE_INDEX) -> Any:
     return functional.pad(labels, (0, 1), value=ignore_index)[..., 1:]
 
 
-def _chunk_terms(head: Callable[[Any], Any], piece: Any, target: Any, ignore_index: int):
+def _chunk_cross_entropy(logits: Any, target: Any, ignore_index: int):
+    from torch.nn import functional
+
+    # ForCausalLMLoss upcasts the logits before cross-entropy.
+    wide = logits.float()
+    return functional.cross_entropy(
+        wide.view(-1, wide.shape[-1]),
+        target.reshape(-1),
+        ignore_index=ignore_index,
+        reduction="sum",
+    )
+
+
+def _chunk_terms(logits: Any, target: Any, ignore_index: int):
     """One chunk: the cross-entropy sum, and what the metrics need, the latter
     without gradients."""
     import torch
     from torch.nn import functional
 
-    logits = head(piece)
     with torch.no_grad():
         # In the head's own dtype, as TRL's `entropy_from_logits` reads them.
         log_probs = functional.log_softmax(logits, dim=-1)
@@ -68,59 +90,68 @@ def _chunk_terms(head: Callable[[Any], Any], piece: Any, target: Any, ignore_ind
         token_loss = (-at_label).float() * labelled
         # Gone before the fp32 copy below is made, so the two do not add up.
         del log_probs
-    # `ForCausalLMLoss` upcasts before the loss; so does each chunk.
-    wide = logits.float()
-    total = functional.cross_entropy(
-        wide.view(-1, wide.shape[-1]),
-        target.reshape(-1),
-        ignore_index=ignore_index,
-        reduction="sum",
-    )
-    return total, entropy, token_loss, correct
+    return _chunk_cross_entropy(logits, target, ignore_index), entropy, token_loss, correct
 
 
 def _chunked_function():
     import torch
 
     class _ChunkedHeadLoss(torch.autograd.Function):
-        """The loss, with the gradient on the hidden states taken in ``forward``."""
+        """Take hidden-state gradients in forward except for FP16 projections."""
 
         @staticmethod
         def forward(ctx, hidden, head, target, chunk, denominator, ignore_index, with_grad):
-            grad = torch.zeros_like(hidden) if with_grad else None
+            grad = None
+            deferred_starts = []
             total = torch.zeros((), dtype=torch.float32, device=hidden.device)
             entropies, losses = [], []
             correct = torch.zeros((), dtype=torch.long, device=hidden.device)
             for start in range(0, hidden.shape[1], chunk):
                 stop = start + chunk
-                piece = hidden[:, start:stop].detach()
+                piece = hidden[:, start:stop].detach().requires_grad_(with_grad)
                 labels = target[:, start:stop]
-                if with_grad:
-                    piece.requires_grad_(True)
-                    with torch.enable_grad():
-                        part, entropy, token_loss, hits = _chunk_terms(
-                            head, piece, labels, ignore_index
-                        )
-                        # Scaled BEFORE the gradient is taken, so each token's
-                        # gradient is rounded to the head's dtype at the scale
-                        # the unchunked step rounds it at. Scaling the summed
-                        # gradient afterwards moved bf16 gradients by up to
-                        # 9e-3 of the largest one.
+                with torch.set_grad_enabled(with_grad):
+                    logits = head(piece)
+                    defer_gradient = with_grad and logits.dtype == torch.float16
+                    if defer_gradient:
+                        deferred_starts.append(start)
+                        logits = logits.detach()
+                    part, entropy, token_loss, hits = _chunk_terms(logits, labels, ignore_index)
+                    if with_grad and not defer_gradient:
+                        # Divide before the VJP to match the unchunked loss's per-token rounding.
                         (piece_grad,) = torch.autograd.grad(part / denominator, piece)
-                    grad[:, start:stop] = piece_grad
-                else:
-                    part, entropy, token_loss, hits = _chunk_terms(
-                        head, piece, labels, ignore_index
-                    )
+                        if grad is None:
+                            grad = torch.zeros_like(hidden)
+                        grad[:, start:stop] = piece_grad
+                del logits
                 total = total + part.detach()
+                del part
                 entropies.append(entropy)
                 losses.append(token_loss)
                 correct = correct + hits
-            token_entropy = torch.cat(entropies, dim=1)
-            token_loss = torch.cat(losses, dim=1)
+            if entropies:
+                token_entropy = torch.cat(entropies, dim=1)
+                token_loss = torch.cat(losses, dim=1)
+            else:
+                token_entropy = hidden.new_empty(target.shape)
+                token_loss = total.new_empty(target.shape)
             ctx.with_grad = with_grad
-            if with_grad:
-                ctx.save_for_backward(grad)
+            ctx.deferred_starts = deferred_starts
+            if deferred_starts:
+                ctx.head = head
+                ctx.chunk = chunk
+                ctx.ignore_index = ignore_index
+                ctx.device_type = hidden.device.type
+                ctx.autocast_kwargs = {
+                    "enabled": torch.is_autocast_enabled(ctx.device_type),
+                    "dtype": torch.get_autocast_dtype(ctx.device_type),
+                    "cache_enabled": torch.is_autocast_cache_enabled(),
+                }
+                tensor_denominator = denominator if torch.is_tensor(denominator) else None
+                ctx.scalar_denominator = denominator if tensor_denominator is None else None
+                ctx.save_for_backward(grad, hidden, target, tensor_denominator)
+            elif with_grad:
+                ctx.save_for_backward(grad if grad is not None else torch.zeros_like(hidden))
             ctx.mark_non_differentiable(token_entropy, token_loss, correct)
             return total / denominator, token_entropy, token_loss, correct
 
@@ -128,8 +159,26 @@ def _chunked_function():
         def backward(ctx, grad_loss, _grad_entropy, _grad_token_loss, _grad_correct):
             if not ctx.with_grad:  # pragma: no cover — nothing asked for a gradient
                 return (None,) * 7
-            (grad,) = ctx.saved_tensors
-            return (grad * grad_loss, None, None, None, None, None, None)
+            if not ctx.deferred_starts:
+                (grad,) = ctx.saved_tensors
+                return (grad * grad_loss, None, None, None, None, None, None)
+
+            eager_grad, hidden, target, denominator = ctx.saved_tensors
+            if denominator is None:
+                denominator = ctx.scalar_denominator
+            grad = torch.zeros_like(hidden) if eager_grad is None else eager_grad * grad_loss
+            # Backward normally runs outside the forward's autocast region.
+            with torch.enable_grad(), torch.autocast(ctx.device_type, **ctx.autocast_kwargs):
+                for start in ctx.deferred_starts:
+                    stop = start + ctx.chunk
+                    piece = hidden[:, start:stop].detach().requires_grad_(True)
+                    logits = ctx.head(piece)
+                    part = _chunk_cross_entropy(logits, target[:, start:stop], ctx.ignore_index)
+                    # Seed the VJP before the derivative crosses into FP16.
+                    (piece_grad,) = torch.autograd.grad(part / denominator, piece, grad_loss)
+                    grad[:, start:stop] = piece_grad
+                    del logits, part
+            return grad, None, None, None, None, None, None
 
     return _ChunkedHeadLoss
 
@@ -182,6 +231,76 @@ def chunked_causal_lm_loss(
     return loss, step
 
 
+def head_weight(head: Any) -> Any:
+    """The output projection's weight, also when the head is a streamed large layer.
+
+    A streamed ``lm_head`` (``StreamedLargeLayer``) holds no parameter of its own; its weight
+    is a view of the shared device slot, which ``pool.wait(key)`` returns once the copy
+    landed.
+    """
+    pool, key = getattr(head, "pool", None), getattr(head, "key", None)
+    if pool is not None and key is not None:
+        return pool.wait(key)
+    return head.weight
+
+
+def head_bias(head: Any) -> Any:
+    """The output projection's bias, or None: under a streamed wrapper and a PEFT layer too."""
+    inner = getattr(head, "inner", head)
+    return getattr(getattr(inner, "base_layer", inner), "bias", None)
+
+
+def cce_causal_lm_loss(
+    hidden: Any,
+    head: Any,
+    labels: Any,
+    num_items_in_batch: Any = None,
+    *,
+    shift_labels: Any = None,
+) -> Any:
+    """Causal-LM loss through Apple's Cut Cross-Entropy kernel (``cut_cross_entropy``).
+
+    The same shift, ``-100`` ignore and normalisation as :func:`chunked_causal_lm_loss`; the
+    logits are never materialised. The kernel's default gradient filtering is kept, so the
+    gradient is the kernel's, not equal to the full-logits one to the last bit.
+    """
+    import torch
+    from cut_cross_entropy import linear_cross_entropy
+
+    weight = head_weight(head)
+    target = shift_labels if shift_labels is not None else shift_for_next_token(labels)
+    target = target.to(hidden.device)
+    with torch.autocast(device_type=hidden.device.type, enabled=False):
+        total = linear_cross_entropy(
+            hidden.to(weight.dtype),
+            weight,
+            target,
+            ignore_index=IGNORE_INDEX,
+            reduction="sum",
+        ).float()
+    if num_items_in_batch is None:
+        denominator = (target != IGNORE_INDEX).sum()
+    else:
+        denominator = num_items_in_batch
+    if torch.is_tensor(denominator):
+        denominator = denominator.to(total.device)
+    return total / denominator
+
+
+def stream_loss_impl(tcfg: Any) -> Optional[str]:
+    """Which loss a streamed config selects for the hook, or None for the model's own.
+
+    The schema refuses setting both fields, so at most one applies.
+    """
+    if tcfg is None or not getattr(tcfg, "stream_layers", False):
+        return None
+    if getattr(tcfg, "stream_loss_chunk", None) is not None:
+        return IMPL_CHUNKED
+    if getattr(tcfg, "use_cut_ce", False):
+        return IMPL_CCE
+    return None
+
+
 class ChunkedHeadLoss:
     """A causal LM whose labelled forward runs its head and loss in chunks.
 
@@ -193,33 +312,66 @@ class ChunkedHeadLoss:
     labels (generation, ``predict``) is untouched.
     """
 
-    def __init__(self, causal_lm: Any, chunk: int) -> None:
-        if isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1:
+    def __init__(
+        self, causal_lm: Any, chunk: Optional[int], impl: str = IMPL_CHUNKED
+    ) -> None:
+        if impl not in (IMPL_CHUNKED, IMPL_CCE):
+            raise ValueError(f"impl must be {IMPL_CHUNKED!r} or {IMPL_CCE!r}, got {impl!r}")
+        if impl == IMPL_CHUNKED and (
+            isinstance(chunk, bool) or not isinstance(chunk, int) or chunk < 1
+        ):
             raise ValueError(f"chunk must be a positive integer, got {chunk!r}")
+        field = "training.stream_loss_chunk" if impl == IMPL_CHUNKED else "training.use_cut_ce"
         head = causal_lm.get_output_embeddings()
         if head is None:
             raise ValueError(
-                "training.stream_loss_chunk needs a model with an output head "
+                f"{field} needs a model with an output head "
                 f"(get_output_embeddings); {type(causal_lm).__name__} has none."
             )
         cap = getattr(getattr(causal_lm, "config", None), "final_logit_softcapping", None)
         if cap is not None:
             # Known before the first step; `_chunked_forward` checks any model.
             raise ValueError(
-                "training.stream_loss_chunk cannot be used with "
+                f"{field} cannot be used with "
                 f"{type(causal_lm).__name__}: it soft-caps its logits after the "
                 f"output head (final_logit_softcapping={cap}), so the loss cannot be "
-                "rebuilt chunk by chunk from the head alone. Remove "
-                "training.stream_loss_chunk."
+                f"rebuilt chunk by chunk from the head alone. Remove {field}."
             )
         trainable = [name for name, param in head.named_parameters() if param.requires_grad]
-        if trainable:
+        if impl == IMPL_CCE:
+            # The kernel reads the head's base ``weight`` and nothing else (for a streamed
+            # head, the view in the shared slot), so any other trainable parameter on the
+            # head module, an adapter above all, would get no gradient. A plain trainable
+            # ``weight`` (a resident head fine-tuned in full) is what the kernel trains.
+            streamed = getattr(head, "pool", None) is not None
+            adapter = [
+                name
+                for name, param in head.named_parameters()
+                if param.requires_grad and (streamed or name != "weight")
+            ]
+            if adapter:
+                raise ValueError(
+                    "training.use_cut_ce cannot train an adapter on the output head: the "
+                    "kernel reads only the head's base weight, so these parameters would "
+                    f"get no gradient: {', '.join(sorted(adapter))}. Remove the head from "
+                    "the LoRA targets or set use_cut_ce=false."
+                )
+            if head_bias(head) is not None:
+                # A frozen one passes the check above and would leave the loss silently wrong.
+                raise ValueError(
+                    "training.use_cut_ce cannot be used with "
+                    f"{type(causal_lm).__name__}: its output head has a bias, and the streamed "
+                    "kernel call reads only the head's weight. Set use_cut_ce=false."
+                )
+        if trainable and impl == IMPL_CHUNKED:
             raise ValueError(
                 "training.stream_loss_chunk takes the gradient on the hidden states "
                 "only, so the output head must be frozen; trainable: "
                 f"{', '.join(sorted(trainable))}."
             )
         self.chunk = chunk
+        self.impl = impl
+        self._field = field
         self.last_step: Optional[ChunkedStep] = None
         self._causal_lm = causal_lm
         self._head = head
@@ -268,12 +420,24 @@ class ChunkedHeadLoss:
         held, self._held = self._held, None
         if held is None or getattr(outputs, "logits", None) is not held[1]:
             raise ValueError(
-                "training.stream_loss_chunk cannot be used with "
+                f"{self._field} cannot be used with "
                 f"{type(self._causal_lm).__name__}: its forward does not hand the "
                 "output head's result back unchanged (for example a final logit "
-                "soft-cap), so the loss cannot be rebuilt chunk by chunk. Remove "
-                "training.stream_loss_chunk."
+                f"soft-cap), so the loss cannot be rebuilt chunk by chunk. Remove "
+                f"{self._field}."
             )
+        rest = {key: value for key, value in outputs.items() if key not in ("loss", "logits")}
+        if self.impl == IMPL_CCE:
+            # The kernel returns the loss and nothing else: no entropy or accuracy columns.
+            self.last_step = None
+            loss = cce_causal_lm_loss(
+                held[0],
+                self._head,
+                labels,
+                kwargs.get("num_items_in_batch"),
+                shift_labels=kwargs.get("shift_labels"),
+            )
+            return type(outputs)(loss=loss, **rest)
         loss, self.last_step = chunked_causal_lm_loss(
             held[0],
             self._head_forward,
@@ -282,7 +446,6 @@ class ChunkedHeadLoss:
             num_items_in_batch=kwargs.get("num_items_in_batch"),
             shift_labels=kwargs.get("shift_labels"),
         )
-        rest = {key: value for key, value in outputs.items() if key not in ("loss", "logits")}
         return type(outputs)(loss=loss, **rest)
 
 

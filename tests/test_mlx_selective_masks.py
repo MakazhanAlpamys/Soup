@@ -180,14 +180,23 @@ def test_selective_nontext_is_reported_and_refused_before_model_loading(modality
     from soup_cli.config.schema import SoupConfig
     from soup_cli.trainer.mlx_sft import MLXSFTTrainerWrapper
 
-    cfg = SoupConfig(
-        base="local-base", backend="mlx", modality=modality,
-        data={"train": "unused.jsonl", mode: True,
-              "train_on_responses_only": mode == "mask_history"},
-        training={"quantization": "none"},
-    )
-    gaps = {entry.field: entry.status for entry in check_config(cfg)}
-    assert gaps[f"data.{mode}"] == REJECTED
+    if modality == "vision":
+        cfg = SoupConfig(
+            base="local-base", backend="mlx", modality="text",
+            data={"train": "unused.jsonl", mode: True,
+                  "train_on_responses_only": mode == "mask_history"},
+            training={"quantization": "none"},
+        ).model_copy(update={"modality": "vision"})
+    else:
+        cfg = SoupConfig(
+            base="local-base", backend="mlx", modality=modality,
+            data={"train": "unused.jsonl", mode: True,
+                  "train_on_responses_only": mode == "mask_history"},
+            training={"quantization": "none"},
+        )
+    if modality == "audio":
+        gaps = {entry.field: entry.status for entry in check_config(cfg)}
+        assert gaps[f"data.{mode}"] == REJECTED
     with pytest.raises(ValueError, match="selective.*text SFT only"):
         MLXSFTTrainerWrapper(cfg)._check_unsupported()
     cfg.modality = "text"
@@ -410,13 +419,19 @@ def test_verified_message_tools_affect_actual_tokens_and_targets(through_dataset
 @pytest.mark.parametrize('modality', ['vision', 'audio'])
 @pytest.mark.parametrize('field', ['use_flash_attn', 'use_liger', 'moe_lora'])
 def test_nontext_doctor_omits_settings_refused_by_schema(modality, field):
-    from soup_cli.config.backend_support import check_config, unsupported_for
+    from soup_cli.config.backend_support import REGISTRY, check_config, unsupported_for
     from soup_cli.config.schema import SoupConfig
 
     kwargs = dict(base='local-base', backend='mlx', modality=modality,
                   data={'train': 'unused.jsonl'})
     with pytest.raises(ValueError, match=field):
         SoupConfig(**kwargs, training={field: True})
+    if modality == 'vision':
+        # #1982: MLX vision SFT is refused at config load, so it has no doctor table.
+        with pytest.raises(ValueError, match="modality='vision'"):
+            SoupConfig(**kwargs, training={field: False})
+        assert ('sft', 'mlx', 'vision') not in REGISTRY
+        return
     control = SoupConfig(**kwargs, training={field: False})
     assert f'training.{field}' not in {entry.field for entry in check_config(control)}
     assert f'training.{field}' not in {

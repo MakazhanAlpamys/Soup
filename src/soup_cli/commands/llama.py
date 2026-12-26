@@ -17,6 +17,7 @@ from rich.markup import escape
 from rich.table import Table
 
 from soup_cli.utils.llama_proxy import (
+    LLAMA_ENV_ALLOWLIST,
     build_argv,
     known_subcommands,
     resolve,
@@ -44,35 +45,6 @@ def _root(ctx: typer.Context) -> None:
         console.print(table)
 
 
-# Env vars that the llama.cpp binaries legitimately consume. We deliberately
-# DROP everything else (HF_TOKEN / OPENAI_API_KEY / ANTHROPIC_API_KEY / etc)
-# so the wrapped binary can't exfiltrate Soup-issued credentials.
-_LLAMA_ENV_ALLOWLIST = frozenset(
-    {
-        "PATH",
-        "HOME",
-        "USER",
-        "USERPROFILE",
-        "TMP",
-        "TEMP",
-        "LANG",
-        "LC_ALL",
-        "LC_CTYPE",
-        "TERM",
-        "COLORTERM",
-        # Windows needs these to start a program, and to find the ones it starts.
-        "SYSTEMROOT",
-        "PATHEXT",
-        "NoDefaultCurrentDirectoryInExePath",
-        # llama.cpp-recognised toggles.
-        "LLAMA_CPP_HOME",
-        "GGML_CUDA",
-        "GGML_METAL",
-        "OMP_NUM_THREADS",
-    }
-)
-
-
 def _filtered_env() -> dict:
     """Return a minimal env for the child binary.
 
@@ -80,7 +52,7 @@ def _filtered_env() -> dict:
     """
     from soup_cli.utils.tool_paths import filtered_environment
 
-    return filtered_environment(_LLAMA_ENV_ALLOWLIST, os.environ)
+    return filtered_environment(LLAMA_ENV_ALLOWLIST, os.environ)
 
 
 def _run(subcommand: str, raw_args: list[str]) -> None:

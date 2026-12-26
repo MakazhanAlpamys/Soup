@@ -1,7 +1,8 @@
-"""Dataset info registry — local name → path + format mapping.
+"""Dataset info registry - local name -> path + format mapping.
 
-Stores registry at ~/.soup/datasets.json so datasets can be referenced
-by name in soup.yaml instead of by path.
+Stores local dataset entries at ~/.soup/datasets.json (listed by
+``soup data registry``); ``data.train`` in ``soup.yaml`` takes a file path,
+remote URI, or Hub dataset name rather than a registry name.
 """
 
 from __future__ import annotations

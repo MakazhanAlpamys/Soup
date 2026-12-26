@@ -139,3 +139,79 @@ def test_percentile_sorted():
     assert _percentile(vals, 50) == 60  # index 5
     assert _percentile(vals, 0) == 10   # index 0
     assert _percentile(vals, 100) == 100  # last element
+
+
+def test_mixed_json_scalars_after_flat_row_are_not_duplicates():
+    """#3516: flat row 0 must not route later int/bool/float rows onto untyped tuples."""
+    flat_row = {"text": "This is a separate reference row.", "label": "reference"}
+    typed_rows = [
+        {"text": "These rows differ by JSON type.", "label": 1},
+        {"text": "These rows differ by JSON type.", "label": True},
+        {"text": "These rows differ by JSON type.", "label": 1.0},
+    ]
+    flat_first = [flat_row, *typed_rows]
+    typed_first = [*typed_rows, flat_row]
+
+    for ordering in (flat_first, typed_first):
+        stats = validate_and_stats(ordering, expected_format="plaintext")
+        assert stats["total"] == 4
+        assert stats["valid_rows"] == 4
+        assert stats["duplicates"] == 0
+        assert not any("duplicate" in issue.lower() for issue in stats["issues"])
+
+    # Exact copy of an integer row or flat row counts once in both orderings.
+    for extra in ({"text": "These rows differ by JSON type.", "label": 1}, dict(flat_row)):
+        for ordering in ([*flat_first, extra], [*typed_first, extra]):
+            stats = validate_and_stats(ordering, expected_format="plaintext")
+            assert stats["duplicates"] == 1
+
+
+def test_zero_false_float_after_flat_row_and_flat_typed_non_collision():
+    """Distinct falsy scalars and flat-vs-tuple shapes must never collide."""
+    data = [
+        {"text": "flat first", "flag": None},
+        {"text": "same", "flag": 0},
+        {"text": "same", "flag": False},
+        {"text": "same", "flag": 0.0},
+    ]
+    assert validate_and_stats(data)["duplicates"] == 0
+
+    # A flat string row cannot collide with a typed tuple shaped like _to_hashable.
+    collision_probe = [
+        {"a": "x"},
+        {"a": ("str", "x")},
+        {"a": None},
+        {"a": ("NoneType", None)},
+    ]
+    assert validate_and_stats(collision_probe)["duplicates"] == 0
+
+    # Empty dicts remain duplicates of each other.
+    assert validate_and_stats([{}, {}])["duplicates"] == 1
+
+
+def test_cli_data_validate_order_independent_for_mixed_scalars(tmp_path, monkeypatch):
+    """CLI `soup data validate` reports 0 duplicates for both flat-first and typed-first JSONL."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from tests.conftest import strip_ansi
+
+    monkeypatch.chdir(tmp_path)
+    rows = [
+        {"text": "This is a separate reference row.", "label": "reference"},
+        {"text": "These rows differ by JSON type.", "label": 1},
+        {"text": "These rows differ by JSON type.", "label": True},
+        {"text": "These rows differ by JSON type.", "label": 1.0},
+    ]
+    for name, ordered in (("flat-first.jsonl", rows), ("typed-first.jsonl", rows[1:] + rows[:1])):
+        path = tmp_path / name
+        path.write_text(
+            "".join(json.dumps(row) + "\n" for row in ordered),
+            encoding="utf-8",
+        )
+        res = CliRunner().invoke(app, ["data", "validate", str(path), "--format", "plaintext"])
+        assert res.exit_code == 0, res.output
+        plain = strip_ansi(res.output)
+        assert "duplicate" not in plain.lower()

@@ -780,19 +780,18 @@ class TestATypodSweepFailsTheCommandAndNotJustTheArm:
         )
 
     def test_an_empty_grid_does_not_crash_the_probe(self, tmp_path) -> None:
-        """The probe reads ``combinations[0]``, which an empty grid does not have.
+        """``--max-runs -1`` now exits 2 at Click option validation (#2826).
 
-        ``--max-runs -1`` empties the grid. Before the guard this raised an
-        unhandled ``IndexError`` from inside the new precheck -- a regression
-        this PR introduced, found in the #628 review. Nonsense input either
-        way, but main printed an empty table and exited 0, and an unhandled
-        traceback is a worse answer than that. Bounding ``--max-runs`` at
-        ``ge=1`` would be the better fix and is pre-existing behaviour, so it
-        is left alone here.
+        Previously ``--max-runs -1`` emptied the grid and reached the probe's
+        ``combinations[0]`` read (guarded against ``IndexError`` in #628). Since
+        #2826 bounds ``--max-runs`` at ``min=1``, ``--max-runs -1`` now fails
+        with exit 2 and the range error before loading the config or planning.
         """
         from typer.testing import CliRunner
 
         from soup_cli.cli import app
+
+        from .conftest import strip_ansi
 
         result = CliRunner().invoke(app, [
             "sweep",
@@ -801,8 +800,34 @@ class TestATypodSweepFailsTheCommandAndNotJustTheArm:
             "--max-runs", "-1",
             "--yes",
         ])
-        assert "IndexError" not in result.output, result.output
-        assert result.exit_code == 0, result.output
+        plain = " ".join(strip_ansi(result.output).split())
+        assert "IndexError" not in plain, plain
+        assert result.exit_code == 2, plain
+        assert "--max-runs" in plain, plain
+        assert "x>=1" in plain, plain
+
+    def test_empty_combinations_guard_does_not_crash_the_probe(
+        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The ``if combinations:`` guard stays covered when ``_generate_combinations`` is []."""
+        from typer.testing import CliRunner
+
+        import soup_cli.commands.sweep as sweep_mod
+        from soup_cli.cli import app
+
+        from .conftest import strip_ansi
+
+        monkeypatch.setattr(sweep_mod, "_generate_combinations", lambda *_args, **_kwargs: [])
+        result = CliRunner().invoke(app, [
+            "sweep",
+            "--config", self._config(tmp_path),
+            "--param", "training.lr=1e-5",
+            "--dry-run",
+        ])
+        plain = " ".join(strip_ansi(result.output).split())
+        assert "IndexError" not in plain, plain
+        assert result.exit_code == 0, plain
+        assert "Runs: 0" in plain, plain
 
     def test_a_valid_sweep_reaches_the_first_arm(self, tmp_path) -> None:
         """Control: a precheck that refused every sweep would pass the above.

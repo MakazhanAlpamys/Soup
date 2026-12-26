@@ -15,6 +15,23 @@ from typing import Any, Optional
 _MACOS_SYSCTL = "/usr/sbin/sysctl"
 
 
+def rng_snapshot() -> list:
+    """Copy the keys held by MLX's actual random generator."""
+    import mlx.core as mx
+
+    return [mx.array(value) for value in mx.random.state]
+
+
+def restore_rng(state: list) -> None:
+    """Restore the generator's keys without replacing its state object."""
+    import mlx.core as mx
+
+    # 0.31 exposes a list; 0.32 exposes a read-only RandomState view. Rebinding
+    # mx.random.state does NOT restore MLX's internal generator in either case.
+    for current, saved in zip(mx.random.state, state, strict=True):
+        current[:] = saved
+
+
 def detect_mlx() -> bool:
     """Return True if the ``mlx`` package is importable on this machine.
 
@@ -27,6 +44,26 @@ def detect_mlx() -> bool:
     except ImportError:
         return False
     return True
+
+
+def detect_mlx_vlm() -> bool:
+    """Return True if the optional ``mlx_vlm`` package is importable."""
+    try:
+        import mlx_vlm  # noqa: F401
+    except ImportError:
+        return False
+    return True
+
+
+def import_mlx_vlm() -> Any:
+    """Lazily import and return the ``mlx_vlm`` package (#1982)."""
+    try:
+        import mlx_vlm
+    except ImportError as exc:
+        raise ImportError(
+            'mlx-vlm is not installed. Install it with: pip install "soup-cli[mlx-vision]"'
+        ) from exc
+    return mlx_vlm
 
 
 def is_apple_silicon() -> bool:
@@ -207,6 +244,10 @@ def load_mlx_model(
     parameter is currently advisory and is not forwarded to ``mlx_lm.load``.
     ``return_config`` also returns the effective loaded model config for standalone saves.
     """
+    from soup_cli.utils.mlx_embedding import refuse_embedding_artifact
+
+    refuse_embedding_artifact(model_path)
+
     del quantization  # advisory only — MLX models are pre-quantized
     from mlx_lm import load
 

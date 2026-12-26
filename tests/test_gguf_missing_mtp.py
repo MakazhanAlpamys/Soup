@@ -204,7 +204,7 @@ def test_probe_is_time_bounded(tmp_path, monkeypatch):
 
     monkeypatch.setattr(subprocess, "run", probe)
     assert needs_no_mtp(tmp_path, tmp_path / "converter.py") is True
-    assert seen["timeout"] == 15
+    assert seen["timeout"] == 120
 
 
 @pytest.mark.parametrize("mode", ["prefixed-flag", "undecodable"])

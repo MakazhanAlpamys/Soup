@@ -21,6 +21,7 @@ same examples:
 from __future__ import annotations
 
 import random
+import sys
 from array import array
 
 import pytest
@@ -360,6 +361,22 @@ def _dataset(seed=0, documents=6, per_document=5, extra=7):
     return examples
 
 
+@pytest.fixture
+def default_recursion_limit():
+    """Python's own recursion limit (1,000) for the length of one test, then what it was.
+
+    The limit belongs to the whole process: a library that an earlier test imported can have
+    raised it (2,000 was seen), and a claim of the form "this is deeper than the limit" is only
+    true while the limit is the default.
+    """
+    saved = sys.getrecursionlimit()
+    sys.setrecursionlimit(1000)
+    try:
+        yield sys.getrecursionlimit()
+    finally:
+        sys.setrecursionlimit(saved)
+
+
 class TestSampler:
     def test_every_example_once_per_epoch(self):
         examples = _dataset()
@@ -405,14 +422,15 @@ class TestSampler:
         first.set_epoch(0)
         assert list(first) == epoch_0
 
-    def test_a_thousand_nested_beginnings_do_not_recurse(self):
+    def test_a_thousand_nested_beginnings_do_not_recurse(self, default_recursion_limit):
         """Prefix ``k`` is the first ``k`` tokens of one stream (a trace cut after
         each step, only the last answer trained): with ``min_group_tokens=1``
         every example opens a level of grouping, 1,200 levels in all, past
         Python's recursion limit of 1,000. The default threshold of 16 nests the
         same way with prefixes of ``16 * k`` tokens, 16 times the tokens for the
-        same depth. Grouping and flattening are walks over an explicit stack."""
-        import sys
+        same depth. Grouping and flattening are walks over an explicit stack. The limit
+        is pinned at 1,000 for the test: the claim is about Python's default, and a
+        library imported earlier in the same process can have raised it."""
 
         count = 1200
         assert count > sys.getrecursionlimit()
@@ -1095,3 +1113,46 @@ class TestThroughLayerStreaming:
         assert verdict.exact, verdict
         assert verdict.relative_error < 1e-4
         assert verdict.mask_control > 10 * verdict.bound
+
+
+class TestNonfiniteLogits:
+    """``max`` keeps its first argument against a NaN, so a NaN difference used
+    to vanish from the reduction and the verdict could stay exact."""
+
+    @pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+    @pytest.mark.parametrize("where", ["packed", "ordinary", "alone"])
+    def test_a_nonfinite_logit_is_never_exact(self, bad, where):
+        from soup_cli.utils.prefix_tree import verify_prefix_tree_model
+
+        model = _tiny_model("llama")
+        real = model.forward
+        calls = {"packed": 0}
+
+        def forward(input_ids=None, attention_mask=None, **kwargs):
+            out = real(input_ids=input_ids, attention_mask=attention_mask, **kwargs)
+            packed = attention_mask is not None and attention_mask.dim() == 4
+            if packed:
+                calls["packed"] += 1
+            if where == "packed":
+                hit = packed and calls["packed"] == 1
+            elif where == "ordinary":
+                hit = not packed and input_ids.shape[0] > 1
+            else:
+                hit = not packed and input_ids.shape[0] == 1 and attention_mask is None
+            if hit:
+                logits = out.logits.clone()
+                last = -1 if attention_mask is None or packed else int(attention_mask[0].sum()) - 1
+                logits[0, last] = bad
+                out.logits = logits
+            return out
+
+        model.forward = forward
+        verdict = verify_prefix_tree_model(model, pad_token_id=0)
+        assert not verdict.exact
+        assert "not finite" in verdict.reason
+        names = {
+            "packed": "prefix-tree row",
+            "ordinary": "in the ordinary batch",
+            "alone": "run alone",
+        }
+        assert names[where] in verdict.reason

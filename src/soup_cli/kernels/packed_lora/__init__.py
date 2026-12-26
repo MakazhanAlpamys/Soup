@@ -4,15 +4,16 @@
 # (BAITC-Hacks/hack-e79529fc-luck@b3f1225f); the int8 gate/up packs follow ideas seen in the
 # solutions of teams Null Pointers, 21, DarkDaur and OrbiTeam. Modified for Soup: see the
 # header of each module.
-"""``training.packed_lora``: Triton kernels for the Qwen2 QLoRA SFT step.
+"""``training.packed_lora``: Triton kernels for the Qwen2 and Qwen3 QLoRA SFT step.
 
-Scope: Qwen2 QLoRA SFT. Qwen3 is ported and tested at layer level; its gate is closed (see
-``support.OPEN_ARCHITECTURES``).
+Scope: Qwen2 and dense Qwen3 QLoRA SFT (``support.OPEN_ARCHITECTURES``); the whole-run records
+against plain Soup are in ``benchmarks/packed-lora-wired-2026-11-08.md`` (Qwen2.5) and
+``benchmarks/packed-lora-qwen3-2026-12-01.md`` (Qwen3).
 
 The pure half (no torch, no Triton; safe to import from the config and the CLI preflight)::
 
-    config.py   the settings of one run (a future ``training.packed_lora``) and which runs the
-                kernels cannot take; nothing in ``config/schema.py`` refers to it yet
+    config.py   the settings of one run (the type of ``training.packed_lora``) and which runs
+                the kernels cannot take
     layout.py   byte sizes shared by the planner, the stash and the int8 kernels
     policy.py   the settings -> a frozen per-run policy, rounding and int8 state
     budget.py   the GPU memory planner
@@ -20,7 +21,7 @@ The pure half (no torch, no Triton; safe to import from the config and the CLI p
 
 The GPU half (torch, bitsandbytes and Triton, imported on first use)::
 
-    model.py    ``prepare`` (a peft Qwen2 model -> packed layers) and the packed ``forward``
+    model.py    ``prepare`` (a peft Qwen2 / Qwen3 model -> packed layers) and the packed ``forward``
     layers.py   the decoder layer and the head as autograd functions
     offload.py  saved activations: on the GPU, or in pinned host memory
     hostembed.py the embedding and lm_head tables parked in pinned host memory

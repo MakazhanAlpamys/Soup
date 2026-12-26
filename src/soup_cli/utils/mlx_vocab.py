@@ -8,6 +8,8 @@ serialization/loading helpers that preserve frozen base weights under MLX autogr
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -297,8 +299,7 @@ def save_expanded_vocab_artifact(
     2. Writes ``added_tokens_info.json`` with vocabulary metadata (separating
        special and regular tokens for faithful reload).
     3. Saves tokenizer assets via ``save_pretrained``.
-    4. Strips extension weights from ``adapters.safetensors`` so it contains only
-       ordinary LoRA parameters.
+    4. Atomically replaces ``adapters.safetensors`` with ordinary LoRA parameters.
     5. Injects expansion metadata into ``adapter_config.json``.
     """
     import mlx.core as mx
@@ -369,7 +370,17 @@ def save_expanded_vocab_artifact(
                 )
             }
             if len(cleaned) < len(weights):
-                mx.save_safetensors(str(adapter_file), cleaned)
+                # MLX may defer reading the retained tensors until serialization.
+                # Keep the source intact until the filtered file is complete.
+                fd, temporary = tempfile.mkstemp(
+                    dir=adapter_file.parent, prefix=".adapters-", suffix=".safetensors",
+                )
+                try:
+                    os.close(fd)
+                    mx.save_safetensors(temporary, cleaned)
+                    os.replace(temporary, adapter_file)
+                finally:
+                    Path(temporary).unlink(missing_ok=True)
         except Exception as exc:
             raise RuntimeError(
                 f"Failed to strip vocabulary extension weights from {adapter_file}: {exc}"
@@ -392,10 +403,59 @@ def save_expanded_vocab_artifact(
             ) from exc
 
 
+def read_mlx_vocab_info(artifact_path: Path) -> dict[str, Any]:
+    """Read vocabulary metadata without loading the model or importing MLX."""
+    added_file = artifact_path / "added_tokens.safetensors"
+    info_file = artifact_path / "added_tokens_info.json"
+    if not added_file.is_file():
+        raise FileNotFoundError(f"Missing added token weights: {added_file}")
+    if not info_file.is_file():
+        raise FileNotFoundError(f"Missing added token metadata: {info_file}")
+
+    try:
+        with info_file.open("rb") as stream:
+            content = stream.read(4 * 1024 * 1024 + 1)
+        if len(content) > 4 * 1024 * 1024:
+            raise ValueError("added_tokens_info.json is larger than 4 MiB")
+        info = json.loads(content.decode("utf-8"))
+        if not isinstance(info, dict):
+            raise ValueError("added_tokens_info.json must contain a JSON object")
+        base_vocab_size = info["base_vocab_size"]
+        added_vocab_size = info["added_vocab_size"]
+        if any(type(n) is not int or n < 1 for n in (base_vocab_size, added_vocab_size)):
+            raise ValueError("base_vocab_size and added_vocab_size must be positive integers")
+        if type(info["is_tied"]) is not bool:
+            raise ValueError("is_tied must be a boolean")
+        for name in ("added_tokens", "added_special_tokens", "added_regular_tokens"):
+            if name != "added_tokens" and name not in info:
+                continue
+            tokens = info.get(name)
+            if not isinstance(tokens, list) or any(not isinstance(t, str) or not t for t in tokens):
+                raise ValueError(f"{name} must be a list of nonempty strings")
+            if len(set(tokens)) != len(tokens):
+                raise ValueError(f"{name} must not contain duplicate tokens")
+        added_tokens = info["added_tokens"]
+        if "added_special_tokens" in info or "added_regular_tokens" in info:
+            if info.get("added_special_tokens", []) + info.get("added_regular_tokens", []) != (
+                added_tokens
+            ):
+                raise ValueError("special and regular token lists must match added_tokens in order")
+    except (OSError, ValueError, KeyError, RecursionError) as exc:
+        raise ValueError(f"Malformed or invalid metadata in {info_file}: {exc}") from exc
+    if len(added_tokens) != added_vocab_size:
+        raise ValueError(
+            f"added_vocab_size ({added_vocab_size}) does not match length of "
+            f"added_tokens ({len(added_tokens)}) in {info_file}"
+        )
+    return info
+
+
 def load_expanded_vocab_artifact(
     artifact_dir: Path | str,
     model: Any,
     tokenizer: Any | None = None,
+    *,
+    info: dict[str, Any] | None = None,
 ) -> tuple[bool, Any, Any | None]:
     """Restore trained vocabulary extension and attach it to an MLX model.
 
@@ -405,45 +465,21 @@ def load_expanded_vocab_artifact(
     import mlx.core as mx
 
     embed_cls, linear_cls = _get_extended_classes()
-
     artifact_path = Path(artifact_dir)
+    if info is None:
+        info = read_mlx_vocab_info(artifact_path)
+    base_vocab_size = info["base_vocab_size"]
+    added_vocab_size = info["added_vocab_size"]
+    is_tied = info["is_tied"]
+    added_tokens = info["added_tokens"]
     added_file = artifact_path / "added_tokens.safetensors"
-    info_file = artifact_path / "added_tokens_info.json"
-
-    if not added_file.is_file():
-        raise FileNotFoundError(f"Missing added token weights: {added_file}")
-    if not info_file.is_file():
-        raise FileNotFoundError(f"Missing added token metadata: {info_file}")
-
-    try:
-        info = json.loads(info_file.read_text(encoding="utf-8"))
-        if not isinstance(info, dict):
-            raise ValueError("added_tokens_info.json must contain a JSON object")
-        base_vocab_size = int(info["base_vocab_size"])
-        added_vocab_size = int(info["added_vocab_size"])
-        is_tied = bool(info["is_tied"])
-        if not isinstance(info.get("added_tokens"), list):
-            raise TypeError("added_tokens must be a list")
-        added_tokens = list(info["added_tokens"])
-        if "added_special_tokens" in info and not isinstance(info["added_special_tokens"], list):
-            raise TypeError("added_special_tokens must be a list")
-        if "added_regular_tokens" in info and not isinstance(info["added_regular_tokens"], list):
-            raise TypeError("added_regular_tokens must be a list")
-    except (ValueError, KeyError, TypeError) as exc:
-        raise ValueError(f"Malformed or invalid metadata in {info_file}: {exc}") from exc
-
-    if len(added_tokens) != added_vocab_size:
-        raise ValueError(
-            f"added_vocab_size ({added_vocab_size}) does not match length of "
-            f"added_tokens ({len(added_tokens)}) in {info_file}"
-        )
 
     try:
         weights = mx.load(str(added_file))
     except Exception as exc:
         raise ValueError(f"Failed to load weights from {added_file}: {exc}") from exc
 
-    if "new_embed_tokens" not in weights:
+    if not isinstance(weights, dict) or "new_embed_tokens" not in weights:
         raise ValueError(f"Missing 'new_embed_tokens' in {added_file}")
 
     inner = getattr(model, "model", model)
@@ -499,6 +535,15 @@ def load_expanded_vocab_artifact(
                 f"new_lm_head shape {tuple(new_head_w.shape)} does not match "
                 f"expected {expected_head_shape}"
             )
+
+    expected_keys = {"new_embed_tokens"} if is_tied else {"new_embed_tokens", "new_lm_head"}
+    if set(weights) != expected_keys:
+        raise ValueError("Unexpected tensors in added_tokens.safetensors")
+    if any(
+        not mx.issubdtype(w.dtype, mx.floating) or not bool(mx.all(mx.isfinite(w)).item())
+        for w in weights.values()
+    ):
+        raise ValueError("Added token tensors must be finite floating point values")
 
     # 4. Attach extension
     new_embed_w = new_embed_w.astype(base_embed.weight.dtype)
@@ -557,3 +602,52 @@ def load_expanded_vocab_artifact(
                     )
 
     return is_tied, extended_embed, extended_head
+
+
+def restore_mlx_inference_vocab(
+    artifact: Path, model: Any, tokenizer: Any, info: dict[str, Any],
+) -> tuple[Any, int]:
+    """Restore the saved tokenizer and materialize conventional vocabulary parameters."""
+    import mlx.core as mx
+    from mlx_lm.utils import load_tokenizer
+
+    base_size = info["base_vocab_size"]
+    vocab_size = base_size + info["added_vocab_size"]
+    try:
+        saved = load_tokenizer(
+            artifact, tokenizer_config_extra={"trust_remote_code": False, "local_files_only": True},
+            eos_token_ids=list(tokenizer.eos_token_ids),
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        raise ValueError("Cannot load the saved tokenizer for the expanded MLX adapter") from exc
+    base_vocab = tokenizer.get_vocab()
+    saved_vocab = saved.get_vocab()
+    if len(base_vocab) != base_size or len(saved_vocab) != vocab_size or any(
+        saved_vocab.get(token) != index for token, index in base_vocab.items()
+    ):
+        raise ValueError("Expanded MLX adapter tokenizer does not preserve the base token IDs")
+    specials = set(info["added_special_tokens"])
+    saved_specials = set(saved.all_special_tokens)
+    for index, token in enumerate(info["added_tokens"], base_size):
+        if saved_vocab.get(token) != index or (token in saved_specials) != (token in specials):
+            raise ValueError(
+                f"Expanded MLX adapter tokenizer has the wrong ID or type for {token!r}"
+            )
+    if saved.eos_token_id is not None:
+        saved.add_eos_token(str(saved.eos_token_id))
+
+    _, embedding, head = load_expanded_vocab_artifact(artifact, model, info=info)
+    # Remove the training-only wrappers before the model can be serialized. Their
+    # children would otherwise save as base_embed/base_head plus separate new_weights.
+    dense_embed = embedding.base_embed
+    dense_embed.weight = embedding.weight
+    model.model.embed_tokens = dense_embed
+    added_rows = [embedding.new_weights]
+    if head is not None:
+        dense_head = head.base_head
+        dense_head.weight = head.weight
+        model.lm_head = dense_head
+        added_rows.append(head.new_weights)
+    if any(not bool(mx.all(mx.isfinite(rows)).item()) for rows in added_rows):
+        raise ValueError("Added token tensors are not finite in the base model dtype")
+    return saved, vocab_size

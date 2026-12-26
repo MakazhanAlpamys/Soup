@@ -16,6 +16,8 @@ The MLP's three input-gradient GEMMs (``g @ W_down``, ``d_gate @ W_gate``, ``d_u
 can run on int8 tensor cores. ``int8_backward`` chooses how:
 
 ``auto``   on when a start-up gradient check passes (``int8check.py``), else off
+``auto_forward``  as ``auto``, and the forward's gate and up products too (``int8forward.py``);
+           refused, not skipped, where it cannot run
 ``on``     always on
 ``stash``  only the gate/up activations are stored as int8; the GEMMs run in the compute dtype
 ``off``    the exact mode: no int8 anywhere (about 21-24 % slower)
@@ -35,7 +37,7 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 ACTIVATIONS = ("auto", "resident", "offload")
-INT8_BACKWARD_MODES = ("auto", "on", "stash", "off")
+INT8_BACKWARD_MODES = ("auto", "auto_forward", "on", "stash", "off")
 INT8_ROUNDINGS = ("nearest", "grad", "stochastic")
 ON_UNSUPPORTED = ("error", "stock")
 
@@ -83,6 +85,14 @@ class Policy:
             int8_rounding=block.int8_rounding,
             on_unsupported=block.on_unsupported,
         )
+
+    @classmethod
+    def from_config(cls, config: Any) -> "Policy":
+        """From a ``SoupConfig``. Refuses a config that did not switch the kernels on."""
+        block = config.training.packed_lora
+        if block is None or not block.enabled:
+            raise ValueError("training.packed_lora.enabled is not true; nothing to run")
+        return cls.from_block(block)
 
     def rounding(self) -> "Rounding":
         """A fresh rounding state for the quantisers of one run."""
@@ -135,18 +145,32 @@ class Int8Switch:
         if mode not in INT8_BACKWARD_MODES:
             raise ValueError(f"int8_backward must be one of {INT8_BACKWARD_MODES}, not {mode!r}")
         self.mode = mode
-        self.decided: Optional[bool] = None  # the start-up check's verdict ("auto" only)
+        self.decided: Optional[bool] = None  # the start-up check's verdict (the "auto" modes only)
         self.check: Optional[dict] = None  # {"cosine", "rel_err"} of that check
+
+    @property
+    def auto(self) -> bool:
+        """Whether the start-up check decides."""
+        return self.mode in ("auto", "auto_forward")
+
+    @property
+    def wants_forward(self) -> bool:
+        """Whether the run asked for the int8 gate / up forward."""
+        return self.mode == "auto_forward"
+
+    def forward_enabled(self) -> bool:
+        """Whether the gate / up forward products run in int8 now."""
+        return self.wants_forward and self.enabled()
 
     @property
     def needs_check(self) -> bool:
         """Whether the start-up gradient check still has to run."""
-        return self.mode == "auto" and self.decided is None
+        return self.auto and self.decided is None
 
     def enabled(self) -> bool:
         """Whether int8 may be used now. Before the "auto" check has run: yes (its layers are
         sized for the int8 stash)."""
-        if self.mode != "auto":
+        if not self.auto:
             return self.mode != "off"
         return True if self.decided is None else self.decided
 
@@ -156,7 +180,7 @@ class Int8Switch:
 
     def decide(self, passed: bool, cosine: Optional[float] = None,
                rel_err: Optional[float] = None) -> bool:
-        """Record the start-up check's verdict ("auto" only)."""
+        """Record the start-up check's verdict (the "auto" modes only)."""
         self.decided = bool(passed)
         if cosine is not None:
             self.check = {"cosine": cosine, "rel_err": rel_err}

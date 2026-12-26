@@ -1,0 +1,120 @@
+{"arm": "zero2-guard-on", "event": "probe_loaded", "local_rank": "0"}
+{"arm": "zero2-guard-on", "event": "guard", "local_rank": "0", "requested": true, "attached": true, "trainer": "DPOTrainer"}
+{"arm": "zero2-guard-on", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero2-guard-on", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120]}}
+{"arm": "zero2-guard-on", "event": "before_scheduler", "local_rank": "0", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "after_scheduler", "local_rank": "0", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "train_begin", "local_rank": "0", "world_size": 2, "device": "cuda:0", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 2, "groups": {"type": "DeepSpeedZeroOptimizer", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "first_scheduler_step", "local_rank": "0", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "first_scheduler_step_done", "local_rank": "0", "lrs": [0.0002]}
+{"arm": "zero2-guard-on", "event": "train_end", "local_rank": "0", "global_step": 4}
+{"arm": "zero2-guard-on", "event": "probe_loaded", "local_rank": "1"}
+{"arm": "zero2-guard-on", "event": "guard", "local_rank": "1", "requested": true, "attached": true, "trainer": "DPOTrainer"}
+{"arm": "zero2-guard-on", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero2-guard-on", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120]}}
+{"arm": "zero2-guard-on", "event": "before_scheduler", "local_rank": "1", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "after_scheduler", "local_rank": "1", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "train_begin", "local_rank": "1", "world_size": 2, "device": "cuda:1", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 2, "groups": {"type": "DeepSpeedZeroOptimizer", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "first_scheduler_step", "local_rank": "1", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-on", "event": "first_scheduler_step_done", "local_rank": "1", "lrs": [0.0002]}
+{"arm": "zero2-guard-on", "event": "train_end", "local_rank": "1", "global_step": 4}
+{"arm": "zero2-guard-off", "event": "probe_loaded", "local_rank": "0"}
+{"arm": "zero2-guard-off", "event": "guard", "local_rank": "0", "requested": false, "attached": false, "trainer": "DPOTrainer"}
+{"arm": "zero2-guard-off", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero2-guard-off", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero2-guard-off", "event": "before_scheduler", "local_rank": "0", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "after_scheduler", "local_rank": "0", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "train_begin", "local_rank": "0", "world_size": 2, "device": "cuda:0", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 2, "groups": {"type": "DeepSpeedZeroOptimizer", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "first_scheduler_step", "local_rank": "0", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "first_scheduler_step_done", "local_rank": "0", "lrs": [0.0002]}
+{"arm": "zero2-guard-off", "event": "train_end", "local_rank": "0", "global_step": 4}
+{"arm": "zero2-guard-off", "event": "probe_loaded", "local_rank": "1"}
+{"arm": "zero2-guard-off", "event": "guard", "local_rank": "1", "requested": false, "attached": false, "trainer": "DPOTrainer"}
+{"arm": "zero2-guard-off", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero2-guard-off", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero2-guard-off", "event": "before_scheduler", "local_rank": "1", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "after_scheduler", "local_rank": "1", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "train_begin", "local_rank": "1", "world_size": 2, "device": "cuda:1", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 2, "groups": {"type": "DeepSpeedZeroOptimizer", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "first_scheduler_step", "local_rank": "1", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1]}}
+{"arm": "zero2-guard-off", "event": "first_scheduler_step_done", "local_rank": "1", "lrs": [0.0002]}
+{"arm": "zero2-guard-off", "event": "train_end", "local_rank": "1", "global_step": 4}
+{"arm": "zero2-full-ft", "event": "probe_loaded", "local_rank": "0"}
+{"arm": "zero2-full-ft", "event": "guard", "local_rank": "0", "requested": true, "attached": true, "trainer": "SFTTrainer"}
+{"arm": "zero2-full-ft", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero2-full-ft", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero2-full-ft", "event": "before_scheduler", "local_rank": "0", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "after_scheduler", "local_rank": "0", "scheduler": "LambdaLR", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "train_begin", "local_rank": "0", "world_size": 2, "device": "cuda:0", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 2, "groups": {"type": "DeepSpeedZeroOptimizer", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "first_scheduler_step", "local_rank": "0", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "first_scheduler_step_done", "local_rank": "0", "lrs": [0.0002, 0.0002]}
+{"arm": "zero2-full-ft", "event": "train_end", "local_rank": "0", "global_step": 4}
+{"arm": "zero2-full-ft", "event": "probe_loaded", "local_rank": "1"}
+{"arm": "zero2-full-ft", "event": "guard", "local_rank": "1", "requested": true, "attached": true, "trainer": "SFTTrainer"}
+{"arm": "zero2-full-ft", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero2-full-ft", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero2-full-ft", "event": "before_scheduler", "local_rank": "1", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "after_scheduler", "local_rank": "1", "scheduler": "LambdaLR", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "train_begin", "local_rank": "1", "world_size": 2, "device": "cuda:1", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 2, "groups": {"type": "DeepSpeedZeroOptimizer", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "first_scheduler_step", "local_rank": "1", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [1, 1]}}
+{"arm": "zero2-full-ft", "event": "first_scheduler_step_done", "local_rank": "1", "lrs": [0.0002, 0.0002]}
+{"arm": "zero2-full-ft", "event": "train_end", "local_rank": "1", "global_step": 4}
+{"arm": "zero3-guard-on", "event": "probe_loaded", "local_rank": "0"}
+{"arm": "zero3-guard-on", "event": "guard", "local_rank": "0", "requested": true, "attached": true, "trainer": "DPOTrainer"}
+{"arm": "zero3-guard-on", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero3-guard-on", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120]}}
+{"arm": "zero3-guard-on", "event": "before_scheduler", "local_rank": "0", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "after_scheduler", "local_rank": "0", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "train_begin", "local_rank": "0", "world_size": 2, "device": "cuda:0", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 3, "groups": {"type": "DeepSpeedZeroOptimizer_Stage3", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "first_scheduler_step", "local_rank": "0", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "first_scheduler_step_done", "local_rank": "0", "lrs": [0.0002]}
+{"arm": "zero3-guard-on", "event": "train_end", "local_rank": "0", "global_step": 4}
+{"arm": "zero3-guard-on", "event": "probe_loaded", "local_rank": "1"}
+{"arm": "zero3-guard-on", "event": "guard", "local_rank": "1", "requested": true, "attached": true, "trainer": "DPOTrainer"}
+{"arm": "zero3-guard-on", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero3-guard-on", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120]}}
+{"arm": "zero3-guard-on", "event": "before_scheduler", "local_rank": "1", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "after_scheduler", "local_rank": "1", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "train_begin", "local_rank": "1", "world_size": 2, "device": "cuda:1", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 3, "groups": {"type": "DeepSpeedZeroOptimizer_Stage3", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "first_scheduler_step", "local_rank": "1", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-on", "event": "first_scheduler_step_done", "local_rank": "1", "lrs": [0.0002]}
+{"arm": "zero3-guard-on", "event": "train_end", "local_rank": "1", "global_step": 4}
+{"arm": "zero3-guard-off", "event": "probe_loaded", "local_rank": "0"}
+{"arm": "zero3-guard-off", "event": "guard", "local_rank": "0", "requested": false, "attached": false, "trainer": "DPOTrainer"}
+{"arm": "zero3-guard-off", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero3-guard-off", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero3-guard-off", "event": "before_scheduler", "local_rank": "0", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "after_scheduler", "local_rank": "0", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "train_begin", "local_rank": "0", "world_size": 2, "device": "cuda:0", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 3, "groups": {"type": "DeepSpeedZeroOptimizer_Stage3", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "first_scheduler_step", "local_rank": "0", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "first_scheduler_step_done", "local_rank": "0", "lrs": [0.0002]}
+{"arm": "zero3-guard-off", "event": "train_end", "local_rank": "0", "global_step": 4}
+{"arm": "zero3-guard-off", "event": "probe_loaded", "local_rank": "1"}
+{"arm": "zero3-guard-off", "event": "guard", "local_rank": "1", "requested": false, "attached": false, "trainer": "DPOTrainer"}
+{"arm": "zero3-guard-off", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero3-guard-off", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [120, 0]}}
+{"arm": "zero3-guard-off", "event": "before_scheduler", "local_rank": "1", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "after_scheduler", "local_rank": "1", "scheduler": "LambdaLR", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "train_begin", "local_rank": "1", "world_size": 2, "device": "cuda:1", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 3, "groups": {"type": "DeepSpeedZeroOptimizer_Stage3", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "first_scheduler_step", "local_rank": "1", "base_lrs": [0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0]}}
+{"arm": "zero3-guard-off", "event": "first_scheduler_step_done", "local_rank": "1", "lrs": [0.0002]}
+{"arm": "zero3-guard-off", "event": "train_end", "local_rank": "1", "global_step": 4}
+{"arm": "zero3-full-ft", "event": "probe_loaded", "local_rank": "0"}
+{"arm": "zero3-full-ft", "event": "guard", "local_rank": "0", "requested": true, "attached": true, "trainer": "SFTTrainer"}
+{"arm": "zero3-full-ft", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero3-full-ft", "event": "raw_optimizer", "local_rank": "0", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero3-full-ft", "event": "before_scheduler", "local_rank": "0", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "after_scheduler", "local_rank": "0", "scheduler": "LambdaLR", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "train_begin", "local_rank": "0", "world_size": 2, "device": "cuda:0", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 3, "groups": {"type": "DeepSpeedZeroOptimizer_Stage3", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "first_scheduler_step", "local_rank": "0", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "first_scheduler_step_done", "local_rank": "0", "lrs": [0.0002, 0.0002]}
+{"arm": "zero3-full-ft", "event": "train_end", "local_rank": "0", "global_step": 4}
+{"arm": "zero3-full-ft", "event": "probe_loaded", "local_rank": "1"}
+{"arm": "zero3-full-ft", "event": "guard", "local_rank": "1", "requested": true, "attached": true, "trainer": "SFTTrainer"}
+{"arm": "zero3-full-ft", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero3-full-ft", "event": "raw_optimizer", "local_rank": "1", "groups": {"type": "AdamW", "tensor_counts": [211, 61]}}
+{"arm": "zero3-full-ft", "event": "before_scheduler", "local_rank": "1", "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "after_scheduler", "local_rank": "1", "scheduler": "LambdaLR", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "train_begin", "local_rank": "1", "world_size": 2, "device": "cuda:1", "distributed_type": "DistributedType.DEEPSPEED", "engine": "DeepSpeedEngine", "stage": 3, "groups": {"type": "DeepSpeedZeroOptimizer_Stage3", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "first_scheduler_step", "local_rank": "1", "base_lrs": [0.0002, 0.0002], "groups": {"type": "DeepSpeedOptimizerWrapper", "tensor_counts": [0, 0]}}
+{"arm": "zero3-full-ft", "event": "first_scheduler_step_done", "local_rank": "1", "lrs": [0.0002, 0.0002]}
+{"arm": "zero3-full-ft", "event": "train_end", "local_rank": "1", "global_step": 4}

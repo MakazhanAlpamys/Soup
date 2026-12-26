@@ -1,0 +1,9 @@
+Loading config from
+<RUN>/attempts/20261202T103345-z
+ero2-guard-on/run.yaml...
+Training data:
+<RUN>/inputs/dpo.jsonl
+Output:
+<RUN>/attempts/20261202T103345-z
+ero2-guard-on/artifact
+Start training? [Y/n]:

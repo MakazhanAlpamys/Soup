@@ -75,8 +75,8 @@ def _prepare(root: Path, input_flag: str) -> "tuple[str, str, list]":
 
 
 def _reachable(input_flag: str, output_flag: str) -> bool:
-    """``--gate loop-v2`` refuses ``--emit-evidence`` itself (live run only), before this check."""
-    return not (input_flag in ("--corrections", "--held-out") and output_flag == "--emit-evidence")
+    """Every input/output pair reaches the overwrite guard."""
+    return True
 
 
 @pytest.mark.parametrize(

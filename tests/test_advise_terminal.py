@@ -271,6 +271,36 @@ def test_explain_shows_the_cached_verdict_as_typed(tmp_path, value):
     assert _not_shown(text)
 
 
+@pytest.mark.parametrize("roi", [["invalid"], []], ids=["nonempty-list", "empty-list"])
+def test_explain_recovers_from_cached_roi_with_wrong_shape(tmp_path, roi):
+    cache = tmp_path / "home" / ".soup"
+    cache.mkdir()
+    (cache / "advise_last.json").write_text(
+        json.dumps({"choice": "SFT", "confidence": 0.5, "roi": roi}),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(advise_cmd.app, ["explain"])
+
+    assert result.exit_code == 1
+    assert _plain(result) == "No prior verdict cached. Run `soup advise <data>` first."
+
+
+@pytest.mark.parametrize("fields", [{}, {"roi": None}], ids=["missing-roi", "null-roi"])
+def test_explain_accepts_an_older_verdict_without_roi(tmp_path, fields):
+    cache = tmp_path / "home" / ".soup"
+    cache.mkdir()
+    (cache / "advise_last.json").write_text(
+        json.dumps({"choice": "SFT", "confidence": 0.5, "reason": "legacy verdict", **fields}),
+        encoding="utf-8",
+    )
+
+    result = runner.invoke(advise_cmd.app, ["explain"])
+
+    assert result.exit_code == 0
+    assert "legacy verdict" in _plain(result)
+
+
 def _coloured(monkeypatch):
     monkeypatch.setattr(
         "soup_cli.commands.advise.console",

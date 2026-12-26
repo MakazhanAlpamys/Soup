@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, replace
 from functools import partial
 from itertools import islice
@@ -11,7 +12,7 @@ from pathlib import Path
 
 from rich.console import Console
 
-from soup_cli.config.schema import DataConfig
+from soup_cli.config.schema import DataConfig, SoupConfig
 from soup_cli.data.formats import (
     MAX_DETECT_ROWS,
     detect_format,
@@ -72,12 +73,20 @@ MAX_REMOTE_ROWS = 1_000_000
 
 
 def load_raw_data(
-    path: Path, *, issues: list[str] | None = None, skip_non_object: bool = True,
+    path: Path,
+    *,
+    issues: list[str] | None = None,
+    skip_non_object: bool = True,
+    diagnostics: Console | None = None,
+    row_numbers: list[int] | None = None,
 ) -> list[dict]:
     """Load file rows, skipping non-objects unless a caller needs the original JSON rows.
 
     ``issues`` receives at most ``_MAX_REASON_SAMPLES`` messages per kind of skipped row.
     Pass a ``SkippedRows`` to also get the exact number of skipped rows in ``.total``.
+    For JSONL and JSON, ``row_numbers`` collects the 1-based source positions of
+    retained rows (line or array position, respectively). Other formats keep
+    the loaded row order and use sequential row numbers.
     """
     if not path.exists():
         raise FileNotFoundError(f"Data file not found: {path}")
@@ -87,15 +96,21 @@ def load_raw_data(
         raise ValueError(f"Unsupported file format: {ext}. Supported: {SUPPORTED_EXTENSIONS}")
 
     if ext == ".jsonl":
-        return _load_jsonl(path, issues=issues, skip_non_object=skip_non_object)
+        return _load_jsonl(
+            path, issues=issues, skip_non_object=skip_non_object, diagnostics=diagnostics,
+            row_numbers=row_numbers,
+        )
     elif ext == ".json":
-        return _load_json(path, issues=issues, skip_non_object=skip_non_object)
+        return _load_json(
+            path, issues=issues, skip_non_object=skip_non_object, diagnostics=diagnostics,
+            row_numbers=row_numbers,
+        )
     elif ext == ".csv":
         return _load_csv(path)
     elif ext == ".parquet":
         return _load_parquet(path)
     elif ext == ".txt":
-        return _load_txt(path)
+        return _load_txt(path, diagnostics=diagnostics)
 
     raise ValueError(f"Unsupported format: {ext}")
 
@@ -126,12 +141,18 @@ class SkipTally:
     """
 
     def __init__(
-        self, summary: str, *, issues: list[str] | None = None, record: bool = False,
+        self,
+        summary: str,
+        *,
+        issues: list[str] | None = None,
+        record: bool = False,
+        diagnostics: Console | None = None,
     ) -> None:
         self.summary = summary
         self.count = 0
         self.issues = issues
         self.record = record
+        self._diagnostics = console if diagnostics is None else diagnostics
 
     def add(self, message: str) -> None:
         self.count += 1
@@ -139,24 +160,47 @@ class SkipTally:
             self.issues.total += 1
         if self.count > _MAX_REASON_SAMPLES:
             return
-        console.print(f"[yellow]Warning: {message}[/]")
+        self._diagnostics.print(f"[yellow]Warning: {message}[/]")
         if self.record and self.issues is not None:
             self.issues.append(message)
 
     def finish(self) -> None:
         extra = self.count - _MAX_REASON_SAMPLES
         if extra > 0:
-            console.print(f"[yellow]Warning: ... and {extra} more {self.summary}[/]")
+            self._diagnostics.print(f"[yellow]Warning: ... and {extra} more {self.summary}[/]")
 
 
 def _load_jsonl(
-    path: Path, *, issues: list[str] | None = None, skip_non_object: bool = True,
+    path: Path,
+    *,
+    issues: list[str] | None = None,
+    skip_non_object: bool = True,
+    diagnostics: Console | None = None,
+    row_numbers: list[int] | None = None,
 ) -> list[dict]:
-    data = []
+    return list(_iter_jsonl(
+        path, issues=issues, skip_non_object=skip_non_object, diagnostics=diagnostics,
+        row_numbers=row_numbers,
+    ))
+
+
+def _iter_jsonl(
+    path: Path,
+    *,
+    issues: list[str] | None = None,
+    skip_non_object: bool = True,
+    diagnostics: Console | None = None,
+    row_numbers: list[int] | None = None,
+) -> Iterator[dict]:
     non_objects = SkipTally(
-        "lines skipped (JSON values that are not objects)", issues=issues, record=True,
+        "lines skipped (JSON values that are not objects)",
+        issues=issues,
+        record=True,
+        diagnostics=diagnostics,
     )
-    bad_json = SkipTally("lines skipped (invalid JSON)", issues=issues, record=True)
+    bad_json = SkipTally(
+        "lines skipped (invalid JSON)", issues=issues, record=True, diagnostics=diagnostics,
+    )
     # v0.40.1 Part E — auto-strip UTF-8 BOM (Windows users overwhelmingly
     # write JSONL via PowerShell `Out-File -Encoding utf8` which adds BOM).
     # The ``utf-8-sig`` codec consumes the BOM transparently if present.
@@ -170,31 +214,44 @@ def _load_jsonl(
                 if skip_non_object and not isinstance(row, dict):
                     non_objects.add(non_object_row_issue(row, i + 1))
                     continue
-                data.append(row)
+                if row_numbers is not None:
+                    row_numbers.append(i + 1)
+                yield row
             except json.JSONDecodeError as e:
                 bad_json.add(f"invalid JSON on line {i + 1}: {e}")
     non_objects.finish()
     bad_json.finish()
-    return data
 
 
 def _load_json(
-    path: Path, *, issues: list[str] | None = None, skip_non_object: bool = True,
+    path: Path,
+    *,
+    issues: list[str] | None = None,
+    skip_non_object: bool = True,
+    diagnostics: Console | None = None,
+    row_numbers: list[int] | None = None,
 ) -> list[dict]:
     with open(path, encoding="utf-8-sig") as f:
         raw = json.load(f)
     if isinstance(raw, list):
         if not skip_non_object:
+            if row_numbers is not None:
+                row_numbers.extend(range(1, len(raw) + 1))
             return raw
         rows = []
         non_objects = SkipTally(
-            "rows skipped (JSON values that are not objects)", issues=issues, record=True,
+            "rows skipped (JSON values that are not objects)",
+            issues=issues,
+            record=True,
+            diagnostics=diagnostics,
         )
         for position, row in enumerate(raw, start=1):
             if not isinstance(row, dict):
                 non_objects.add(non_object_row_issue(row, position, "row"))
                 continue
             rows.append(row)
+            if row_numbers is not None:
+                row_numbers.append(position)
         non_objects.finish()
         return rows
     raise ValueError("JSON file must contain a list of objects")
@@ -232,15 +289,16 @@ def _load_parquet(path: Path) -> list[dict]:
     return table.to_pylist()
 
 
-def _load_txt(path: Path) -> list[dict]:
+def _load_txt(path: Path, *, diagnostics: Console | None = None) -> list[dict]:
     """Load a plain text file as a list of {text: ...} dicts.
 
     Each non-empty line is treated as a separate document.
     Empty lines are skipped.
     """
+    output = console if diagnostics is None else diagnostics
     file_size = path.stat().st_size
     if file_size > 500 * 1024 * 1024:  # 500 MB
-        console.print(
+        output.print(
             f"[yellow]Warning: large text file ({file_size / 1024 / 1024:.0f} MB). "
             f"Consider splitting into smaller files or using JSONL format.[/]"
         )
@@ -250,7 +308,8 @@ def _load_txt(path: Path) -> list[dict]:
     # Split by double newline (paragraph/document separator) or treat each line as a doc
     lines = [line.strip() for line in content.split("\n") if line.strip()]
     if not lines:
-        console.print(f"[yellow]Warning: empty text file: {path}[/]")
+        location = f": {path}" if diagnostics is None else ""
+        output.print(f"[yellow]Warning: empty text file{location}[/]")
         return []
 
     return [{"text": line} for line in lines]
@@ -279,6 +338,17 @@ _last_load = LoadOutcome()
 def last_load_outcome() -> LoadOutcome:
     """The :class:`LoadOutcome` of the most recent :func:`load_dataset` call."""
     return _last_load
+
+
+def validate_mlx_reward_load(cfg: SoupConfig, outcome: LoadOutcome) -> None:
+    """Before training, refuse even a single preference row dropped by the converter."""
+    if outcome.first_drop is None or cfg.task != "reward_model" or cfg.backend != "mlx":
+        return
+    _, index, _, _ = outcome.first_drop
+    raise ValueError(
+        f"MLX reward_model: malformed preference row {index} was dropped. "
+        "Supply string prompt, chosen and rejected fields in every row."
+    )
 
 
 # Tasks that require source columns preserved across dataset format normalisation (#1219).
@@ -337,10 +407,25 @@ def _format_rows(
     that converted, in order, so a caller can map a formatted row back to the
     raw row it came from.
     """
-    formatted: list[dict] = []
+    return list(_iter_formatted_rows(
+        raw_data, fmt, preserve_source_columns=preserve_source_columns,
+        source=source, kept_indices=kept_indices,
+    ))
+
+
+def _iter_formatted_rows(
+    raw_data: Iterable[dict],
+    fmt: str,
+    *,
+    preserve_source_columns: bool = False,
+    source: str | None = None,
+    kept_indices: list[int] | None = None,
+) -> Iterator[dict]:
+    total = 0
     dropped = 0
     first_drop: tuple[int, str] | None = None
     for index, raw_row in enumerate(raw_data):
+        total += 1
         # #1181: the same drop decision as format_to_messages, plus the reason,
         # so a dropped row is counted and named instead of vanishing.
         normalized, reason = format_to_messages_with_reason(raw_row, fmt)
@@ -351,19 +436,18 @@ def _format_rows(
             continue
         if preserve_source_columns:
             normalized = {**raw_row, **normalized}
-        formatted.append(normalized)
+        yield normalized
         if kept_indices is not None:
             kept_indices.append(index)
     global _last_load
     if dropped and first_drop is not None:
-        _report_dropped_rows(dropped, len(raw_data), fmt, first_drop, source)
+        _report_dropped_rows(dropped, total, fmt, first_drop, source)
         if _last_load.first_drop is None:
             _last_load = replace(
                 _last_load, first_drop=(fmt, first_drop[0], first_drop[1], source)
             )
     if _last_load.fmt is None:
         _last_load = replace(_last_load, fmt=fmt)
-    return formatted
 
 
 def _report_dropped_rows(
@@ -1490,9 +1574,9 @@ def _load_remote_dataset(
     (bucket regex, no userinfo/query/fragment) BEFORE opening any
     connection — defends against URL injection into the fsspec backend.
 
-    Streaming knobs (``data_config.streaming`` + ``buffer_size`` + ``shards``)
-    are honoured via :func:`datasets.load_dataset` when present; otherwise
-    the file is streamed as JSONL through :func:`fsspec.open`.
+    When ``data_config.streaming`` is true, try HF datasets streaming and
+    shuffle with ``buffer_size`` if set. Otherwise, or if the streaming loader
+    is unavailable, read JSONL through :func:`fsspec.open`.
 
     Image / audio paths resolve against ``data.image_dir`` /
     ``data.audio_dir`` (:func:`_resolve_remote_media`): a remote object has

@@ -75,6 +75,56 @@ class TestDataSplitCLI:
         assert len(train_rows) + len(val_rows) == 100
         assert len(val_rows) == 20
 
+    @pytest.mark.parametrize(
+        ("flag", "split_name", "output_suffix"),
+        [("--val", "validation", "val"), ("--test", "test", "test")],
+    )
+    def test_positive_percentage_rounding_to_zero_is_reported(
+        self, tmp_path, flag, split_name, output_suffix,
+    ):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        data_file = tmp_path / "data.jsonl"
+        _make_jsonl(data_file, 3)
+
+        result = CliRunner().invoke(
+            app, ["data", "split", str(data_file), flag, "10"],
+        )
+        output = _plain(result.output)
+        assert result.exit_code == 0, output
+        assert f"--{output_suffix} 10% rounds to 0 rows" in output
+        assert split_name in output
+        assert "larger percentage" in output and "--absolute" in output
+
+        train_file = tmp_path / "data_train.jsonl"
+        omitted_file = tmp_path / f"data_{output_suffix}.jsonl"
+        assert len(_read_jsonl(train_file)) == 3
+        assert not omitted_file.exists()
+
+    @pytest.mark.parametrize(
+        ("flag", "output_suffix"), [("--val", "val"), ("--test", "test")],
+    )
+    def test_absolute_count_one_still_writes_requested_split(
+        self, tmp_path, flag, output_suffix,
+    ):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        data_file = tmp_path / "data.jsonl"
+        _make_jsonl(data_file, 3)
+
+        result = CliRunner().invoke(
+            app, ["data", "split", str(data_file), flag, "1", "--absolute"],
+        )
+        output = _plain(result.output)
+        assert result.exit_code == 0, output
+        assert "rounds to 0 rows" not in output
+        split_file = tmp_path / f"data_{output_suffix}.jsonl"
+        assert len(_read_jsonl(split_file)) == 1
+
     def test_split_train_val_test(self, tmp_path):
         """Split with --val 10 --test 10 should produce three files."""
         from typer.testing import CliRunner
@@ -691,3 +741,204 @@ class TestDataSplitBoundsValidation:
         assert [r["text"] for r in train_rows] == expected_train
         assert [r["text"] for r in val_rows] == expected_val
 
+
+
+class TestDataSplitLeftoverFiles:
+    """#3362: a split file this run did not write is named, never deleted."""
+
+    @staticmethod
+    def _split(*args: str):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        result = CliRunner().invoke(app, ["data", "split", "data.jsonl", *args])
+        output = _plain(result.output)
+        assert result.exit_code == 0, output
+        return output
+
+    @staticmethod
+    def _warning(name: str) -> str:
+        return (
+            f"Warning: {name} is from an earlier run and was not updated by "
+            "this one; it may hold rows that are now in data_train.jsonl. "
+            "Move or delete it before using it as a held-out set."
+        )
+
+    def test_test_only_run_names_the_earlier_val_file(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        _make_jsonl(tmp_path / "data.jsonl", 10)
+        self._split("--val", "20", "--seed", "1")
+        val_file = tmp_path / "data_val.jsonl"
+        earlier_val = val_file.read_bytes()
+
+        output = self._split("--test", "20", "--seed", "2")
+
+        assert self._warning("data_val.jsonl") in output
+        assert "data_test.jsonl is from an earlier run" not in output
+        assert val_file.read_bytes() == earlier_val
+        assert len(_read_jsonl(tmp_path / "data_test.jsonl")) == 2
+        assert len(_read_jsonl(tmp_path / "data_train.jsonl")) == 8
+
+    def test_val_rounding_to_zero_names_the_earlier_test_file(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        _make_jsonl(tmp_path / "data.jsonl", 10)
+        self._split("--test", "20", "--seed", "2")
+        test_file = tmp_path / "data_test.jsonl"
+        earlier_test = test_file.read_bytes()
+
+        output = self._split("--val", "5", "--seed", "3")
+
+        assert "--val 5% rounds to 0 rows" in output
+        assert self._warning("data_test.jsonl") in output
+        assert "data_val.jsonl" not in output
+        assert not (tmp_path / "data_val.jsonl").exists()
+        assert test_file.read_bytes() == earlier_test
+        assert len(_read_jsonl(tmp_path / "data_train.jsonl")) == 10
+
+    def test_report_sequence_names_both_earlier_files(self, tmp_path, monkeypatch):
+        monkeypatch.chdir(tmp_path)
+        _make_jsonl(tmp_path / "data.jsonl", 10)
+        self._split("--val", "20", "--seed", "1")
+        self._split("--test", "20", "--seed", "2")
+        earlier = {
+            name: (tmp_path / name).read_bytes()
+            for name in ("data_val.jsonl", "data_test.jsonl")
+        }
+
+        output = self._split("--val", "5", "--seed", "3")
+
+        assert self._warning("data_val.jsonl") in output
+        assert self._warning("data_test.jsonl") in output
+        for name, content in earlier.items():
+            assert (tmp_path / name).read_bytes() == content
+
+    def test_rerun_that_writes_the_split_overwrites_it_without_a_warning(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        _make_jsonl(tmp_path / "data.jsonl", 10)
+        self._split("--val", "20", "--seed", "1")
+
+        output = self._split("--val", "20", "--seed", "2")
+
+        assert "from an earlier run" not in output
+        train = [row["text"] for row in _read_jsonl(tmp_path / "data_train.jsonl")]
+        val = [row["text"] for row in _read_jsonl(tmp_path / "data_val.jsonl")]
+        assert len(val) == 2
+        assert sorted(train + val) == sorted(f"sample {idx}" for idx in range(10))
+
+    def test_first_run_in_a_clean_directory_has_no_warning(
+        self, tmp_path, monkeypatch,
+    ):
+        monkeypatch.chdir(tmp_path)
+        _make_jsonl(tmp_path / "data.jsonl", 10)
+
+        output = self._split("--test", "20", "--seed", "2")
+
+        assert "from an earlier run" not in output
+        assert not (tmp_path / "data_val.jsonl").exists()
+
+
+class TestMissingStratifyField:
+    """#3517: --stratify must fail with exit 3 when no row contains the field."""
+
+    def test_absent_stratify_field_exits_3_and_writes_no_split_files(self, tmp_path, monkeypatch):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        rows = [{"id": i, "category": "a" if i < 4 else "b"} for i in range(8)]
+        src = tmp_path / "typo.jsonl"
+        src.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+
+        result = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(src),
+                "--absolute", "--val", "2", "--test", "2", "--seed", "42",
+                "--stratify", "categroy",
+            ],
+        )
+        assert result.exit_code == 3, result.output
+        out = _plain(result.output)
+        assert "categroy" in out
+        assert "id" in out and "category" in out
+        for suffix in ("train", "val", "test"):
+            assert not (tmp_path / f"typo_{suffix}.jsonl").exists()
+
+    def test_absent_stratify_preserves_existing_splits_and_escapes_markup(
+        self, tmp_path, monkeypatch
+    ):
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        src = tmp_path / "data.jsonl"
+        _make_jsonl(src, 8)
+        sentinel = b'{"existing": true}\n'
+        existing_train = tmp_path / "data_train.jsonl"
+        existing_train.write_bytes(sentinel)
+
+        result = CliRunner().invoke(
+            app,
+            ["data", "split", str(src), "--val", "25", "--stratify", "[red]bad:rocket:"],
+        )
+        assert result.exit_code == 3, result.output
+        out = _plain(result.output)
+        assert "[red]bad:rocket:" in out
+        assert existing_train.read_bytes() == sentinel
+
+    def test_partial_stratify_field_and_controls_keep_existing_behavior(
+        self, tmp_path, monkeypatch
+    ):
+        from collections import Counter
+
+        from typer.testing import CliRunner
+
+        from soup_cli.cli import app
+
+        monkeypatch.chdir(tmp_path)
+        # Partially populated field still splits and groups missing rows under "unknown".
+        partial = tmp_path / "partial.jsonl"
+        partial_rows = [
+            {"id": i, "category": "a"} if i < 4 else {"id": i}
+            for i in range(8)
+        ]
+        partial.write_text(
+            "".join(json.dumps(row) + "\n" for row in partial_rows), encoding="utf-8"
+        )
+        res_partial = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(partial),
+                "--absolute", "--val", "2", "--seed", "42", "--stratify", "category",
+            ],
+        )
+        assert res_partial.exit_code == 0, res_partial.output
+        val_groups = Counter(
+            row.get("category", "unknown") for row in _read_jsonl(tmp_path / "partial_val.jsonl")
+        )
+        assert val_groups == {"a": 1, "unknown": 1}
+
+        # Exact-match control from report: balanced a/b validation labels.
+        correct = tmp_path / "correct.jsonl"
+        full_rows = [{"id": i, "category": "a" if i < 4 else "b"} for i in range(8)]
+        correct.write_text(
+            "".join(json.dumps(row) + "\n" for row in full_rows), encoding="utf-8"
+        )
+        res_ok = CliRunner().invoke(
+            app,
+            [
+                "data", "split", str(correct),
+                "--absolute", "--val", "2", "--test", "2", "--seed", "42",
+                "--stratify", "category",
+            ],
+        )
+        assert res_ok.exit_code == 0, res_ok.output
+        ok_val = Counter(row["category"] for row in _read_jsonl(tmp_path / "correct_val.jsonl"))
+        assert ok_val == {"a": 1, "b": 1}

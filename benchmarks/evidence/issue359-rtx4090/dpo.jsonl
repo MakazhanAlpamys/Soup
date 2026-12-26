@@ -1,0 +1,8 @@
+{"prompt": "What is 2 plus 3?", "chosen": "It is 5.", "rejected": "It is 6."}
+{"prompt": "What freezes at zero degrees Celsius?", "chosen": "Water freezes.", "rejected": "Helium freezes."}
+{"prompt": "Which planet is known as the Red Planet?", "chosen": "Mars.", "rejected": "Venus."}
+{"prompt": "Name an even integer between 3 and 7.", "chosen": "4 is even.", "rejected": "5 is even."}
+{"prompt": "Sort these numbers: 3, 1, 2.", "chosen": "1, 2, 3.", "rejected": "2, 3, 1."}
+{"prompt": "What color is a typical ripe banana?", "chosen": "Yellow.", "rejected": "Purple."}
+{"prompt": "What is the opposite of north?", "chosen": "South.", "rejected": "West."}
+{"prompt": "How many sides does a triangle have?", "chosen": "Three.", "rejected": "Four."}

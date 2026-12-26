@@ -1,6 +1,7 @@
 """soup migrate - import configs from LLaMA-Factory, Axolotl, and Unsloth."""
 
 import json
+import os
 from pathlib import Path
 
 import typer
@@ -9,11 +10,29 @@ from rich.panel import Panel
 from rich.syntax import Syntax
 from rich.text import Text
 
-from soup_cli.utils.terminal import for_terminal, strip_control
+from soup_cli.utils.paths import paste_arg
+from soup_cli.utils.terminal import for_terminal, strip_control, terminal_text
 
 console = Console()
 
 SUPPORTED_SOURCES = ("llamafactory", "axolotl", "unsloth")
+
+
+def _next_train_hint(
+    output: object,
+    *,
+    windows_separators: bool | None = None,
+) -> Text:
+    """Format the follow-up training command as one portable argument or prose."""
+    if windows_separators is None:
+        windows_separators = os.sep == "\\"
+    spelled = paste_arg(output, windows_separators=windows_separators)
+    if spelled is None:
+        return Text(
+            "Next: pass the path above as --config to soup train. Quote it for your shell.",
+            style="dim",
+        )
+    return terminal_text(f"Next: soup train --config {spelled}", "dim")
 
 
 def migrate(
@@ -171,9 +190,9 @@ def migrate(
 
     # Write output
     output_path.write_text(yaml_str, encoding="utf-8")
-    display_output = for_terminal(output)
+    display_output = for_terminal(output, single_line=True)
     console.print(f"[green]\u2713[/] Config written to [bold]{display_output}[/]", emoji=False)
-    console.print(f"[dim]Next: soup train --config {display_output}[/]", emoji=False)
+    console.print(_next_train_hint(output), soft_wrap=True)
 
 
 def _looks_like_jsonl(path: Path, *, require_multiple_objects: bool = False) -> bool:

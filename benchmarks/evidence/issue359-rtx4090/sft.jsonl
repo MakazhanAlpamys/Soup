@@ -1,0 +1,8 @@
+{"messages": [{"role": "user", "content": "What is 2 plus 3?"}, {"role": "assistant", "content": "It is 5."}]}
+{"messages": [{"role": "user", "content": "What freezes at zero degrees Celsius?"}, {"role": "assistant", "content": "Water freezes."}]}
+{"messages": [{"role": "user", "content": "Which planet is known as the Red Planet?"}, {"role": "assistant", "content": "Mars."}]}
+{"messages": [{"role": "user", "content": "Name an even integer between 3 and 7."}, {"role": "assistant", "content": "4 is even."}]}
+{"messages": [{"role": "user", "content": "Sort these numbers: 3, 1, 2."}, {"role": "assistant", "content": "1, 2, 3."}]}
+{"messages": [{"role": "user", "content": "What color is a typical ripe banana?"}, {"role": "assistant", "content": "Yellow."}]}
+{"messages": [{"role": "user", "content": "What is the opposite of north?"}, {"role": "assistant", "content": "South."}]}
+{"messages": [{"role": "user", "content": "How many sides does a triangle have?"}, {"role": "assistant", "content": "Three."}]}
