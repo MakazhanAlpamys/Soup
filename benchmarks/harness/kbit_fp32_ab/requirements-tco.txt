@@ -4,7 +4,7 @@
 # torch 2.11.0 (cu128) is installed FIRST by run_tco.sh; nothing here may move it.
 # liger-kernel (arm D only) is installed afterwards by job_p6.sh against `pip freeze` as constraints.
 soup-cli[train]==0.77.2
-transformers==5.17.0
+transformers==5.25.0
 trl==0.29.1
 peft==0.20.0
 bitsandbytes==0.50.2
