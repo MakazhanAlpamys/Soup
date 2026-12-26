@@ -672,8 +672,8 @@ def test_sweep_setup_failure_marks_run_failed(tmp_path, monkeypatch, failure_sta
 
     monkeypatch.setattr("soup_cli.trainer.dispatch.build_trainer", factory)
     monkeypatch.setattr("soup_cli.data.loader.load_dataset", lambda *a, **kw: {"train": [{}]})
-    monkeypatch.setattr("soup_cli.utils.gpu.detect_device", lambda: ("cpu", "CPU"))
-    monkeypatch.setattr("soup_cli.utils.gpu.get_gpu_info", lambda: {})
+    monkeypatch.setattr("soup_cli.utils.gpu.detect_device", lambda backend=None: ("cpu", "CPU"))
+    monkeypatch.setattr("soup_cli.utils.gpu.get_gpu_info", lambda backend=None: {})
 
     with pytest.raises(OSError) as excinfo:
         _run_single(cfg, {}, "sweep_1", tmp_path / "soup.yaml")
