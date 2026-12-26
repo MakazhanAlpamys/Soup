@@ -4232,14 +4232,20 @@ def _install_expert_streaming(
             first = max(readers.values(), key=lambda reader: reader.max_span)
             if stream_experts is None:
                 plan = plan_expert_buffer(first, dtype=index.dtype, transfer=expert_transfer)
+                # Only the non-default options are passed, so the pool's own defaults apply.
+                expert_pool_kwargs: Dict[str, Any] = {}
+                if expert_transfer != "sync":
+                    expert_pool_kwargs["transfer"] = expert_transfer
+                if expert_host_cache_bytes:
+                    expert_pool_kwargs["host_cache_bytes"] = expert_host_cache_bytes
+                if expert_prefetch:
+                    expert_pool_kwargs["prefetch"] = True
+                if expert_prefetch_staging == 2:
+                    expert_pool_kwargs["prefetch_staging"] = 2
                 pool = ExpertBufferPool(
                     first, device=device, dtype=index.dtype,
                     weight_budget_bytes=expert_allocation_budget(plan, device=device), codes=codes,
-                    **({"transfer": expert_transfer} if expert_transfer != "sync" else {}),
-                    **({"host_cache_bytes": expert_host_cache_bytes} if expert_host_cache_bytes
-                       else {}),
-                    **({"prefetch": True} if expert_prefetch else {}),
-                    **({"prefetch_staging": 2} if expert_prefetch_staging == 2 else {}),
+                    **expert_pool_kwargs,
                 )
             else:
                 from soup_cli.utils.expert_training import (
