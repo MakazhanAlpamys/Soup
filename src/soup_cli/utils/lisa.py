@@ -36,20 +36,15 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-# Parameter-name substrings that must stay trainable for every LISA interval:
-# input embeddings, the LM head, and the final norm (LISA keeps them always on).
-_ALWAYS_ON = (
-    "embed_tokens",
-    "embed_out",
-    "wte",
-    "wpe",
-    "lm_head",
-    "model.norm.",
-    "ln_f.",
-    "final_layernorm",
+# Match module paths, excluding the final parameter name (e.g. weight or bias).
+_ALWAYS_ON = re.compile(
+    r"(?:^|\.)(?:embed_tokens|word_embeddings|word_embeddings_layernorm|embed_in|embed_out|wte|wpe|"
+    r"lm_head|model\.norm|ln_f|final_layernorm|final_layer_norm)\."
 )
-
+# Preserve layer discovery for existing models, including custom stacks such as decoder_layers.
 _LAYER_RE = re.compile(r"(?:layers|h)\.(\d+)\.")
+# Match the same layer-stack suffixes, while keeping names such as branch.0 distinct from h.0.
+_DECODER_BLOCK = re.compile(r"(?:layers|(?:^|\.)h)\.\d+\.")
 _CHECKPOINT_VERSION = 1
 _MISSING_STATE = (
     "checkpoint has no saved LISA state. "
@@ -120,7 +115,8 @@ def _try_import_callback_bases():
 
 
 def _is_always_on(name: str) -> bool:
-    return any(sub in name for sub in _ALWAYS_ON)
+    # OPT uses final_layer_norm both outside and inside its numbered decoder blocks.
+    return _ALWAYS_ON.search(name) is not None and _DECODER_BLOCK.search(name) is None
 
 
 def locate_decoder_layer_indices(model: Any) -> list[int]:
