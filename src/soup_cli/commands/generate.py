@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 import re
 import time
 from pathlib import Path
@@ -12,7 +13,8 @@ from rich.console import Console
 from rich.progress import BarColumn, Progress, SpinnerColumn, TaskProgressColumn, TextColumn
 from rich.text import Text
 
-from soup_cli.utils.terminal import terminal_text
+from soup_cli.utils.paths import quote_path
+from soup_cli.utils.terminal import strip_control, terminal_text
 
 logger = logging.getLogger(__name__)
 
@@ -295,7 +297,25 @@ def generate(
         if not ctx_path.exists():
             console.print(f"[red]Context file not found: {ctx_path}[/]")
             raise typer.Exit(1)
-        context_text = ctx_path.read_text(encoding="utf-8-sig")
+        ctx_name = quote_path(strip_control(os.path.basename(template_context)))
+        try:
+            context_text = ctx_path.read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as exc:
+            console.print(
+                Text(
+                    f"Cannot read context file {ctx_name} as UTF-8. Save it as UTF-8 and retry.",
+                    style="red",
+                )
+            )
+            raise typer.Exit(1) from exc
+        except OSError as exc:
+            console.print(
+                Text(
+                    f"Cannot read context file {ctx_name}: {strip_control(exc)}",
+                    style="red",
+                )
+            )
+            raise typer.Exit(1) from exc
 
     # Generate
     console.print(f"[dim]Generating {count} examples using {provider}/{model_name}...[/]")

@@ -262,3 +262,59 @@ def test_remote_ids_and_ordinary_local_models_keep_generation_semantics(
         generate, dict(provider=provider, model_name=str(root), ollama_model=shorthand),
         'from soup_cli.commands._common import refuse_output_over_input', refused=False,
     )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        pytest.param("Context text\n".encode("utf-16"), id="utf16"),
+        pytest.param(b"Context text\n\xff\n", id="invalid-byte"),
+    ],
+)
+def test_generate_explains_non_utf8_context_file(tmp_path, monkeypatch, payload):
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from tests.conftest import strip_ansi
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("soup_cli.commands.generate.console", Console(width=500, height=100))
+    name = "context [red]\x9b\u202e.txt"
+    (tmp_path / name).write_bytes(payload)
+
+    result = CliRunner().invoke(
+        app,
+        ["data", "generate", "--prompt", "test", "--template", "qa", "--context", name],
+    )
+
+    assert result.exit_code == 1
+    assert not isinstance(result.exception, UnicodeDecodeError)
+    text = " ".join(strip_ansi(result.output).split())
+    assert "Cannot read context file 'context [red].txt' as UTF-8. Save it as UTF-8 and retry." in (
+        text
+    )
+    assert "\x9b" not in text and "\u202e" not in text
+
+
+def test_generate_explains_directory_as_context_file(tmp_path, monkeypatch):
+    from rich.console import Console
+    from typer.testing import CliRunner
+
+    from soup_cli.cli import app
+    from tests.conftest import strip_ansi
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("soup_cli.commands.generate.console", Console(width=500, height=100))
+    name = "ctx [red]dir"
+    (tmp_path / name).mkdir()
+
+    result = CliRunner().invoke(
+        app,
+        ["data", "generate", "--prompt", "test", "--template", "qa", "--context", name],
+    )
+
+    assert result.exit_code == 1
+    assert result.exception is None or isinstance(result.exception, SystemExit)
+    text = " ".join(strip_ansi(result.output).split())
+    assert "Cannot read context file 'ctx [red]dir'" in text
