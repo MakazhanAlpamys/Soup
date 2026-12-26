@@ -645,13 +645,24 @@ def _route_preserving_deepseek_forward(
     for name, parameter in signature.parameters.items():
         if parameter.kind is inspect.Parameter.VAR_KEYWORD:
             decoder_kwargs.update(values.get(name) or {})
-    past_key_values = values.get("past_key_values", values.get("past_key_value"))
+    # apply_defaults() puts every declared name in ``values`` with its default,
+    # so .get(name, fallback) never reaches the fallback: check for None.
+    past_key_values = values.get("past_key_values")
+    if past_key_values is None:
+        past_key_values = values.get("past_key_value")
+    # Transformers >= 5.40 renamed the decoder cache to ``cache`` (#3664).
+    cache = values.get("cache")
+    if cache is None:
+        cache = decoder_kwargs.get("cache")
     output_attentions = bool(
         values.get("output_attentions", decoder_kwargs.get("output_attentions", False))
     )
     use_cache = bool(values.get("use_cache", False))
-    if use_cache or past_key_values is not None:
-        raise ValueError("route-preserving MBR requires use_cache=False and no past_key_values")
+    if use_cache or past_key_values is not None or cache is not None:
+        raise ValueError(
+            "route-preserving MBR requires use_cache=False and no KV cache "
+            "(past_key_values or cache)"
+        )
     if output_attentions:
         raise ValueError("route-preserving MBR currently requires output_attentions=False")
 

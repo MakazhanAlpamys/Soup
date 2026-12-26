@@ -126,7 +126,11 @@ class PackedLoraHook:
         run = self._run
         if args:
             return "a forward called with positional arguments"
-        for name in ("position_ids", "past_key_values", "inputs_embeds", "shift_labels"):
+        # ``cache`` is the Transformers >= 5.40 spelling of ``past_key_values``
+        # (#3664); a non-None one must take the stock path too.
+        for name in (
+            "position_ids", "past_key_values", "cache", "inputs_embeds", "shift_labels",
+        ):
             if kwargs.get(name) is not None:
                 return f"a batch with {name}"
         input_ids = kwargs.get("input_ids")
