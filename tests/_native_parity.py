@@ -157,12 +157,27 @@ def build_config(
 
 
 @contextlib.contextmanager
-def _environment(device: str) -> Iterator[None]:
-    """No network, and for ``device="cpu"`` no CUDA and no MPS, while the block runs."""
+def _environment(device: str, autocast: bool = True) -> Iterator[None]:
+    """No network, and for ``device="cpu"`` no CUDA and no MPS, while the block runs.
+
+    ``autocast=False`` turns the wrapper's mixed precision off, which the Soup config
+    cannot: on a CUDA card the SFT path always picks bf16 (or fp16), so a float32 run
+    on the GPU exists only here.
+    """
     import torch
 
     env = {"HF_HUB_OFFLINE": os.environ.get("HF_HUB_OFFLINE", "1")}
     with contextlib.ExitStack() as stack:
+        if not autocast:
+            from soup_cli.trainer.sft import SFTTrainerWrapper
+
+            stack.enter_context(
+                mock.patch.object(
+                    SFTTrainerWrapper,
+                    "_resolve_mixed_precision",
+                    lambda self, tcfg, base_model: (False, False),
+                )
+            )
         if device == "cpu":
             env["ACCELERATE_USE_CPU"] = "true"
             no = lambda: False  # noqa: E731
@@ -184,6 +199,7 @@ def _setup(
     from soup_cli.data.loader import load_dataset
     from soup_cli.trainer.sft import SFTTrainerWrapper
 
+    os.makedirs(tmp_dir, exist_ok=True)
     train_path = os.path.join(tmp_dir, "train.jsonl")
     with open(train_path, "w", encoding="utf-8") as handle:
         for row in rows:
@@ -328,18 +344,31 @@ def record_reference(
     rows: list[dict[str, Any]],
     device: str = "cpu",
     max_steps: int | None = None,
+    autocast: bool = True,
+    work_dir: str | None = None,
+    resume_from_checkpoint: str | None = None,
     **config_kwargs: Any,
 ) -> HFTrace:
     """Train ``rows`` through the Hugging Face path and return what it did.
 
     ``config_kwargs`` are :func:`build_config`'s. ``max_steps`` is set on the built
     trainer's arguments, since the Soup config has no such key.
+
+    ``work_dir`` keeps the run's files (checkpoints land in ``<work_dir>/output``)
+    instead of a scratch directory removed on return. ``resume_from_checkpoint`` is
+    handed to ``SFTTrainerWrapper.train``; the trace then holds the resumed steps only,
+    and ``initial`` is the adapter before the checkpoint was loaded.
     """
-    with tempfile.TemporaryDirectory(
-        prefix="soup-native-parity-", ignore_cleanup_errors=True
-    ) as tmp_dir, _environment(device):
+    with contextlib.ExitStack() as stack:
+        if work_dir is None:
+            work_dir = stack.enter_context(
+                tempfile.TemporaryDirectory(
+                    prefix="soup-native-parity-", ignore_cleanup_errors=True
+                )
+            )
+        stack.enter_context(_environment(device, autocast))
         _config, wrapper = _setup(
-            base_model=base_model, rows=rows, device=device, tmp_dir=tmp_dir, **config_kwargs
+            base_model=base_model, rows=rows, device=device, tmp_dir=work_dir, **config_kwargs
         )
         trainer = wrapper.trainer
         if max_steps is not None:
@@ -347,7 +376,7 @@ def record_reference(
         initial = trainable_state(trainer.model)
         recorder = _Recorder(trainer)
         recorder.install()
-        wrapper.train()
+        wrapper.train(resume_from_checkpoint=resume_from_checkpoint)
         return HFTrace(
             steps=recorder.steps,
             batches=recorder.batches,
@@ -358,17 +387,33 @@ def record_reference(
 
 
 def build_fresh_model(
-    *, base_model: str, rows: list[dict[str, Any]], device: str = "cpu", **config_kwargs: Any
+    *,
+    base_model: str,
+    rows: list[dict[str, Any]],
+    device: str = "cpu",
+    autocast: bool = True,
+    work_dir: str | None = None,
+    **config_kwargs: Any,
 ) -> Fresh:
-    """The setup of :func:`record_reference` without the training. Call ``.close()`` after."""
-    tmp = tempfile.TemporaryDirectory(prefix="soup-native-parity-", ignore_cleanup_errors=True)
+    """The setup of :func:`record_reference` without the training. Call ``.close()`` after.
+
+    ``work_dir`` is used, and kept, instead of a scratch directory; ``config.output`` is
+    ``<work_dir>/output``.
+    """
+    tmp = None
+    if work_dir is None:
+        tmp = tempfile.TemporaryDirectory(
+            prefix="soup-native-parity-", ignore_cleanup_errors=True
+        )
+        work_dir = tmp.name
     try:
-        with _environment(device):
+        with _environment(device, autocast):
             config, wrapper = _setup(
-                base_model=base_model, rows=rows, device=device, tmp_dir=tmp.name, **config_kwargs
+                base_model=base_model, rows=rows, device=device, tmp_dir=work_dir, **config_kwargs
             )
     except BaseException:
-        tmp.cleanup()
+        if tmp is not None:
+            tmp.cleanup()
         raise
     trainer = wrapper.trainer
     return Fresh(

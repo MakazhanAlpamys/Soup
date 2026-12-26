@@ -250,3 +250,114 @@ def test_bad_plan_is_refused(args, message):
 
     with pytest.raises(ValueError, match=message):
         plan_steps(*args)
+
+
+@pytest.mark.parametrize(
+    ("step", "position"),
+    [(0, (0, 0)), (1, (0, 3)), (2, (0, 6)), (3, (1, 0)), (4, (1, 3)), (9, (3, 0))],
+)
+def test_resume_position_is_trainer_init_training_state(step, position):
+    """``global_step // updates_per_epoch`` and ``(global_step % updates) * accumulation``."""
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    assert resume_position(step, plan_steps(7, 3, 3)) == position
+
+
+@pytest.mark.parametrize("step", [-1, True, 1.0])
+def test_resume_position_refuses_a_bad_step(step):
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    with pytest.raises(ValueError, match="step="):
+        resume_position(step, plan_steps(7, 3, 3))
+
+
+def _walked_positions(batches_per_epoch, accumulation, epochs):
+    """``(epoch_index, batches_done)`` after 0, 1, 2, ... updates, by walking the windows.
+
+    No arithmetic on step numbers: every epoch is cut into windows of ``accumulation``
+    batches with a short last one, as ``data.accumulation_windows`` cuts it, and a
+    finished epoch is reported as the start of the next.
+    """
+    positions = [(0, 0)]
+    for epoch in range(epochs):
+        done = 0
+        while done < batches_per_epoch:
+            done += min(accumulation, batches_per_epoch - done)
+            positions.append((epoch, done) if done < batches_per_epoch else (epoch + 1, 0))
+    return positions
+
+
+def test_the_walk_is_what_accumulation_windows_yields():
+    """The brute-force count itself, against the function that cuts the windows."""
+    from soup_cli.trainer.native.data import accumulation_windows
+
+    for batches_per_epoch, accumulation in [(7, 3), (6, 3), (1, 4), (5, 1), (2, 5)]:
+        sizes = [len(w) for w in accumulation_windows(range(batches_per_epoch), accumulation)]
+        done = [sum(sizes[: count + 1]) for count in range(len(sizes))]
+        expected = [(0, 0)] + [(0, count) for count in done[:-1]] + [(1, 0)]
+        assert _walked_positions(batches_per_epoch, accumulation, 1) == expected
+
+
+@pytest.mark.parametrize("accumulation", [1, 2, 3, 4, 5, 8, 16])
+@pytest.mark.parametrize("batches_per_epoch", [1, 2, 3, 4, 5, 6, 7, 8, 15, 16, 17])
+def test_resume_position_is_where_a_walk_over_the_windows_ends(batches_per_epoch, accumulation):
+    """Step 0, every epoch boundary, every short last window and the final step."""
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    plan = plan_steps(batches_per_epoch, accumulation, 4)
+    walked = _walked_positions(batches_per_epoch, accumulation, plan.num_epochs)
+    assert len(walked) == plan.total_steps + 1
+    assert [resume_position(step, plan) for step in range(plan.total_steps + 1)] == walked
+    assert resume_position(0, plan) == (0, 0)
+    assert resume_position(plan.total_steps, plan) == (plan.num_epochs, 0)
+    for step in range(plan.total_steps + 1):
+        epoch_index, batches_done = resume_position(step, plan)
+        assert 0 <= batches_done < batches_per_epoch
+        assert batches_done % accumulation == 0  # a short window only ever ends an epoch
+        # What is left of the epoch ends in a window of ``last_window_batches``.
+        left = batches_per_epoch - batches_done
+        assert (left % accumulation or accumulation) == plan.last_window_batches
+
+
+@pytest.mark.parametrize(
+    ("arguments", "step", "position"),
+    [
+        ((7, 3, 3, 5), 5, (1, 6)),  # max_steps ends the run before the short window
+        ((7, 3, 3, 7), 7, (2, 3)),
+        ((7, 3, 3, 6), 6, (2, 0)),  # max_steps on an epoch boundary
+        ((7, 3, 0.5), 2, (0, 6)),  # half an epoch, rounded up to 2 updates
+        ((1, 1, 3), 3, (3, 0)),  # one batch per epoch
+        ((1, 8, 3), 2, (2, 0)),  # one batch per epoch, a window it never fills
+        ((4, 8, 2), 1, (1, 0)),  # accumulation larger than the epoch
+        ((6, 3, 2), 1, (0, 3)),  # accumulation divides the epoch
+        ((6, 3, 2), 2, (1, 0)),
+    ],
+)
+def test_resume_position_at_the_edges_of_a_plan(arguments, step, position):
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    plan = plan_steps(*arguments)
+    assert step <= plan.total_steps
+    assert resume_position(step, plan) == position
+
+
+def test_resume_position_past_the_plan_keeps_counting():
+    """No refusal here (``checkpoint.resume_point`` owns it): the arithmetic just goes on."""
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    plan = plan_steps(7, 3, 3, max_steps=5)
+    assert plan.total_steps == 5
+    assert resume_position(6, plan) == (2, 0)
+    assert resume_position(10, plan) == (3, 3)
+    assert resume_position(3 * 10**12 + 1, plan) == (10**12, 3)
+
+
+@pytest.mark.parametrize(
+    ("step", "shown"),
+    [(-1, "-1"), (True, "True"), (False, "False"), (1.0, "1.0"), (None, "None"), ("3", "'3'")],
+)
+def test_resume_position_names_the_bad_step(step, shown):
+    from soup_cli.trainer.native.optim import plan_steps, resume_position
+
+    with pytest.raises(ValueError, match=f"^step={shown} must be an int >= 0$"):
+        resume_position(step, plan_steps(7, 3, 3))

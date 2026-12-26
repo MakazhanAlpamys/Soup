@@ -122,6 +122,19 @@ def plan_steps(
     )
 
 
+def resume_position(step: int, plan: StepPlan) -> tuple[int, int]:
+    """``(epoch_index, batches_done)`` of a run resumed after ``step`` updates.
+
+    Mirrors ``Trainer._init_training_state`` with ``ignore_data_skip=False``:
+    ``epochs_trained = global_step // num_update_steps_per_epoch`` and
+    ``steps_trained_in_current_epoch = (global_step % num_update_steps_per_epoch)
+    * gradient_accumulation_steps`` micro-batches.
+    """
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ValueError(f"step={step!r} must be an int >= 0")
+    return step // plan.updates_per_epoch, (step % plan.updates_per_epoch) * plan.accumulation
+
+
 def resolve_warmup_steps(warmup_ratio: float | int | None, num_training_steps: int) -> int:
     """Warmup steps the HF path ends up with for Soup's ``training.warmup_ratio``.
 

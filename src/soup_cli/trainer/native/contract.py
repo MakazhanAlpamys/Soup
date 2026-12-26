@@ -4,7 +4,7 @@ The seam is the gradient-accumulation *window*, not one batch: an executor owns
 the whole window, including ``backward``, so a layer-major executor (L2L) or a
 packed-LoRA kernel can later replace the default one without touching the loop.
 
-Three roles:
+Roles:
 
 ``Task``
     What is being trained: the scale of a window and the loss of one micro-batch.
@@ -13,13 +13,17 @@ Three roles:
 ``EventSink``
     Where the loop reports. A Soup-owned interface, not an emulation of
     ``transformers.TrainerCallback``.
+``Checkpointer``
+    Decides when a checkpoint is written after an update or an epoch, and writes it.
+
+:class:`ResumePoint` tells the loop where a resumed run continues.
 
 Nothing here imports ``torch`` at module import time.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -92,6 +96,9 @@ class StepRecord:
     num_batches: int
     divisor: int
     metrics: dict[str, float] = field(default_factory=dict)
+    #: ``StepResult.losses`` as floats, in order: what ``Trainer`` adds to its logging sum
+    #: one micro-batch at a time.
+    losses: tuple[float, ...] = ()
 
 
 @runtime_checkable
@@ -149,3 +156,34 @@ class RecordingEvents(NullEvents):
 
     def on_train_end(self, step: int) -> None:
         self.ended_at = step
+
+
+@runtime_checkable
+class Checkpointer(Protocol):
+    """Receiver of the two moments a checkpoint can be taken. Owns the policy and the writing.
+
+    Called where ``Trainer._maybe_log_save_evaluate`` runs upstream: ``after_step`` after
+    ``optimizer.step(); scheduler.step(); model.zero_grad()`` and ``EventSink.on_step_end``;
+    ``after_epoch`` after ``EventSink.on_epoch_end``. The global RNG state at either call is
+    the state a resumed run must continue from.
+    """
+
+    def after_step(self, record: StepRecord) -> None: ...
+
+    def after_epoch(self, epoch: float, step: int) -> None:
+        """``epoch`` and global ``step`` as passed to ``EventSink.on_epoch_end``."""
+        ...
+
+
+@dataclass(frozen=True)
+class ResumePoint:
+    """Where a resumed run continues, as ``Trainer._init_training_state`` computes it."""
+
+    #: Global step of the checkpoint; the first update of the resumed run is ``step + 1``.
+    step: int
+    #: 0-based epoch to continue in.
+    epoch_index: int
+    #: Micro-batches of that epoch already trained. The caller's windows skip them.
+    batches_done: int
+    #: Sets the python / numpy / torch (/ CUDA) RNG states to the checkpoint's.
+    restore_rng: Callable[[], None]
