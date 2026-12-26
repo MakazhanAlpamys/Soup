@@ -1889,6 +1889,17 @@ class TrainingConfig(BaseModel):
             "epoch-end callbacks (#2575)."
         ),
     )
+    verified_resume: bool = Field(
+        default=False,
+        description=(
+            "Verify the checkpoint-bound effective-data identity before resuming "
+            "a Transformers SFT run (--resume / --hf-resume): refuse when the "
+            "prepared training data no longer matches the checkpoint, and refuse "
+            "when the checkpoint or the current run has no identity. Off by "
+            "default: resume behaves as before, and a run still writes an "
+            "identity into its checkpoints. Transformers SFT only."
+        ),
+    )
     logging_steps: int = Field(default=10, ge=1, description="Log metrics every N steps")
     # #1223 — the validation split is evaluated at the end of every epoch by
     # default; this switches to a step schedule. Unset rather than defaulted so

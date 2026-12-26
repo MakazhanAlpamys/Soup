@@ -316,6 +316,39 @@ training:
   (it pushes each `checkpoint-N`) and `soup runs` checkpoint pruning have no checkpoint to
   work with. A Ctrl-C still asks the trainer to write one, because that save is requested
   explicitly.
+
+### Verified resume
+
+`training.verified_resume` (default off) refuses a Transformers SFT resume when
+the prepared training data no longer matches the checkpoint. Every run writes a
+versioned effective-data identity into each `checkpoint-N` folder and beside the
+final adapter: a digest of the ordered tokenized training and validation rows
+(`input_ids` + `labels` after tokenization, masking and truncation), the
+tokenizer vocabulary and chat template, and the preparation settings (format,
+`max_length`, masking flags, validation split, seeds, packing and batch-layout
+flags). The raw-source hash
+recorded for provenance is not used for this: it hashes the training file's
+bytes and does not identify the transformed examples.
+
+With the flag on, `--resume` / `--hf-resume` compares the checkpoint's identity
+with the current run's before any training state is applied:
+
+- **Match** — one green line, and the run continues from the checkpoint.
+- **Mismatch** — refused, naming the changed component (`train_rows`,
+  `eval_rows`, `tokenizer`, `preparation`) and what changed, e.g. a changed
+  answer, a reordered file, a new chat template or a different `max_length`.
+- **No identity in the checkpoint** — refused: a missing identity is
+  *unverified*, not a match. The checkpoint predates identities, or was saved
+  by a path that does not write one.
+- **This run has no identity** — refused with the reason: verified resume
+  covers single-process Transformers text SFT over finite local datasets only.
+  Pre-tokenized, RAFT, vision, audio and layer-streaming runs, and every
+  non-Transformers backend, are out of scope for now.
+
+The flag is refused at load on any other task or backend, so it can never sit
+silently ignored. A deliberate new-data continuation is a warm start, not an
+exact continuation: resume without the flag for that, and verified resume will
+not bless it as one.
 - **Quote the value.** YAML reads an unquoted `no` as a boolean, so `save_strategy: no` is
   refused with a message that says to write `save_strategy: "no"`.
 - **`save_steps` and `save_strategy` go together.** `save_steps` only counts under

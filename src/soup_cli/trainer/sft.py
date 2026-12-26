@@ -187,6 +187,88 @@ def rewind_skip_reason(
     return "this run does not take the recording trainer path"
 
 
+def resume_identity_scope_reason(
+    *,
+    task: str,
+    backend: str,
+    pretokenized: bool,
+    is_raft: bool,
+    use_vision: bool,
+    use_audio: bool,
+    stream_layers: bool,
+) -> str | None:
+    """Why this run writes no effective-data identity (#3705), or None.
+
+    The first slice covers single-process Transformers text SFT over finite
+    local datasets only. Every other path is named here, in words a verified
+    resume can repeat back as its refusal, so an unsupported run is never
+    silently treated as verified.
+    """
+    if task != "sft":
+        return f"the identity is SFT-only and this is task {task!r}"
+    if backend != "transformers":
+        return f"the identity is Transformers-only and this is backend {backend!r}"
+    if pretokenized:
+        return "the dataset is pre-tokenised, so its rows are not this run's preparation"
+    if is_raft:
+        return "RAFT builds its own trainer and collator"
+    if use_vision:
+        return "vision runs a custom collator"
+    if use_audio:
+        return "audio runs a custom collator"
+    if stream_layers:
+        return "layer streaming loads the model without the resident preparation path"
+    return None
+
+
+def _compute_resume_data_identity(
+    train_ds: Any, eval_ds: Any, tokenizer: Any, cfg: Any, tcfg: Any
+) -> Any:
+    """Compute this run's identity manifest, or None when it cannot be bound.
+
+    Only a map-style ``datasets.Dataset`` with ``input_ids``/``labels``
+    columns qualifies: an iterable dataset would be consumed by hashing it,
+    which is exactly the second materialization the identity must not do.
+    """
+    from datasets import Dataset as _HFDataset
+
+    from soup_cli.utils.resume_identity import compute_effective_data_identity
+
+    for dataset in (train_ds, eval_ds):
+        if dataset is None:
+            continue
+        if not isinstance(dataset, _HFDataset):
+            return None
+        columns = getattr(dataset, "column_names", None) or []
+        if "input_ids" not in columns or "labels" not in columns:
+            return None
+    preparation = {
+        "format": cfg.data.format,
+        "max_length": int(cfg.data.max_length),
+        "train_on_responses_only": bool(cfg.data.train_on_responses_only),
+        "mask_history": bool(getattr(cfg.data, "mask_history", False)),
+        "train_on_eot": bool(getattr(tcfg, "train_on_eot", False)),
+        "prompt_strategy": getattr(cfg.data, "prompt_strategy", None),
+        "val_split": cfg.data.val_split,
+        "seed": getattr(tcfg, "seed", None),
+        "data_seed": getattr(tcfg, "data_seed", None),
+        # Packing changes the effective examples per step (TRL sorts rows
+        # longest-first into bins; multipack's FFD sampler owns the
+        # dataloader; prefix trees change the batch layout), so a resume
+        # across a packing change is not an exact continuation even when
+        # the rows match. Bind the layout flags, not just the rows.
+        "packing": bool(getattr(tcfg, "packing", False)),
+        "multipack": bool(getattr(tcfg, "multipack", False)),
+        "prefix_tree": bool(getattr(tcfg, "prefix_tree", False)),
+    }
+    return compute_effective_data_identity(
+        train_dataset=train_ds,
+        eval_dataset=eval_ds,
+        tokenizer=tokenizer,
+        preparation=preparation,
+    )
+
+
 def _map_text_sft_rows(
     rows: list[dict],
     *,
@@ -908,6 +990,32 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         if eval_ds is not None:
             eval_ds = _ensure_assistant_masks(eval_ds)
 
+        # Effective-data identity (#3705, first slice): hash the prepared rows
+        # the trainer is about to consume, so a later verified resume can tell
+        # changed data from the data this checkpoint trained on. Computed here,
+        # after tokenization and masking, so it binds the tensors, not the raw
+        # file. Runs outside the scope name their reason instead of writing a
+        # partial identity; a verified resume of one refuses with that reason.
+        self._resume_data_identity = None
+        self._resume_data_identity_reason = resume_identity_scope_reason(
+            task=cfg.task,
+            backend=cfg.backend,
+            pretokenized=pretok is not None,
+            is_raft=self._is_raft,
+            use_vision=use_vision,
+            use_audio=use_audio,
+            stream_layers=bool(getattr(tcfg, "stream_layers", False)),
+        )
+        if self._resume_data_identity_reason is None:
+            self._resume_data_identity = _compute_resume_data_identity(
+                train_ds, eval_ds, self.tokenizer, cfg, tcfg
+            )
+            if self._resume_data_identity is None:
+                self._resume_data_identity_reason = (
+                    "the prepared dataset is not a map-style dataset with "
+                    "input_ids/labels columns"
+                )
+
         # --- Output dir ---
         output_dir = Path(training_output_dir(cfg.output, cfg.experiment_name))
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1327,6 +1435,18 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         from soup_cli.utils.peft_wiring import attach_compile_prefix_callback
 
         attach_compile_prefix_callback(self.trainer, tcfg, self._output_dir, console)
+
+        # #3705 — write the effective-data identity into every checkpoint-N
+        # directory HF saves, so a later verified resume can compare against
+        # it. Attached in setup() for the same ordering reason as the
+        # compile-prefix callback: on_save fires in insertion order, and a
+        # callback added any later would sit behind anything the caller adds.
+        if getattr(self, "_resume_data_identity", None) is not None:
+            from soup_cli.utils.resume_identity import attach_resume_identity_callback
+
+            attach_resume_identity_callback(
+                self.trainer, self._resume_data_identity, self._output_dir
+            )
         from soup_cli.utils.fsdp import prepare_fsdp2_tied_embeddings
 
         if prepare_fsdp2_tied_embeddings(self.trainer):
@@ -2684,6 +2804,55 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             )
         return train_ds, eval_ds
 
+    def _check_verified_resume(self, resume_from_checkpoint: Optional[str]) -> None:
+        """Refuse a verified resume whose data does not match (#3705).
+
+        Runs before ``trainer.train(resume_from_checkpoint=...)``, which is
+        where HF loads the checkpoint's optimizer and scheduler state: a
+        refusal here means no training state is ever applied and no update
+        ever runs on the wrong data. A matching identity prints one green
+        line and the run proceeds.
+        """
+        tcfg = self.config.training
+        if not getattr(tcfg, "verified_resume", False):
+            return
+        if resume_from_checkpoint is None:
+            return
+        from soup_cli.utils.resume_identity import (
+            READ_OK,
+            describe_mismatch,
+            describe_unavailable,
+            describe_unsupported_run,
+            differing_components,
+            read_effective_data_identity,
+        )
+
+        if getattr(self, "_resume_data_identity", None) is None:
+            reason = getattr(self, "_resume_data_identity_reason", None) or (
+                "the run was not set up with an identity"
+            )
+            raise ValueError(describe_unsupported_run(reason))
+        read = read_effective_data_identity(resume_from_checkpoint)
+        if read.status != READ_OK:
+            raise ValueError(
+                describe_unavailable(
+                    read.status, read.detail, checkpoint=resume_from_checkpoint
+                )
+            )
+        assert read.manifest is not None  # READ_OK always carries one
+        changed = differing_components(read.manifest, self._resume_data_identity)
+        if changed:
+            raise ValueError(
+                describe_mismatch(
+                    read.manifest,
+                    self._resume_data_identity,
+                    checkpoint=resume_from_checkpoint,
+                )
+            )
+        console.print(
+            "[green]Verified resume:[/] prepared training data matches the checkpoint."
+        )
+
     def train(
         self,
         display: Optional[object] = None,
@@ -2700,6 +2869,7 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             validate_resume_selection(resume_from_checkpoint, enabled=layer_select is not None)
         if layer_select is not None:
             layer_select.resume_checkpoint = resume_from_checkpoint
+        self._check_verified_resume(resume_from_checkpoint)
 
         # Add callback for live display and experiment tracking
         if display:
@@ -2924,6 +3094,18 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
 
             save_model_with_relora(
                 self.trainer, self._output_dir, self.config.training.relora_steps
+            )
+        # #3705 — the final save does not dispatch on_save, so write the
+        # identity beside the final adapter/model here, like #351's repair.
+        # Gated on should_save for the same reason that repair is: that is
+        # the condition save_model gates the write on.
+        if getattr(self, "_resume_data_identity", None) is not None and getattr(
+            self.trainer.args, "should_save", True
+        ):
+            from soup_cli.utils.resume_identity import write_effective_data_identity
+
+            write_effective_data_identity(
+                self._output_dir, self._resume_data_identity
             )
         if self._quest_metadata is not None:
             from soup_cli.utils.quest import write_metadata
