@@ -1,0 +1,120 @@
+{
+  "schema_version": 1,
+  "issue": 674,
+  "status": "stopped_before_paired_evaluation",
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 3060",
+    "vram_mib": 12288,
+    "platform": "Windows",
+    "torch": "2.11.0+cu128",
+    "transformers": "5.16.1",
+    "trl": "0.29.1",
+    "peft": "0.20.0",
+    "soup": "7a994fa790eba00464853816f976e72498da19ea"
+  },
+  "manifest_commit": "8634b98b15552f8433d264106976cf1244d0a006",
+  "manifest_sha256": "76faed2250e4ef0d3d6f7a38768e70d6cc6e6003df0694a7ebd74821bb9893da",
+  "feasibility": {
+    "result": "both_trained_and_reloaded",
+    "fp": {
+      "training": {
+        "cpu_export_seconds": 9.884827099973336,
+        "manifest_sha256": "76faed2250e4ef0d3d6f7a38768e70d6cc6e6003df0694a7ebd74821bb9893da",
+        "peak_allocated_bytes": 8379767808,
+        "peak_reserved_bytes": 8575254528,
+        "steps": 8,
+        "target_tokens": 3159,
+        "train_seconds": 9.334290800034069,
+        "training_order_sha256": "f30c607bb806ec0dc4b01eee714bd8585725dead11a813dbd17ed236f4aec7a7",
+        "weights_sha256": "405452035f4a59f044b7e799d17d1a886478d1082211f1256b646914ac52dadf"
+      },
+      "reload_one_training_example": {
+        "arm": "fp",
+        "evaluation_seconds": 0.35679499997058883,
+        "manifest_sha256": "76faed2250e4ef0d3d6f7a38768e70d6cc6e6003df0694a7ebd74821bb9893da",
+        "peak_allocated_bytes": 1984994816,
+        "peak_reserved_bytes": 2080374784,
+        "scores": [
+          {
+            "nll_sum": 550.2485961914062,
+            "source_index": 33,
+            "target_tokens": 229
+          }
+        ],
+        "weights_sha256": "405452035f4a59f044b7e799d17d1a886478d1082211f1256b646914ac52dadf"
+      },
+      "training_log_sha256": "05d9e8cad97dd5dda6d1ae8b8f9b4c6d9c1eabdb9c3920fe7e27656a52dd66f7",
+      "reload_log_sha256": "dd4280b2236b20e6bd5db9d3d9e9b6353ebbbb28d2f3b23ca7f5c74cd5df7085"
+    },
+    "quest": {
+      "training": {
+        "calibration_sha256": "10f1cd917643b0529673f45dadc402b3f917ef9bde8ec496f720ed4e2f1fe892",
+        "cpu_export_seconds": 6.071471899980679,
+        "manifest_sha256": "76faed2250e4ef0d3d6f7a38768e70d6cc6e6003df0694a7ebd74821bb9893da",
+        "peak_allocated_bytes": 8489767424,
+        "peak_reserved_bytes": 8717860864,
+        "route_sha256": "6b4e88b2d5abfbbcbb14871cb33e5729e8c662a528ac74f55b5d7b5cfb6053e9",
+        "steps": 8,
+        "target_tokens": 3159,
+        "train_seconds": 41.18158829997992,
+        "training_order_sha256": "f30c607bb806ec0dc4b01eee714bd8585725dead11a813dbd17ed236f4aec7a7",
+        "weights_sha256": "277657bc7b1ceb898c672c256ed09e148f9c2a05356da844f82d3ad93792c0a8"
+      },
+      "reload_one_training_example": {
+        "arm": "quest",
+        "evaluation_seconds": 1.1530834999866784,
+        "manifest_sha256": "76faed2250e4ef0d3d6f7a38768e70d6cc6e6003df0694a7ebd74821bb9893da",
+        "peak_allocated_bytes": 2092279808,
+        "peak_reserved_bytes": 2273312768,
+        "scores": [
+          {
+            "nll_sum": 601.4700927734375,
+            "source_index": 33,
+            "target_tokens": 229
+          }
+        ],
+        "weights_sha256": "277657bc7b1ceb898c672c256ed09e148f9c2a05356da844f82d3ad93792c0a8"
+      },
+      "training_log_sha256": "b08e777492922fe095c7c3079fa89f01a965637db3d351929ebef1c3b98edfd9",
+      "reload_log_sha256": "87af8f6b9aef56b73171e0462bafb8add44786f3fb37b58e4dffb53aeea8f5b2"
+    }
+  },
+  "fp_full": {
+    "result": "trained_and_exported",
+    "training": {
+      "cpu_export_seconds": 2.3751013000146486,
+      "manifest_sha256": "76faed2250e4ef0d3d6f7a38768e70d6cc6e6003df0694a7ebd74821bb9893da",
+      "peak_allocated_bytes": 7406361088,
+      "peak_reserved_bytes": 7675576320,
+      "steps": 64,
+      "target_tokens": 4187,
+      "train_seconds": 17.85093020001659,
+      "training_order_sha256": "f39d969c46334560de148b49fe4d7819ba42a3169996b12f636f96ad29bbb612",
+      "weights_sha256": "b8c79ed539fb0e8c57d4efb74f2022ae082f5a82b35cee6ca1f5558adcbbbd2e"
+    },
+    "training_log_sha256": "d6b66ca0708de760b09aa6a41a97841bb45f3535ac97af3fba589a836437eda6"
+  },
+  "quest_full": [
+    {
+      "date": "2026-12-01",
+      "result": "log_ended_without_final_artifact",
+      "last_logged_update": 52,
+      "log_sha256": "36dbf5bbf91e80fbc55d14869aa4e6bff0b965a5f1b4ae570e3f34b9f5915712"
+    },
+    {
+      "date": "2026-12-10",
+      "result": "cuda_oom_during_backward",
+      "last_logged_update": 1,
+      "requested_mib": 198.0,
+      "reported_free_gib": 3.88,
+      "torch_allocated_gib": 6.8,
+      "torch_reserved_unallocated_mib": 271.8,
+      "log_sha256": "8d3c0d6d7d1e4dee021587c466027e876862207b2069e889dc4269b58d4c2da1"
+    }
+  ],
+  "held_out": {
+    "status": "not_scored",
+    "planned_conversations": 256,
+    "parity_gate": "not_evaluated"
+  }
+}
