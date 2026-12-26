@@ -101,6 +101,12 @@ def push(
 
     refuse_embedding_cli(model)
 
+    from soup_cli.utils.mlx_generation import is_native_adapter, native_adapter_refusal
+
+    if is_native_adapter(model):
+        console.print(native_adapter_refusal("push"), markup=False)
+        raise typer.Exit(1)
+
     from soup_cli.utils.hubs import validate_hub_name
 
     try:

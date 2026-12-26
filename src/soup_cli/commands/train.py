@@ -362,6 +362,7 @@ def _completion_commands(
     windows_separators: bool | None = None,
     backend_hint: str = "",
     dequantize_hint: str = "",
+    native_adapter: bool = False,
 ) -> str:
     """The follow-up commands of the completion panel, as Rich markup.
 
@@ -375,6 +376,8 @@ def _completion_commands(
     ``backend_hint`` (`` --backend mlx``) follows ``soup chat`` and ``soup merge``, and
     ``dequantize_hint`` (`` --dequantize``) follows the merge adapter argument; both are
     fixed flags that the caller derives from the config, not text from it.
+    ``native_adapter`` drops the push and export lines: both refuse a native MLX adapter
+    (#3572).
     """
     from soup_cli.utils.paths import paste_arg
     from soup_cli.utils.terminal import for_terminal
@@ -388,18 +391,23 @@ def _completion_commands(
             option.strip() for option in (backend_hint, dequantize_hint) if option
         )
         merge_flags = f" and add {merge_options}" if merge_options else ""
-        return "\n".join((
+        lines = (
             f"Quick test: For soup chat, use the Output path above as --model{chat_options}.",
-            "Push to HF: For soup push, use the Output path above as --model "
-            "and supply the repository ID with --repo.",
+            None if native_adapter else (
+                "Push to HF: For soup push, use the Output path above as --model "
+                "and supply the repository ID with --repo."
+            ),
             merge_note if merge_note is not None else (
                 "Merge LoRA: For soup merge, use the Output path above as --adapter"
                 f"{merge_flags}."
             ),
-            "Export GGUF: For soup export, use the Output path above as --model.",
+            None if native_adapter else (
+                "Export GGUF: For soup export, use the Output path above as --model."
+            ),
             "[dim]Use your shell's quoting rules for the Output path. "
             "Enter the original value from your config if the display shows escapes.[/]",
-        ))
+        )
+        return "\n".join(line for line in lines if line is not None)
 
     shown = for_terminal(spelled)
     merge_line = (
@@ -410,12 +418,13 @@ def _completion_commands(
             f"{dequantize_hint}"
         )
     )
-    return "\n".join((
+    lines = (
         f"Quick test:  [bold]soup chat{backend_hint} --model {shown}[/]",
-        f"Push to HF:  [bold]soup push --model {shown}[/]",
+        None if native_adapter else f"Push to HF:  [bold]soup push --model {shown}[/]",
         merge_line,
-        f"Export GGUF: [bold]soup export --model {shown}[/]",
-    ))
+        None if native_adapter else f"Export GGUF: [bold]soup export --model {shown}[/]",
+    )
+    return "\n".join(line for line in lines if line is not None)
 
 
 def _run_auto_eval_after_training(
@@ -3392,6 +3401,7 @@ def train(
             merge_note,
             backend_hint=backend_hint,
             dequantize_hint=dequantize_hint,
+            native_adapter=cfg.backend == "mlx" and cfg.training.lora.r != 0,
         )
 
     if manual_stop.stopped:

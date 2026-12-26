@@ -92,11 +92,14 @@ def test_mlx_lora_commands_select_native_consumers(
     complete_training, task, training, quantization, dequantize,
 ):
     output = complete_training(task=task, quantization=quantization, **training)
-    chat = _offered_params(output, "Quick test:", "Push to HF:", "chat")
-    merge = _offered_params(output, "Merge LoRA:", "Export GGUF:", "merge")
+    chat = _offered_params(output, "Quick test:", "Merge LoRA:", "chat")
+    merge = _offered_params(output, "Merge LoRA:", "Run details:", "merge")
     assert (chat["backend"], chat["model"]) == ("mlx", "./saved")
     assert (merge["backend"], merge["adapter"]) == ("mlx", "./saved")
     assert merge["dequantize"] is dequantize
+    # #3572: push and export refuse a native MLX adapter, so neither is offered.
+    for absent in ("Push to HF:", "soup push", "Export GGUF:", "soup export"):
+        assert absent not in output
 
 
 @pytest.mark.parametrize("stop_reason", [None, "loss_watchdog"])
@@ -106,6 +109,10 @@ def test_mlx_full_fine_tune_offers_native_chat_and_no_merge(complete_training, s
     assert (chat["backend"], chat["model"]) == ("mlx", "./saved")
     assert "Full fine-tuning output is a standalone model; no soup merge is needed" in output
     assert "Merge LoRA:" not in output
+    # #3572 control: dense MLX output keeps the push and export lines.
+    assert "Push to HF: soup push --model ./saved" in output
+    export = _offered_params(output, "Export GGUF:", "Run details:", "export")
+    assert export["model"] == "./saved"
 
 
 def test_transformers_suggestions_keep_the_default_consumers(complete_training):
@@ -116,6 +123,10 @@ def test_transformers_suggestions_keep_the_default_consumers(complete_training):
     assert (merge["backend"], merge["adapter"]) == ("transformers", "./saved")
     assert merge["dequantize"] is False
     assert "--backend" not in output
+    # #3572 control: the transformers panel keeps the push and export lines.
+    assert "Push to HF: soup push --model ./saved" in output
+    export = _offered_params(output, "Export GGUF:", "Run details:", "export")
+    assert export["model"] == "./saved"
 
 
 def test_relora_keeps_dense_guidance_and_default_chat(complete_training):
@@ -127,9 +138,13 @@ def test_relora_keeps_dense_guidance_and_default_chat(complete_training):
     assert "--backend" not in output
 
 
-def test_completion_panel_shows_output_on_one_line(complete_training, monkeypatch):
+@pytest.mark.parametrize("backend", ["mlx", "transformers"])
+def test_completion_panel_shows_output_on_one_line(complete_training, monkeypatch, backend):
     # Windows cannot create a directory whose name contains these characters.
     monkeypatch.setattr("soup_cli.utils.run_provenance.write_run_provenance", lambda *_: None)
-    output = complete_training(output_dir="./runs\nnew\rline\tend")
+    output = complete_training(backend=backend, output_dir="./runs\nnew\rline\tend")
 
     assert r"Output: ./runs\nnew\rline\tend" in output
+    # #3572: the prose variant drops push and export for a native MLX adapter too.
+    for line in ("For soup push,", "For soup export,"):
+        assert (line in output) is (backend == "transformers")
