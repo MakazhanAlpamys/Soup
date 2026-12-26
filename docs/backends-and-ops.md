@@ -1152,6 +1152,9 @@ no token flags to plumb — all operations respect cached login credentials by
 default. Run `hf auth login` with `huggingface-hub` 0.34 or newer, or
 `huggingface-cli login` with older versions.
 
+`HF_ENDPOINT` receives your Hub token with every request, so set it only in your
+own environment and only to an address you trust.
+
 ```bash
 # Self-hosted Hub: set once, every command routes there.
 export HF_ENDPOINT=https://hf.internal.example.com
@@ -1303,7 +1306,7 @@ export MODELERS_ENDPOINT=https://corp-modelers.internal   # HTTPS only for non-l
 soup train --config soup.yaml
 ```
 
-The endpoint validator follows the same SSRF rules as `HF_ENDPOINT`: only `http`/`https` schemes; plain HTTP allowed only for `localhost` / `127.0.0.1` / `::1`; private and link-local IPs (RFC1918, 169.254/16, etc.) rejected on plain HTTP. `backend: mlx` is incompatible with non-HF hubs (`mlx-lm` only downloads from HF Hub).
+The endpoint validator follows the same SSRF rules as `HF_ENDPOINT`: only `http`/`https` schemes; plain HTTP allowed only for `localhost` / `127.0.0.1` / `::1`; private and link-local IPs (RFC1918, 169.254/16, etc.) rejected on plain HTTP. Like `HF_ENDPOINT`, these variables receive your hub token, so point them only at an address you trust. `backend: mlx` is incompatible with non-HF hubs (`mlx-lm` only downloads from HF Hub).
 
 ModelScope and Modelers downloads and uploads route through live, lazy-imported SDK adapters. The
 HF path remains the default, and MLX remains HF-only.
