@@ -1,5 +1,6 @@
 """Plan/apply display external text literally without changing persisted inputs."""
 
+import shlex
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -187,7 +188,14 @@ def test_real_plan_apply_round_trip_keeps_paths_hashes_and_state(workdir, suffix
     applied = runner.invoke(app, ["apply", *args])
     text = _plain(applied)
     assert f"Plan locked in state-{shown}.json." in text
-    assert f"Now run: soup train --config config-{shown}.yaml" in text
+    if suffix in ("plain", ":rocket:"):
+        assert f"Now run: soup train --config config-{shown}.yaml" in text
+    else:
+        assert f"Config: config-{shown}.yaml" in text
+        assert (
+            "Now run soup train using the config path above as --config. Quote it for your shell."
+        ) in text
+        assert "Now run: soup train --config" not in text
     assert "This records the plan; it does not start training." in text
     assert "\x1b[32m" in applied.output and "\x1b[1m" in applied.output
     saved = terraform_plan.read_state(state_file)
@@ -226,3 +234,101 @@ def test_known_peak_keeps_the_offload_advisory_dim(workdir, monkeypatch):
         "training.activation_offloading: cpu is not modelled; activations are charged as resident"
     ) in text
     assert "\x1b[2mtraining.activation_offloading" in result.output
+
+
+def test_apply_hint_quotes_spaced_config_path(workdir):
+    write_tiny_model(workdir / "model-plain")
+    Path("train.jsonl").write_text('{"instruction":"hi","output":"hello"}\n', encoding="utf-8")
+    config = Path("my configs") / "soup [green]&.yaml"
+    config.parent.mkdir()
+    document = {
+        "base": "model-plain",
+        "task": "sft",
+        "data": {"train": "train.jsonl", "max_length": 512},
+        "training": {"batch_size": 2, "quantization": "none"},
+    }
+    config.write_text(yaml.safe_dump(document), encoding="utf-8")
+    runner = CliRunner()
+    args = ["--config", str(config), "--state", "soup.tfstate"]
+
+    assert runner.invoke(app, ["plan", *args]).exit_code == 0
+    applied = runner.invoke(app, ["apply", *args])
+    text = _plain(applied)
+    expected_cmd = f'soup train --config "{config.as_posix()}"'
+    assert f"Now run: {expected_cmd}" in text
+    assert shlex.split(expected_cmd) == ["soup", "train", "--config", config.as_posix()]
+
+
+def test_apply_hint_uses_prose_for_shell_specific_config_path(workdir, monkeypatch):
+    state = terraform_plan.TrainingState(_plan(), False, None, None)
+    monkeypatch.setattr(plan, "_load_yaml_config", lambda *a, **k: ({}, None))
+    monkeypatch.setattr(plan, "build_plan", lambda *a, **k: state.plan)
+    monkeypatch.setattr(terraform_plan, "build_plan", lambda *a, **k: state.plan)
+    monkeypatch.setattr(terraform_plan, "read_state", lambda *a, **k: state)
+    monkeypatch.setattr(plan, "write_state", lambda *a, **k: None)
+
+    applied = CliRunner().invoke(
+        app, ["apply", "--config", "config %done%.yaml", "--minillm-on-policy"]
+    )
+    text = _plain(applied)
+    assert "Config: config %done%.yaml" in text
+    assert (
+        "Now run soup train using the config path above as --config with --minillm-on-policy. "
+        "Quote it for your shell."
+    ) in text
+    assert "Now run: soup train --config" not in text
+
+
+@pytest.mark.parametrize(
+    ("config_path", "windows_separators", "minillm_on_policy", "expected"),
+    [
+        (
+            r"C:\Users\me\demo\soup.yaml",
+            True,
+            False,
+            "\nNow run: soup train --config C:/Users/me/demo/soup.yaml",
+        ),
+        (
+            r"C:\Users\me\demo run\soup.yaml",
+            True,
+            True,
+            '\nNow run: soup train --config "C:/Users/me/demo run/soup.yaml" --minillm-on-policy',
+        ),
+        (
+            r"C:\Users\me\demo %TMP%\soup.yaml",
+            True,
+            False,
+            "\nConfig: C:\\Users\\me\\demo %TMP%\\soup.yaml\n"
+            "Now run soup train using the config path above as --config. Quote it for your shell.",
+        ),
+        (
+            r"demo\run/soup.yaml",
+            False,
+            False,
+            "\nConfig: demo\\run/soup.yaml\n"
+            "Now run soup train using the config path above as --config. Quote it for your shell.",
+        ),
+        (
+            "soup.yaml",
+            False,
+            False,
+            "\nNow run: soup train --config soup.yaml",
+        ),
+    ],
+    ids=[
+        "windows-plain",
+        "windows-spaces-flag",
+        "windows-percent-prose",
+        "posix-backslash-prose",
+        "posix-plain",
+    ],
+)
+def test_apply_train_hint_windows_and_posix_quoting(
+    config_path, windows_separators, minillm_on_policy, expected
+):
+    rendered = plan._apply_train_hint(
+        config_path,
+        minillm_on_policy=minillm_on_policy,
+        windows_separators=windows_separators,
+    )
+    assert rendered.plain == expected

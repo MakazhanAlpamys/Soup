@@ -7,6 +7,7 @@ run and writes ``soup.tfstate`` for ``soup apply`` to consult.
 from __future__ import annotations
 
 import datetime as _dt
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import typer
@@ -15,8 +16,8 @@ from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
 
-from soup_cli.utils.paths import is_under_cwd
-from soup_cli.utils.terminal import terminal_text
+from soup_cli.utils.paths import is_under_cwd, paste_arg
+from soup_cli.utils.terminal import strip_control, terminal_text
 from soup_cli.utils.terraform_plan import (
     DEFAULT_STATE_FILE,
     TrainingState,
@@ -39,7 +40,6 @@ def _load_yaml_config(
     The plan's hashes come from the mapping; the peak-VRAM estimate prices the
     ``SoupConfig``, so ``soup plan`` validates the config once (#2306).
     """
-    import os
     import stat as _stat
 
     import yaml
@@ -175,6 +175,31 @@ def plan_cmd(
     )
 
 
+def _apply_train_hint(
+    config: object,
+    *,
+    minillm_on_policy: bool = False,
+    windows_separators: bool | None = None,
+) -> Text:
+    """Format the post-apply training command as one portable argument or prose."""
+    if windows_separators is None:
+        windows_separators = os.sep == "\\"
+    spelled = paste_arg(config, windows_separators=windows_separators)
+    if spelled is None:
+        flag_note = " with --minillm-on-policy" if minillm_on_policy else ""
+        return Text.assemble(
+            "\nConfig: ",
+            terminal_text(strip_control(config, single_line=True), "bold"),
+            f"\nNow run soup train using the config path above as --config{flag_note}. "
+            "Quote it for your shell.",
+        )
+    train_flag = " --minillm-on-policy" if minillm_on_policy else ""
+    return Text.assemble(
+        "\nNow run: ",
+        terminal_text(f"soup train --config {spelled}{train_flag}", "bold"),
+    )
+
+
 def apply_cmd(
     config: str = typer.Option(
         "soup.yaml", "--config", "-c", help="Path to soup.yaml."
@@ -265,13 +290,11 @@ def apply_cmd(
         console.print(terminal_text(exc, "red"))
         raise typer.Exit(2) from exc
 
-    train_flag = " --minillm-on-policy" if minillm_on_policy else ""
     console.print(
         Panel(
             Text.assemble(
                 terminal_text(f"Plan locked in {state_file}.", "green"),
-                "\nNow run: ",
-                terminal_text(f"soup train --config {config}{train_flag}", "bold"),
+                _apply_train_hint(config, minillm_on_policy=minillm_on_policy),
                 "\nThis records the plan; it does not start training.",
             ),
             title="apply",
