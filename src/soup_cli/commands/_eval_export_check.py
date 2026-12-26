@@ -173,7 +173,7 @@ def register(app: typer.Typer, console: Console) -> None:
             import json
 
             try:
-                with open(adapter_config, encoding="utf-8") as fh:
+                with open(adapter_config, encoding="utf-8-sig") as fh:
                     cfg = json.load(fh)
             except (json.JSONDecodeError, UnicodeDecodeError, OSError):
                 cfg = None
