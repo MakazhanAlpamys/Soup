@@ -36,8 +36,14 @@ def make_binding(
     source_data_sha256: str | None, data_sha256: str | None,
     suites: list[str], policy: dict[str, Any],
     loop_gate_sha256: str | None = None,
+    system_prompt: str | None = None,
 ) -> dict[str, Any]:
-    """Bind known inputs; unknown inputs stay explicit for ordinary emit flows."""
+    """Bind known inputs; unknown inputs stay explicit for ordinary emit flows.
+
+    ``system_prompt`` (#3730) records the system turn the live eval rendered prompts with, so
+    the score is reproducible: a different ``system_prompt`` produces a different binding.
+    ``None`` is omitted (backward-compatible with callers that pre-date the flag).
+    """
     from soup_cli.eval.gate import current_baseline_stamp
     from soup_cli.utils.adapter_sign import compute_adapter_manifest
 
@@ -70,6 +76,8 @@ def make_binding(
     }
     if loop_gate_sha256 is not None:
         binding["loop_gate_sha256"] = loop_gate_sha256
+    if system_prompt is not None:
+        binding["system_prompt"] = system_prompt
     return binding
 
 

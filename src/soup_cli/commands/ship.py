@@ -598,11 +598,15 @@ def _compute_ship_binding(
     reward: Optional[RewardSpec] = None,
     gate: Optional[str] = None,
     loop_gate_sha256: Optional[str] = None,
+    system_prompt: Optional[str] = None,
 ) -> Dict[str, object]:
     """Capture source bytes and the effective verdict policy separately from config_sha.
 
     ``reward`` (the ``reward`` mode only) is the function that scores leg 1: it is part of the
     policy, so a changed reward file is a changed policy. Every other mode's policy is unchanged.
+    ``system_prompt`` (#3730) records the system turn the live eval used; it lives at the
+    binding's root (NOT under ``policy``, so a missing field cannot collide with a policy hash
+    written before this fix).
     """
     from soup_cli.utils.ship_provenance import judge_identity, make_binding
 
@@ -632,6 +636,7 @@ def _compute_ship_binding(
         source_data_sha256=source_sha, data_sha256=data_sha256,
         suites=suite_names, policy=policy,
         loop_gate_sha256=loop_gate_sha256,
+        system_prompt=system_prompt,
     )
 
 
@@ -920,13 +925,15 @@ def _resolve_generators(
     base_adapter: Optional[str] = None,
     *,
     load: Optional[_ShipLoad] = None,
+    system_prompt: Optional[str] = None,
 ) -> Tuple[Callable[[str], str], Callable[[str], str]]:
     """Build ``(base_gen, tuned_gen)`` from live_eval (greedy decode).
 
     With ``base_adapter`` the base side is ``base + base_adapter`` (``--base-adapter``).
     Every consumer of the base side (leg 1, leg 2 and the ``--noise-floor`` repeats)
     uses this one generator, so there is no second place that could fall back to the
-    bare base.
+    bare base. ``system_prompt`` (#3730) is forwarded to both ``make_generator``
+    calls so the eval uses the same system turn the model was trained with.
     """
     # #316 — the behavioural suites need a budget that fits a real tool call.
     # At make_generator's default of 64, 31 of 40 tool calls and 15 of 40 JSON
@@ -959,6 +966,11 @@ def _resolve_generators(
     # Passed only when set, so a run without --base-adapter builds the base side
     # exactly as before (no ``adapter`` keyword at all).
     base_adapter_options = {"adapter": base_adapter} if base_adapter is not None else {}
+    # Same idea for ``system_prompt``: not passed on when unset, so existing
+    # generators see exactly the call shape they always did (#3730).
+    system_prompt_options = (
+        {"system_prompt": system_prompt} if system_prompt is not None else {}
+    )
     quantization_options: Dict[str, Any] = (
         {"quantization_config": load.quantization_config}
         if load.quantization_config is not None else {}
@@ -974,6 +986,7 @@ def _resolve_generators(
             dtype=dtype, quantization=quantization,
             **base_adapter_options,
             **template_options,
+            **system_prompt_options,
             **quantization_options,
         )
     if adapter:
@@ -983,6 +996,7 @@ def _resolve_generators(
                 max_new_tokens=BEHAVIOURAL_MAX_NEW_TOKENS,
                 dtype=dtype, quantization=quantization,
                 **template_options,
+                **system_prompt_options,
                 **quantization_options,
             )
     elif tuned:
@@ -991,6 +1005,7 @@ def _resolve_generators(
                 tuned, device=device, max_new_tokens=BEHAVIOURAL_MAX_NEW_TOKENS,
                 dtype=dtype, quantization=quantization,
                 **template_options,
+                **system_prompt_options,
                 **quantization_options,
             )
     else:  # pragma: no cover — _verdict_live guarantees one of tuned/adapter
@@ -2110,6 +2125,7 @@ def _answer_generators(
     tuned_gen: Callable[[str], str],
     *,
     chat_template_kwargs: Optional[dict] = None,
+    system_prompt: Optional[str] = None,
 ) -> Tuple[Callable[[str], str], Callable[[str], str]]:
     """The two versions again for the gate's questions: the same loaded models, a bigger budget.
 
@@ -2118,12 +2134,16 @@ def _answer_generators(
     questions get ``ANSWER_MAX_NEW_TOKENS`` (512, as the consuming application), still greedy.
     The generators are rebuilt on the models ``_resolve_generators`` already loaded
     (``loaded=``), so no weights are read twice and ``--base-adapter`` and the chat-template
-    options carry over unchanged.
+    options carry over unchanged. ``system_prompt`` (#3730) carries over the same way, so the
+    gate's questions see the system turn the model was scored on.
     """
     from soup_cli.utils import live_eval
 
     template_options = (
         {"chat_template_kwargs": chat_template_kwargs} if chat_template_kwargs is not None else {}
+    )
+    system_prompt_options = (
+        {"system_prompt": system_prompt} if system_prompt is not None else {}
     )
 
     def widen(model_id: str, generator: Callable[[str], str]) -> Callable[[str], str]:
@@ -2131,7 +2151,8 @@ def _answer_generators(
         if loaded is None:
             raise ValueError("the live generator does not expose its loaded model")
         return live_eval.make_generator(
-            model_id, loaded=loaded, max_new_tokens=ANSWER_MAX_NEW_TOKENS, **template_options,
+            model_id, loaded=loaded, max_new_tokens=ANSWER_MAX_NEW_TOKENS,
+            **template_options, **system_prompt_options,
         )
 
     return widen(base_id, base_gen), widen(tuned_id, tuned_gen)
@@ -2229,6 +2250,7 @@ def _verdict_live(
     before_models: Optional[Callable[[], None]] = None,
     reward_fn: Optional[str] = None,
     judge_reference: bool = False,
+    system_prompt: Optional[str] = None,
 ) -> ShipVerdict:
     """Run a live verdict — validate flags (exit 2), then evaluate (exit 1).
 
@@ -2383,6 +2405,7 @@ def _verdict_live(
         base_gen, tuned_gen = _resolve_generators(
             base, tuned, adapter, device, quantization, load=load,
             chat_template_kwargs=chat_template_kwargs, base_adapter=base_adapter,
+            system_prompt=system_prompt,
         )
 
         measured_floor: Optional[NoiseFloor] = None
@@ -2446,6 +2469,7 @@ def _verdict_live(
             old_answers, new_answers = _answer_generators(
                 base, tuned_id, base_gen, tuned_gen,
                 chat_template_kwargs=chat_template_kwargs,
+                system_prompt=system_prompt,
             )
             verdict = _apply_loop_gate(
                 verdict, gate_inputs, old_answers, new_answers,
@@ -2836,6 +2860,12 @@ def ship(
         None, "--chat-template-kwargs",
         help='Live chat-template variables as a JSON object, e.g. {"enable_thinking":false}.',
     ),
+    system_prompt: Optional[str] = typer.Option(
+        None, "--system-prompt",
+        help="System prompt prepended to every live eval prompt (the system turn the model was "
+        "trained with, when the training rows carry a `system` field; #3730). Empty / "
+        "whitespace-only strings are rejected. Refused with --evidence.",
+    ),
     gate: Optional[str] = typer.Option(
         None,
         "--gate",
@@ -2900,6 +2930,15 @@ def ship(
     template_kwargs = _parse_chat_template_kwargs(chat_template_kwargs)
     if evidence and chat_template_kwargs is not None:
         _fail("--chat-template-kwargs applies only to a live run, not --evidence", _EXIT_USAGE)
+    if evidence and system_prompt is not None:
+        _fail("--system-prompt applies only to a live run, not --evidence", _EXIT_USAGE)
+    if system_prompt is not None and (
+        not isinstance(system_prompt, str) or not system_prompt.strip()
+    ):
+        # ``system_prompt`` is a Typer string option, so a non-string would have to come
+        # through a test or programmatic caller; the public surface still rejects it with
+        # the same exit code as a typo of a similar-named flag, named explicitly.
+        _fail("--system-prompt must be a non-empty string", _EXIT_USAGE)
     if evidence and judge_reference:
         _fail("--judge-reference applies only to a live run, not --evidence", _EXIT_USAGE)
     # `is not None` (not truthiness): an explicit empty --config must fail loud
@@ -2995,12 +3034,14 @@ def ship(
         mode: str, names: List[str], floor_runs: Optional[int],
         reward: Optional[RewardSpec] = None,
         loop_gate_sha256: Optional[str] = None,
+        system_prompt: Optional[str] = None,
     ) -> Dict[str, object]:
         return _compute_ship_binding(
             soup_config, adapter=adapter, task_eval=task_eval, suite_names=names,
             task_mode=mode, judge_model=judge_model, threshold=threshold,
             noise_floor_runs=floor_runs, data_sha256=data_sha256, reward=reward,
             gate=gate, loop_gate_sha256=loop_gate_sha256,
+            system_prompt=system_prompt,
         )
 
     if evidence:
@@ -3075,7 +3116,10 @@ def ship(
         if emit_evidence:
             # without the reward function: that is added from the verdict below, so the file is
             # read once by the run and not again for the binding
-            binding = capture_binding(task_mode, _parse_suite(general_suite), noise_floor)
+            binding = capture_binding(
+                task_mode, _parse_suite(general_suite), noise_floor,
+                system_prompt=system_prompt,
+            )
         verdict = _verdict_live(
             base=base,
             tuned=tuned,
@@ -3098,12 +3142,16 @@ def ship(
             **({"base_adapter": base_adapter} if base_adapter is not None else {}),
             **({"gate_inputs": gate_inputs} if gate_inputs is not None else {}),
             **({"judge_reference": True} if judge_reference else {}),
+            **({"system_prompt": system_prompt} if system_prompt is not None else {}),
         )
         stopped_input = warn_stopped_inputs(
             base, tuned, adapter, base_adapter, stderr=progress != "jsonl",
         )
         if emit_evidence:
-            if binding != capture_binding(task_mode, _parse_suite(general_suite), noise_floor):
+            if binding != capture_binding(
+                task_mode, _parse_suite(general_suite), noise_floor,
+                system_prompt=system_prompt,
+            ):
                 _fail(
                     "provenance input changed during live evaluation; re-run before emitting",
                     _EXIT_USAGE,

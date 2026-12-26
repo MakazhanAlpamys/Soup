@@ -233,17 +233,28 @@ def validate_chat_template_kwargs(value: Optional[dict]) -> dict:
 
 def _render_prompt_template(
     tokenizer: object, prompt: str, *, chat_template_kwargs: Optional[dict] = None,
+    system_prompt: Optional[str] = None,
 ) -> Tuple[str, bool]:
     """Render a single user turn; also report whether the chat template produced it.
 
     Falls back to the raw prompt when the tokenizer has no chat template or the
-    template fails to render.
+    template fails to render. With ``system_prompt`` set (non-empty) AND a tokenizer chat
+    template, the system message is prepended so the model sees the same context it was
+    trained with — ``soup ship --system-prompt`` (#3730) threads it through.
     """
     chat_template = getattr(tokenizer, "chat_template", None)
     if chat_template:
+        messages: List[Dict[str, str]]
+        if system_prompt:
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": prompt},
+            ]
+        else:
+            messages = [{"role": "user", "content": prompt}]
         try:
             text = tokenizer.apply_chat_template(  # type: ignore[attr-defined]
-                [{"role": "user", "content": prompt}],
+                messages,
                 tokenize=False,
                 add_generation_prompt=True,
                 **(chat_template_kwargs or {}),
@@ -271,6 +282,7 @@ def _apply_prompt_template(tokenizer: object, prompt: str) -> str:
 def encode_prompt(
     tokenizer: object, prompt: str, *, chat_template_kwargs: Optional[dict] = None,
     return_tensors: Optional[str] = "pt",
+    system_prompt: Optional[str] = None,
 ) -> Any:
     """Render/encode one user prompt exactly as the live generators do.
 
@@ -278,13 +290,17 @@ def encode_prompt(
     Template-rendered special tokens are not added again. Without options,
     missing/broken templates retain the raw-prompt fallback. Use
     ``return_tensors=None`` and ``tokenizer.pad`` to assemble a batch.
+    ``system_prompt`` (#3730) prepends a ``system`` turn when the tokenizer has a chat
+    template, mirroring how a model trained with ``data.system`` rows is rendered.
     """
     if not isinstance(prompt, str):
         raise TypeError("prompt must be a string")
     options = validate_chat_template_kwargs(chat_template_kwargs)
     from soup_cli.utils.vllm import encode_rendered_prompt
 
-    text, templated = _render_prompt_template(tokenizer, prompt, chat_template_kwargs=options)
+    text, templated = _render_prompt_template(
+        tokenizer, prompt, chat_template_kwargs=options, system_prompt=system_prompt,
+    )
     return encode_rendered_prompt(
         tokenizer, text, templated=templated, return_tensors=return_tensors,
         truncation=True, max_length=MAX_PROMPT_TOKENS,
@@ -411,6 +427,7 @@ def make_generator(
     chat_template_kwargs: Optional[dict] = None,
     batch_size: int = 8,
     quantization_config: Any = None,
+    system_prompt: Optional[str] = None,
 ) -> GeneratorFn:
     """Build a deterministic ``GeneratorFn`` closure (greedy decode).
 
@@ -419,10 +436,18 @@ def make_generator(
     ``dtype``/``quantization`` are ignored when ``loaded`` is given, same as
     ``device``. The closure also exposes ``batch(prompts) -> list[str]`` using
     greedy decoding, left padding and at most ``batch_size`` prompts per call.
+    ``system_prompt`` (#3730) is the system turn the trained model saw; it is
+    snapshot at construction (mutating the caller-side value after the fact
+    cannot change what the closure sends) and applied to every ``_gen`` call.
     """
     _check_positive_int(max_new_tokens, "max_new_tokens")
     _check_positive_int(batch_size, "batch_size")
     options = validate_chat_template_kwargs(chat_template_kwargs)
+    if isinstance(system_prompt, bool) or not isinstance(system_prompt, (str, type(None))) or (
+        system_prompt is not None and not system_prompt.strip()
+    ):
+        raise ValueError("system_prompt must be a non-empty string or None")
+    system_prompt_snapshot = system_prompt
     if loaded is not None and (not isinstance(loaded, tuple) or len(loaded) != 3):
         raise ValueError("loaded must be a (model, tokenizer, device) tuple")
     import torch
@@ -446,7 +471,10 @@ def make_generator(
     def _gen(prompt: str) -> GeneratedText:
         if not isinstance(prompt, str):
             raise TypeError("prompt must be a string")
-        inputs = encode_prompt(tokenizer, prompt, chat_template_kwargs=options).to(dev)
+        inputs = encode_prompt(
+            tokenizer, prompt, chat_template_kwargs=options,
+            system_prompt=system_prompt_snapshot,
+        ).to(dev)
         prompt_len = inputs["input_ids"].shape[1]
         with torch.no_grad():
             out = model.generate(
@@ -467,7 +495,10 @@ def make_generator(
         outputs = []
         for start in range(0, len(prompts), batch_size):
             encodings = [
-                encode_prompt(tokenizer, prompt, chat_template_kwargs=options)
+                encode_prompt(
+                    tokenizer, prompt, chat_template_kwargs=options,
+                    system_prompt=system_prompt_snapshot,
+                )
                 for prompt in prompts[start:start + batch_size]
             ]
             width = max(row["input_ids"].shape[1] for row in encodings)
@@ -518,10 +549,14 @@ def make_multi_generator(
     quantization: Optional[str] = None,
     loaded: Optional[tuple] = None,
     chat_template_kwargs: Optional[dict] = None,
+    system_prompt: Optional[str] = None,
 ) -> MultiGen:
     """Build a sampling ``MultiGen`` closure: ``multi(prompt, k) -> [str, ...]``.
 
     ``quantization`` is ignored when ``loaded`` is given, same as ``device``.
+    ``system_prompt`` (#3730) is the system turn the trained model saw; it is
+    snapshotted at construction (mutating the caller-side value after the fact
+    cannot change what the closure sends).
     """
     _check_positive_int(max_new_tokens, "max_new_tokens")
     options = validate_chat_template_kwargs(chat_template_kwargs)
@@ -531,6 +566,11 @@ def make_multi_generator(
         or not (temperature > 0)
     ):
         raise ValueError("temperature must be a positive number")
+    if isinstance(system_prompt, bool) or not isinstance(system_prompt, (str, type(None))) or (
+        system_prompt is not None and not system_prompt.strip()
+    ):
+        raise ValueError("system_prompt must be a non-empty string or None")
+    system_prompt_snapshot = system_prompt
     if loaded is not None and (not isinstance(loaded, tuple) or len(loaded) != 3):
         raise ValueError("loaded must be a (model, tokenizer, device) tuple")
     import torch
@@ -553,7 +593,10 @@ def make_multi_generator(
             raise TypeError("prompt must be a string")
         if isinstance(k, bool) or not isinstance(k, int) or k < 1:
             raise ValueError("k must be a positive int")
-        inputs = encode_prompt(tokenizer, prompt, chat_template_kwargs=options).to(dev)
+        inputs = encode_prompt(
+            tokenizer, prompt, chat_template_kwargs=options,
+            system_prompt=system_prompt_snapshot,
+        ).to(dev)
         prompt_len = inputs["input_ids"].shape[1]
         with torch.no_grad():
             out = model.generate(
