@@ -470,6 +470,9 @@ The VRAM estimate (`soup train`'s pre-flight, `soup profile`, `soup plan` and th
 
 ## Layer Streaming (BETA, v0.72.0; NF4 v0.72.2; disk + wider archs v0.72.3; preference losses v0.72.4)
 
+The [MBR campaign harness](../benchmarks/harness/mbr_campaign.md) runs bit comparisons,
+paired speed blocks, and AdamW trajectories on supported experimental MoE streaming paths.
+
 Stream frozen base-model decoder layers ONE at a time from CPU RAM into small VRAM buffers instead of keeping the whole base resident. Peak VRAM is bounded by the size of a single layer, not the entire model — so models that don't fit resident on your GPU can now train at all.
 
 ```yaml
