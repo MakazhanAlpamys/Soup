@@ -25,6 +25,7 @@ from soup_cli.cli import app
 from soup_cli.eval.export_check import (
     FunctionModelEvaluator,
     GenerationOutput,
+    LlamaCppGGUFBackendEvaluator,
     _extract_completion,
     classify_artifact,
     find_llama_cli,
@@ -395,6 +396,55 @@ def test_gguf_evaluator_passes_greedy_flags(tmp_path):
 
 
 @needs_fake_llama_cli
+def test_gguf_factory_budget_reaches_binary_when_generate_omits_it(tmp_path):
+    """The factory budget is the default cap: generate() with no override
+    must pass the factory's -n to llama-cli, not the old fixed 128."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    for budget in (7, 11):
+        evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script), max_new_tokens=budget)
+        evaluator.generate("plain prompt")
+        assert f"-n {budget}" in _fake_argv_log(script)
+
+
+@needs_fake_llama_cli
+def test_gguf_factory_default_budget_stays_128(tmp_path):
+    """No factory budget: the unchanged default is still -n 128."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    evaluator.generate("plain prompt")
+    assert "-n 128" in _fake_argv_log(script)
+
+
+@needs_fake_llama_cli
+def test_gguf_explicit_override_beats_factory_budget(tmp_path):
+    """A per-call budget still wins over the factory default."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script), max_new_tokens=7)
+    evaluator.generate("plain prompt", max_new_tokens=11)
+    assert "-n 11" in _fake_argv_log(script)
+    assert "-n 7" not in _fake_argv_log(script)
+
+
+@needs_fake_llama_cli
+def test_gguf_direct_evaluator_budget_and_validation(tmp_path):
+    """Direct construction takes the same budget, and rejects out-of-range."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    evaluator = LlamaCppGGUFBackendEvaluator(str(gguf), llama_cli=str(script), max_new_tokens=7)
+    evaluator.generate("plain prompt")
+    assert "-n 7" in _fake_argv_log(script)
+    with pytest.raises(ValueError, match="max_new_tokens must be in"):
+        LlamaCppGGUFBackendEvaluator(str(gguf), llama_cli=str(script), max_new_tokens=0)
+
+
+@needs_fake_llama_cli
 def test_gguf_evaluator_hostile_prompt_reaches_model(tmp_path):
     """A prompt starting with "-" or "@file" is the prompt, not an option.
 
@@ -653,6 +703,26 @@ def test_factory_gguf_completion_trailing_newlines_match(tmp_path):
     assert result.passed is True
     assert result.verdict == "PASS"
     assert result.rows[0].exact_match_export_ref is True
+
+
+@needs_fake_llama_cli
+def test_factory_gguf_budget_flows_through_export_check(tmp_path):
+    """The public SDK path calls generate() with no override, so the
+    factory budget must reach llama-cli there too, not just on a direct
+    evaluator call."""
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=_ref_evaluator,
+        exported_factory=lambda: make_gguf_evaluator(
+            str(gguf), llama_cli=str(script), max_new_tokens=7
+        ),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is True
+    assert "-n 7" in _fake_argv_log(script)
 
 
 @needs_fake_llama_cli
