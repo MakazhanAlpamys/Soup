@@ -11,9 +11,13 @@ The callback is a no-op when ``policy`` is ``None``. Pass a
 
 from __future__ import annotations
 
+import logging
 import math
-from dataclasses import dataclass
+import os
+from dataclasses import asdict, dataclass
 from typing import Any, Iterator, Optional, Tuple
+
+logger = logging.getLogger(__name__)
 
 MAX_RELORA_STEPS = 10**7
 
@@ -277,14 +281,41 @@ def _merge_reinit_and_reset(
     _clear_optimizer_state(optimizer, lora_params)
 
 
-def _try_import_callback_base():
-    """Return ``TrainerCallback`` without importing Transformers at module load."""
+def _try_import_callback_bases() -> tuple:
+    """Return ``(TrainerCallback, ExportableState)`` without importing at load.
+
+    Both live in ``transformers.trainer_callback`` — the top-level
+    ``transformers`` re-export of ``ExportableState`` is gone in
+    transformers 5, so importing it there silently dropped the base and
+    HF never saved the callback state (#3704). Falls back to ``object``
+    for whichever base is unavailable, so the module stays importable
+    (and the callback stays a no-op) without transformers.
+    """
+    try:
+        from transformers.trainer_callback import (  # noqa: PLC0415
+            ExportableState,
+            TrainerCallback,
+        )
+
+        return (TrainerCallback, ExportableState)
+    except Exception:  # noqa: BLE001
+        pass
+    bases: list = []
     try:
         from transformers import TrainerCallback  # noqa: PLC0415
 
-        return TrainerCallback
+        bases.append(TrainerCallback)
     except Exception:  # noqa: BLE001
-        return object
+        pass
+    try:
+        from transformers import ExportableState  # noqa: PLC0415
+
+        bases.append(ExportableState)
+    except Exception:  # noqa: BLE001
+        pass
+    if not bases:
+        return (object,)
+    return tuple(bases)
 
 
 class _ReLoRACallback_body:  # type: ignore[misc]  # noqa: N801
@@ -298,7 +329,12 @@ class _ReLoRACallback_body:  # type: ignore[misc]  # noqa: N801
     of transformers.
     """
 
-    def __init__(self, policy: Optional[ReLoRAPolicy], console: Any = None) -> None:
+    def __init__(self, policy: Optional[ReLoRAPolicy | dict] = None, console: Any = None) -> None:
+        # A dict policy is the JSON form `ExportableState.from_state` passes
+        # back (`state()["args"]["policy"]`): accept it so a checkpoint can
+        # rebuild this callback, the way LISA's callback accepts a dict policy.
+        if isinstance(policy, dict):
+            policy = ReLoRAPolicy(**policy)
         self.policy = policy
         self.console = console
         self.fire_count = 0
@@ -375,6 +411,114 @@ class _ReLoRACallback_body:  # type: ignore[misc]  # noqa: N801
         for pg, target in zip(optimizer.param_groups, self._warmup_target_lrs):
             pg["lr"] = target * frac
 
+    def state(self) -> dict:
+        """ExportableState: the restart state HF saves into trainer_state.json.
+
+        The policy travels in ``args`` so ``from_state`` can rebuild this
+        callback; the counters travel in ``attributes`` so they are set back
+        on the rebuilt instance. All values are JSON-safe. The accumulated
+        base weights are not here — they ride in the checkpoint bundle
+        ``on_save`` writes (see :mod:`soup_cli.utils.relora_checkpoint`).
+        """
+        return {
+            "args": {"policy": asdict(self.policy) if self.policy is not None else None},
+            "attributes": {
+                "fire_count": self.fire_count,
+                "_warmup_steps_total": self._warmup_steps_total,
+                "_warmup_steps_done": self._warmup_steps_done,
+                "_warmup_target_lrs": self._warmup_target_lrs,
+            },
+        }
+
+    def on_save(self, args: Any, state: Any, control: Any, **kwargs: Any) -> Any:
+        """Write the ReLoRA training-state bundle into the checkpoint just saved.
+
+        HF writes the adapter only, so without this the accumulated base — the
+        merged restarts — would be lost on resume. The manifest is written
+        last, so a checkpoint directory only counts as a ReLoRA bundle when
+        it is complete; a failed write leaves the directory an ordinary
+        adapter checkpoint, which resume still refuses. Never takes the run
+        down: a bundle write failure is a warning, not an exception.
+        """
+        if self.policy is None:
+            return control
+        if not getattr(args, "should_save", True):
+            return control
+        step = int(getattr(state, "global_step", 0) or 0)
+        if step <= 0:
+            return control
+        output_dir = getattr(args, "output_dir", None)
+        if not output_dir:
+            return control
+        checkpoint_dir = os.path.join(output_dir, f"checkpoint-{step}")
+        if not os.path.isdir(checkpoint_dir):
+            return control
+        model = kwargs.get("model")
+        if model is None:
+            return control
+        try:
+            from soup_cli.utils.relora_checkpoint import save_relora_training_state
+
+            save_relora_training_state(model, self, checkpoint_dir, step)
+        except Exception as exc:  # noqa: BLE001 — never crash a run over a bundle
+            logger.warning("ReLoRA training-state checkpoint not written: %s", exc)
+            try:
+                from soup_cli.utils.relora_checkpoint import RELORA_STATE_FILENAME
+
+                os.remove(os.path.join(checkpoint_dir, RELORA_STATE_FILENAME))
+            except OSError:
+                pass
+            return control
+        if self.console is not None:
+            try:
+                self.console.print(
+                    f"[dim]ReLoRA training-state checkpoint written in "
+                    f"checkpoint-{step}[/]"
+                )
+            except Exception:  # noqa: BLE001
+                pass
+        return control
+
+    def prepare_checkpoint(self, model: Any, checkpoint_dir: str | None) -> None:
+        """Validate a ReLoRA training-state checkpoint and restore it.
+
+        Called before the Trainer runs (see ``prepare_relora_checkpoint``):
+        the manifest and the saved callback entry must both match this run's
+        policy, and the saved base and adapter weights must match this
+        model's LoRA layout, or the run refuses before any update. Both
+        weight files are validated before either is applied, so a failed
+        restore leaves the model untouched. Restores the accumulated base
+        weights and the current adapter in place (so the optimizer keeps
+        its parameter objects) and the restart counters on this callback
+        instance.
+        """
+        if checkpoint_dir is None:
+            return
+        from soup_cli.utils.relora_checkpoint import (
+            ReLoRACheckpointError,
+            read_relora_callback_state,
+            read_relora_manifest,
+            restore_relora_adapter,
+            restore_relora_base,
+            validate_relora_manifest,
+            validate_relora_restore,
+        )
+
+        if self.policy is None:
+            raise ReLoRACheckpointError(
+                "ReLoRA resume needs a ReLoRA policy, but this callback has none"
+            )
+        manifest = read_relora_manifest(checkpoint_dir)
+        validate_relora_manifest(manifest, asdict(self.policy), checkpoint_dir)
+        saved = read_relora_callback_state(checkpoint_dir, asdict(self.policy))
+        validate_relora_restore(model, checkpoint_dir, manifest)
+        restore_relora_base(model, checkpoint_dir, manifest)
+        restore_relora_adapter(model, checkpoint_dir, manifest)
+        self.fire_count = int(saved["fire_count"])
+        self._warmup_steps_total = saved["_warmup_steps_total"]
+        self._warmup_steps_done = int(saved["_warmup_steps_done"])
+        self._warmup_target_lrs = saved["_warmup_target_lrs"]
+
 
 _LAZY_CALLBACKS = {
     "ReLoRACallback": _ReLoRACallback_body,
@@ -385,9 +529,9 @@ _BODY_SKIP = frozenset(("__dict__", "__weakref__"))
 def __getattr__(name: str):  # PEP 562
     body = _LAZY_CALLBACKS.get(name)
     if body is not None:
-        base = _try_import_callback_base()
+        bases = _try_import_callback_bases()
         ns = {k: v for k, v in vars(body).items() if k not in _BODY_SKIP}
-        cls = type(name, (base,), ns)
+        cls = type(name, bases, ns)
         cls.__module__ = __name__
         cls.__qualname__ = name
         globals()[name] = cls
