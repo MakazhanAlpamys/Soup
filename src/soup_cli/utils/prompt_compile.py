@@ -32,7 +32,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
 from soup_cli.utils.jsonl_lines import jsonl_lines
-from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
+from soup_cli.utils.paths import (
+    enforce_under_cwd_and_no_symlink,
+    ensure_distinct_paths,
+)
 
 # ---------------------------------------------------------------------------
 # Allowlists + bounds
@@ -86,9 +89,7 @@ def validate_prompt_optimizer(name: object) -> str:
     if "\x00" in name:
         raise ValueError("optimizer must not contain null bytes")
     if len(name) > _MAX_OPTIMIZER_NAME_LEN:
-        raise ValueError(
-            f"optimizer length {len(name)} > {_MAX_OPTIMIZER_NAME_LEN}"
-        )
+        raise ValueError(f"optimizer length {len(name)} > {_MAX_OPTIMIZER_NAME_LEN}")
     canonical = name.lower()
     if canonical not in SUPPORTED_PROMPT_OPTIMIZERS:
         raise ValueError(
@@ -177,11 +178,19 @@ class CompilePlan:
         # ``optimizer`` should already be lowercase canonical from the
         # factory; re-running the validator catches direct-construction
         # bugs that bypass ``build_compile_plan``.
-        object.__setattr__(
-            self, "optimizer", validate_prompt_optimizer(self.optimizer)
-        )
+        object.__setattr__(self, "optimizer", validate_prompt_optimizer(self.optimizer))
         validate_max_iters(self.max_iters)
         _validate_output_path(self.output_path)
+        # The output lands after the optimizer runs; refusing an alias now
+        # keeps the program and eval suite intact even under ``--plan-only``
+        # (#3733).
+        ensure_distinct_paths(
+            [
+                ("program_path", self.program_path),
+                ("eval_suite_path", self.eval_suite_path),
+            ],
+            [("output_path", self.output_path)],
+        )
 
 
 @dataclass(frozen=True)
@@ -248,9 +257,7 @@ def build_compile_plan(
 # ---------------------------------------------------------------------------
 
 
-_INSTALL_HINT = (
-    "Run: pip install \"soup-cli[compile]\"  (installs dspy-ai / textgrad / gepa)"
-)
+_INSTALL_HINT = 'Run: pip install "soup-cli[compile]"  (installs dspy-ai / textgrad / gepa)'
 
 
 def load_eval_examples(eval_suite_path: str) -> List[dict]:
@@ -323,9 +330,7 @@ def _resolve_program(module: Any) -> Any:
         return module.program
     if hasattr(module, "get_program") and callable(module.get_program):
         return module.get_program()
-    raise ValueError(
-        "program module must expose a `program` attribute or `get_program()`"
-    )
+    raise ValueError("program module must expose a `program` attribute or `get_program()`")
 
 
 def _resolve_metric(
@@ -429,9 +434,7 @@ def _dspy_examples(dspy: Any, module: Any, eval_suite_path: str) -> List[Any]:
         if isinstance(input_keys, (list, tuple)) and input_keys:
             example = example.with_inputs(*input_keys)
         else:
-            inferred = [
-                k for k in ex if k not in ("output", "answer", "completion", "label")
-            ]
+            inferred = [k for k in ex if k not in ("output", "answer", "completion", "label")]
             if inferred:
                 example = example.with_inputs(*inferred)
         out.append(example)
@@ -453,9 +456,7 @@ def _run_gepa(plan: CompilePlan) -> CompileResult:
     try:
         import gepa  # noqa: F401
     except ImportError as exc:
-        raise ImportError(
-            f"GEPA is required for the 'gepa' optimizer. {_INSTALL_HINT}"
-        ) from exc
+        raise ImportError(f"GEPA is required for the 'gepa' optimizer. {_INSTALL_HINT}") from exc
     module = _load_program_module(plan.program_path)
     program = _resolve_program(module)
     examples = load_eval_examples(plan.eval_suite_path)
@@ -475,9 +476,8 @@ def _run_gepa(plan: CompilePlan) -> CompileResult:
                 "define 'task_lm' or 'adapter'."
             )
 
-    reflection_lm = (
-        getattr(module, "reflection_lm", None)
-        or getattr(module, "reflection_model", None)
+    reflection_lm = getattr(module, "reflection_lm", None) or getattr(
+        module, "reflection_model", None
     )
     reflection_strategy = getattr(module, "reflection_strategy", None)
     custom_candidate_proposer = getattr(module, "custom_candidate_proposer", None) or getattr(
