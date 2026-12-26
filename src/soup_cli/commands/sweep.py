@@ -682,10 +682,12 @@ def _run_single(base_cfg, params: dict, run_name: str, config_path: Path) -> dic
 
     cfg = SoupConfig(**config_dict)
 
-    # Detect hardware
-    device, device_name = detect_device()
+    # Detect hardware with backend awareness, as `soup train` does (#423): a mixed
+    # MLX + PyTorch environment must record `mlx` for an MLX arm, not the PyTorch
+    # probe's `mps`. Backend-aware probes keep each arm's record honest (#3749).
+    device, device_name = detect_device(backend=cfg.backend)
     configure_mps_async_load(device)
-    gpu_info = get_gpu_info()
+    gpu_info = get_gpu_info(backend=cfg.backend)
 
     # The same quantization guard `soup train` applies (#423): bitsandbytes cannot run on a
     # CPU, so an arm that asked for 4bit/8bit there trains with none and says so. Per arm,
