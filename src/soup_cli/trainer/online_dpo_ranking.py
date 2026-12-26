@@ -133,7 +133,15 @@ def _is_ranked(rank) -> bool:
 class _PairStep:
     """What one Online DPO step's judge and forward passes produced."""
 
-    def __init__(self) -> None:
+    def __init__(self, model, device) -> None:
+        from accelerate.utils import is_compiled_module
+        from torch.nn.parallel import DistributedDataParallel
+
+        if is_compiled_module(model):
+            model = model._orig_mod
+        self.group = model.process_group if isinstance(model, DistributedDataParallel) else None
+        self.device = device
+        self.scale = 1.0
         self.ranks: Optional[list] = None
         self.keep: Optional[list[bool]] = None
         self.policy = None
@@ -143,13 +151,30 @@ class _PairStep:
 
     def record(self, ranks, n_pairs: int) -> list:
         ranks = list(ranks)
-        if len(ranks) != n_pairs:
-            raise ValueError(
-                f"The Online DPO judge returned {len(ranks)} ranks for {n_pairs} "
-                "completion pairs; it must return exactly one per pair (#1225)."
-            )
         self.ranks = ranks
         self.keep = [_is_ranked(rank) for rank in ranks]
+        kept = sum(self.keep)
+        bad_lengths = int(len(ranks) != n_pairs)
+        world_size = 1
+        if self.group is not None:
+            import torch
+            import torch.distributed as dist
+
+            # A short reply must not leave the other ranks waiting for this collective.
+            counts = torch.tensor([kept, bad_lengths], device=self.device, dtype=torch.long)
+            dist.all_reduce(counts, group=self.group)
+            kept, bad_lengths = counts.tolist()
+            world_size = dist.get_world_size(self.group)
+        if bad_lengths:
+            detail = (
+                f"returned {len(ranks)} ranks for {n_pairs} completion pairs"
+                if len(ranks) != n_pairs
+                else "on another DDP rank returned the wrong number of ranks"
+            )
+            raise ValueError(
+                f"The Online DPO judge {detail}; it must return exactly one per pair (#1225)."
+            )
+        self.scale = n_pairs * world_size / kept if kept else 0.0
         return ranks
 
     def observe(self, logprobs, completion_mask) -> None:
@@ -167,19 +192,21 @@ class _PairStep:
 
         trl's loss is the mean over all ``B`` pairs, and pair ``i`` reaches the
         parameters only through rows ``i`` and ``i + B`` of the policy
-        log-probs. Scaling the ranked rows by ``B / kept`` and zeroing the others
-        gives exactly the gradient of the mean over the ranked pairs.
+        log-probs. With W DDP ranks and N valid pairs across the microstep,
+        scaling the ranked rows by B * W / N cancels both trl's local mean
+        and DDP's division by W. Each valid pair then contributes 1 / N.
         """
         self.hook_ran = True
-        if self.keep is None or all(self.keep):
+        if self.keep is None:
             return None
+        if all(self.keep):
+            return None if self.scale == 1.0 else grad * self.scale
         import torch
 
-        kept = sum(self.keep)
-        if kept == 0:
+        if not any(self.keep):
             return torch.zeros_like(grad)
         rows = torch.tensor(self.keep + self.keep, device=grad.device).unsqueeze(1)
-        return torch.where(rows, grad * (len(self.keep) / kept), torch.zeros_like(grad))
+        return torch.where(rows, grad * self.scale, torch.zeros_like(grad))
 
     def require_complete(self) -> None:
         if self.ranks is None or self.policy is None or self.ref is None or not self.hook_ran:
@@ -251,7 +278,7 @@ class _LossAccount:
     """Micro-batches seen, those with a ranked pair, and the sum of their losses.
 
     A micro-batch is one process's batch in one ``training_step``; its loss is
-    the mean over its ranked pairs, the value trl's step optimises.
+    the mean over its ranked pairs for logging.
     """
 
     def __init__(self) -> None:
@@ -303,9 +330,9 @@ def make_ranked_pairs_trainer(base_cls: type) -> type:
     * a gradient hook on the policy log-probs gives unranked pairs exactly zero
       gradient and makes the rest a mean over the ranked pairs of the batch; a
       batch with no ranked pair adds no gradient (the optimizer still steps,
-      see the module docstring). Under gradient accumulation each micro-batch
-      is averaged over its own ranked pairs, which is what trl would do if the
-      unranked pairs had never been generated;
+      see the module docstring). Ordinary DDP averages across the ranked pairs
+      on every rank in the current microstep. Accumulation still combines those
+      microstep gradients with trl's usual weighting;
     * the returned loss and trl's chosen/rejected statistics describe the
       ranked pairs only; the logged ``loss`` and ``train_loss`` average the
       micro-batches that ranked a pair, and are left out when none did;
@@ -344,7 +371,7 @@ def _make_ranked_pairs_trainer_cached(base_cls: type) -> type:
             judge = self.judge
             if judge is None:
                 return super().training_step(model, inputs, num_items_in_batch)
-            step = _PairStep()
+            step = _PairStep(model, self.accelerator.device)
             stat_sizes = {key: len(values) for key, values in self.stats.items()}
             self._soup_step = step
             self.judge = _RecordingJudge(judge, step)
