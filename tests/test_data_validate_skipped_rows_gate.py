@@ -230,3 +230,23 @@ def test_human_output_without_json_is_unchanged(tmp_path, extension):
     assert code == 0, out
     assert "1/2 rows valid" in out
     assert not out.lstrip().startswith("{")
+
+
+def test_conversion_error_reports_the_source_row(tmp_path, extension):
+    path = tmp_path / f"rows.{extension}"
+    if extension == "jsonl":
+        path.write_text('{"text":"A valid document."}\nnot-json\n[]\n\n{}\n', encoding="utf-8")
+        source_row = 5
+    else:
+        path.write_text('[{"text":"A valid document."}, false, [], {}]', encoding="utf-8")
+        source_row = 4
+
+    args = ("--format", "plaintext", "--min-valid-fraction", "1")
+    code, output = _validate(path, *args)
+    json_code, stdout = _validate_json(path, *args)
+
+    assert code == json_code == 2
+    report = json.loads(stdout)
+    assert (report["valid_rows"], report["total"], report["skipped_rows"]) == (1, 4, 2)
+    assert f"row {source_row}: 'text'" in report["issues"]
+    assert f"row {source_row}: 'text'" in output
