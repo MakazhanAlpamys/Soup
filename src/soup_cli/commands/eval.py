@@ -141,8 +141,35 @@ def benchmark(
     adapter_config = model_path / "adapter_config.json"
     model_arg = str(model_path)
     if adapter_config.exists():
-        adapter_info = json.loads(adapter_config.read_text())
+        try:
+            # utf-8-sig accepts a UTF-8 BOM as well as plain UTF-8, and
+            # decodes as UTF-8 regardless of the process locale (#3681).
+            adapter_info = json.loads(
+                adapter_config.read_text(encoding="utf-8-sig")
+            )
+        except UnicodeDecodeError as exc:
+            # UnicodeDecodeError subclasses ValueError, so it needs its own
+            # branch before the JSON one: a file that is not UTF-8 at all is
+            # a decode failure, not a syntax error.
+            console.print(f"[red]adapter_config.json is not valid UTF-8: {exc}[/]")
+            raise typer.Exit(1) from exc
+        except OSError as exc:
+            console.print(f"[red]Could not read adapter_config.json: {exc}[/]")
+            raise typer.Exit(1) from exc
+        except ValueError as exc:
+            console.print(f"[red]adapter_config.json is not valid JSON: {exc}[/]")
+            raise typer.Exit(1) from exc
+        if not isinstance(adapter_info, dict):
+            console.print("[red]adapter_config.json must contain a JSON object[/]")
+            raise typer.Exit(1)
         base_model = adapter_info.get("base_model_name_or_path", "")
+        if base_model and not isinstance(base_model, str):
+            # _reject_lm_eval_injection below does `"," in value`, so a
+            # non-string base model would crash with a raw TypeError.
+            console.print(
+                "[red]adapter_config.json base_model_name_or_path must be a string[/]"
+            )
+            raise typer.Exit(1)
         if base_model:
             if isinstance(base_model, str):
                 try:
