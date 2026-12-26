@@ -166,8 +166,26 @@ def test_emit_binds_actual_bytes_and_effective_policy(work):
     assert _gate("--forgetting-threshold", "0.2").exit_code == 0
 
 
-@pytest.mark.parametrize("changed", ["adapter", "task", "training", "threshold", "suite", "judge"])
-def test_strict_gate_refuses_input_and_policy_drift(work, changed):
+def _assert_drift_labels(result, labels):
+    assert result.exit_code == 3, (result.output, result.exception)
+    text = " ".join(strip_ansi(result.output).split())
+    assert (
+        f"stale provenance: changed since the evidence was emitted: {labels}. "
+        "Restore what you did not mean to change, or run the evaluation again "
+        "and emit new evidence with --emit-evidence."
+    ) in text
+    assert not Path("verdict.json").exists()
+
+
+@pytest.mark.parametrize(("changed", "labels"), [
+    ("adapter", "adapter files"),
+    ("task", "task-eval file"),
+    ("training", "training source"),
+    ("threshold", "forgetting threshold"),
+    ("suite", "general suites"),
+    ("judge", "task mode, judge model"),
+])
+def test_strict_gate_refuses_input_and_policy_drift(work, changed, labels):
     _produce()
     extra = []
     if changed == "adapter":
@@ -182,9 +200,62 @@ def test_strict_gate_refuses_input_and_policy_drift(work, changed):
             "suite": ["--general-suite", "mini_arithmetic"],
             "judge": ["--task-mode", "judge_score", "--judge-model", "http://localhost:8000"],
         }[changed]
-    result = _gate(*extra)
+    _assert_drift_labels(_gate("--output", "verdict.json", *extra), labels)
+
+
+@pytest.mark.parametrize(("field", "label"), [
+    ("soup_version", "Soup version"),
+    ("scorer_revision", "scorer revision"),
+])
+def test_suite_drift_names_only_the_field(work, field, label):
+    payload = _produce()
+    payload["provenance"]["binding"]["suites"][field] = "previous-fixture-value"
+    (work / "bound.json").write_text(json.dumps(payload), encoding="utf-8")
+
+    result = _gate("--output", "verdict.json")
+
+    _assert_drift_labels(result, label)
+    assert "previous-fixture-value" not in result.output
+
+
+def test_multiple_drift_labels_follow_table_order(work):
+    _produce()
+    (work / "adapter" / "adapter_model.safetensors").write_bytes(b"other weights")
+
+    result = _gate("--output", "verdict.json", "--forgetting-threshold", "0.2")
+
+    _assert_drift_labels(result, "adapter files, forgetting threshold")
+
+
+def test_noise_floor_drift_names_only_the_repeat_count(work):
+    from soup_cli.utils.ship_provenance import check_binding, policy_hash
+
+    payload = _produce()
+    expected = payload["provenance"]["binding"]
+    changed_policy = {**expected["policy"], "noise_floor_runs": 3}
+    payload["provenance"]["binding"] = {
+        **expected, "policy": changed_policy, "policy_sha256": policy_hash(changed_policy),
+    }
+
+    with pytest.raises(ValueError, match=r"emitted: noise-floor runs\. Restore"):
+        check_binding(payload, expected)
+
+
+@pytest.mark.parametrize("also_drift_adapter", [False, True])
+def test_unlisted_binding_difference_uses_generic_refusal(work, also_drift_adapter):
+    payload = _produce()
+    payload["provenance"]["binding"]["extra-fixture-field"] = "extra-fixture-value"
+    (work / "bound.json").write_text(json.dumps(payload), encoding="utf-8")
+    if also_drift_adapter:
+        (work / "adapter" / "adapter_model.safetensors").write_bytes(b"other weights")
+
+    result = _gate("--output", "verdict.json")
+
     assert result.exit_code == 3, (result.output, result.exception)
-    assert "provenance" in strip_ansi(result.output).lower()
+    text = " ".join(strip_ansi(result.output).split())
+    assert "stale provenance: artifact, task, training source, suites or policy differs" in text
+    assert "extra-fixture" not in text
+    assert not (work / "verdict.json").exists()
 
 
 def test_default_gate_preserves_recipe_only_semantics(work):
@@ -237,8 +308,11 @@ def test_caller_training_identity_is_explicit_and_checked(work):
         "sha256": digest, "source": "caller",
     }
     assert _gate("--data-sha256", digest).exit_code == 0
-    assert _gate("--data-sha256", "b" * 64).exit_code == 3
-    assert _gate().exit_code == 3
+    _assert_drift_labels(
+        _gate("--output", "verdict.json", "--data-sha256", "b" * 64),
+        "--data-sha256 value",
+    )
+    _assert_drift_labels(_gate("--output", "verdict.json"), "--data-sha256 value")
 
 
 def test_unknown_composite_source_is_not_a_partial_identity(work):
