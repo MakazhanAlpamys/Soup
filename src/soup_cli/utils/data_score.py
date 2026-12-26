@@ -617,9 +617,11 @@ def load_jsonl_rows(
 
     Over the record cap, both modes raise :class:`JsonlLimitError`; they never
     return part of the file. With ``strict=False`` a line that is not valid
-    JSON or not an object is skipped, and ``on_skip(kind, message)`` (if
-    given) is called for it, ``kind`` being ``"invalid_json"`` or
-    ``"non_object"``. The message names the line, never its contents.
+    JSON, including one nested too deeply to parse, or not an object is
+    skipped, and ``on_skip(kind, message)`` (if given) is called for it,
+    ``kind`` being ``"invalid_json"`` or ``"non_object"``. The message names
+    the line, never its contents. ``strict=True`` raises ``ValueError`` for
+    those unreadable lines, again naming the line and not its contents.
     """
     max_file_bytes = _MAX_FILE_BYTES if max_file_bytes is None else min(
         max_file_bytes, _MAX_FILE_BYTES,
@@ -639,7 +641,7 @@ def load_jsonl_rows(
                 raise JsonlLimitError(f"file exceeds {max_rows} rows")
             try:
                 row = json.loads(line)
-            except json.JSONDecodeError as exc:
+            except (json.JSONDecodeError, RecursionError) as exc:
                 if strict:
                     raise ValueError(f"line {line_number} is not valid JSON") from exc
                 if on_skip is not None:

@@ -251,6 +251,21 @@ def test_on_skip_names_each_kind_without_row_contents():
     assert all("secret-token-123" not in message for _, message in seen)
 
 
+def test_deeply_nested_line_is_skipped_and_reported():
+    nested = "[" * 100_000 + "]" * 100_000
+    _write("in.jsonl", [json.dumps({"text": "keep"}), nested])
+    seen = []
+    rows = data_score.load_jsonl_rows(
+        "in.jsonl", on_skip=lambda kind, message: seen.append((kind, message)),
+    )
+    assert rows == [{"text": "keep"}]
+    assert len(seen) == 1
+    kind, message = seen[0]
+    assert kind == "invalid_json"
+    assert message.startswith("invalid JSON on line 2:")
+    assert nested not in message
+
+
 def test_strict_reader_is_unchanged(cap_of_three):
     _write("in.jsonl", [*_rows(3), "not json"])
     with pytest.raises(data_score.JsonlLimitError, match="file exceeds 3 rows"):
