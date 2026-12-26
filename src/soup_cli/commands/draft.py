@@ -55,11 +55,40 @@ from soup_cli.utils.draft import (
     render_draft_panel,
     same_tokenizer,
 )
-from soup_cli.utils.paths import atomic_write_text, enforce_under_cwd_and_no_symlink
-from soup_cli.utils.terminal import for_terminal, strip_control
+from soup_cli.utils.paths import (
+    atomic_write_text,
+    enforce_under_cwd_and_no_symlink,
+    paste_arg,
+)
+from soup_cli.utils.terminal import for_terminal, strip_control, terminal_text
 
 if TYPE_CHECKING:  # pragma: no cover — typing only, keeps the CLI import light
     from transformers import PreTrainedModel, PreTrainedTokenizerBase
+
+
+def _next_measure_hint(
+    target: object,
+    output: object,
+    *,
+    windows_separators: bool | None = None,
+) -> Text:
+    """Format the follow-up measure command with portable quoting or prose."""
+    if windows_separators is None:
+        windows_separators = os.sep == "\\"
+    spelled_target = paste_arg(target, windows_separators=windows_separators)
+    spelled_output = paste_arg(output, windows_separators=windows_separators)
+    if spelled_target is None or spelled_output is None:
+        return Text(
+            "Next: pass the target and draft paths above as --target and --draft to "
+            "soup draft measure --prompts <p.jsonl>. Quote them for your shell.",
+            style="dim",
+        )
+    return terminal_text(
+        f"Next: soup draft measure --target {spelled_target} "
+        f"--draft {spelled_output} --prompts <p.jsonl>",
+        "dim",
+    )
+
 
 app = typer.Typer(help="Train + measure a speculative-decoding draft model.")
 console = Console()
@@ -725,8 +754,10 @@ def distill(
         else ""
     )
     console.print(
-        f"[bold]Distilling[/] {escape(target)} -> {escape(draft_base)}{mode_note} "
-        f"({len(rows)} rows, ~{steps} steps)"
+        f"[bold]Distilling[/] {for_terminal(target, single_line=True)} -> "
+        f"{for_terminal(draft_base, single_line=True)}{mode_note} "
+        f"({len(rows)} rows, ~{steps} steps)",
+        emoji=False,
     )
     try:
         _run_distill(
@@ -746,15 +777,17 @@ def distill(
     if not no_register:
         register_draft(target, output)
         console.print(
-            f"[green]Registered[/] as the local draft for {escape(target)} — "
-            "`soup serve --auto-spec` will now pick it up."
+            f"[green]Registered[/] as the local draft for "
+            f"{for_terminal(target, single_line=True)} — "
+            "`soup serve --auto-spec` will now pick it up.",
+            emoji=False,
         )
 
     console.print(
-        f"[green]Draft written to[/] {escape(output)}\n"
-        f"[dim]Next: soup draft measure --target {escape(target)} "
-        f"--draft {escape(output)} --prompts <p.jsonl>[/]"
+        f"[green]Draft written to[/] {for_terminal(output, single_line=True)}",
+        emoji=False,
     )
+    console.print(_next_measure_hint(target, output), soft_wrap=True)
 
 
 # ---------------------------------------------------------------------------
