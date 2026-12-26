@@ -1527,7 +1527,11 @@ class StreamPartialRamConfig(BaseModel):
     )
     reserved_bytes: int = Field(
         ge=0, strict=True,
-        description="Host bytes kept for activations and every other consumer; never measured",
+        description=(
+            "Reserve host bytes for other consumers and safety headroom. "
+            "With training.l2l enabled, Soup reserves the RAM activation window separately. "
+            "Otherwise, include activation memory in reserved_bytes."
+        ),
     )
     cache_bytes: int = Field(
         ge=0, strict=True,
@@ -4761,11 +4765,12 @@ class TrainingConfig(BaseModel):
         description=(
             "Experimental: keep a bounded prefix of the decoder layers in host RAM beside "
             "the async SSD reader, under an explicit host envelope. limit_bytes is the "
-            "total the weights may take, reserved_bytes covers activations and every other "
-            "host consumer (it is never measured for you) and cache_bytes caps the "
+            "total allocation envelope. With training.l2l, Soup reserves the maximum "
+            "RAM activation window in addition to reserved_bytes for other host consumers. "
+            "Otherwise reserved_bytes also covers activations. cache_bytes caps the "
             "allocation for the cached layers. Dense Llama, unquantized, task='sft', "
             "stream_source='disk' only; an allocation envelope, not a process-RSS limit. "
-            "Refused beside stream_ram_cache_mb, stream_resident_layers, l2l and "
+            "Refused beside stream_ram_cache_mb, stream_resident_layers and "
             "stream_expert_layout='per_expert'."
         ),
     )
@@ -8704,7 +8709,8 @@ class SoupConfig(BaseModel):
             ("stream_ram_cache_mb", tcfg.stream_ram_cache_mb != 0),
             ("stream_partial_ram", tcfg.stream_partial_ram is not None),
         ):
-            if is_set and tcfg.l2l:
+            # A partial RAM envelope is shared with L2L's activation store (below).
+            if is_set and tcfg.l2l and placement != "stream_partial_ram":
                 raise ValueError(
                     f"training.{placement} cannot be combined with training.l2l: the "
                     f"placement is planned for the ordinary step, and L2L runs a "
@@ -8739,6 +8745,17 @@ class SoupConfig(BaseModel):
                         f"training.{other}: each decides which layers sit in host RAM "
                         f"or VRAM and their combined budget is not measured. Set one "
                         f"of them."
+                    )
+            if tcfg.l2l:
+                if type(tcfg.batch_size) is not int:
+                    raise ValueError(
+                        "training.stream_partial_ram with training.l2l requires a fixed "
+                        "positive integer training.batch_size"
+                    )
+                if tcfg.l2l_spill_dir is not None:
+                    raise ValueError(
+                        "training.l2l_spill_dir cannot be set with training.stream_partial_ram: "
+                        "the shared budget uses RAM-only activations"
                     )
         if tcfg.stream_source == "ram" and tcfg.stream_ram_cache_mb != 0:
             raise ValueError(
