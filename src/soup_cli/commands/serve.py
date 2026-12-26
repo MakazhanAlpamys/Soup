@@ -1069,11 +1069,20 @@ def serve(
         if adapter_map:
             from rich.markup import escape as _esc
 
+            def _set_served_tokenizer(updated) -> None:
+                nonlocal tokenizer
+                tokenizer = updated
+
             try:
                 model_obj, peft_adapter_names = _load_named_adapters(
-                    model_obj, adapter_map
+                    model_obj,
+                    adapter_map,
+                    tokenizer=tokenizer,
+                    model_path=str(model_path),
+                    trust_remote_code=resolved_trust,
+                    on_tokenizer=_set_served_tokenizer,
                 )
-            except Exception as exc:  # noqa: BLE001 — surface any PEFT error
+            except Exception as exc:  # noqa: BLE001 — surface any PEFT or vocab error
                 console.print(
                     f"[red]Failed to load --adapters:[/] {_esc(str(exc))}"
                 )
@@ -1317,6 +1326,7 @@ def serve(
                 else None
             ),
             adapter_dir=runtime_adapter_dir,
+            trust_remote_code=resolved_trust,
         )
 
     console.print(
@@ -1777,15 +1787,10 @@ def _load_model(
     else:
         load_dtype = default_dtype
 
-    console.print("[dim]Loading tokenizer...[/]")
-    tokenizer = AutoTokenizer.from_pretrained(
-        model_path, trust_remote_code=trust_remote_code
-    )
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
     if is_adapter:
         from peft import PeftModel
+
+        from soup_cli.utils.adapter_vocab import prepare_adapter_vocab
 
         console.print(f"[dim]Loading base model: {for_terminal(base_model)}...[/]")
         base = AutoModelForCausalLM.from_pretrained(
@@ -1794,9 +1799,20 @@ def _load_model(
             device_map=device_map,
             dtype=load_dtype,
         )
+        tokenizer = prepare_adapter_vocab(
+            base, model_path, base_model, trust_remote_code=trust_remote_code,
+        )
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
         console.print(f"[dim]Loading LoRA adapter: {model_path}...[/]")
         model_obj = PeftModel.from_pretrained(base, model_path)
     else:
+        console.print("[dim]Loading tokenizer...[/]")
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_path, trust_remote_code=trust_remote_code
+        )
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
         console.print(f"[dim]Loading model: {model_path}...[/]")
         model_obj = AutoModelForCausalLM.from_pretrained(
             model_path,
@@ -1809,7 +1825,15 @@ def _load_model(
     return model_obj, tokenizer
 
 
-def _load_named_adapters(model_obj, adapter_map: Dict[str, str]):
+def _load_named_adapters(
+    model_obj,
+    adapter_map: Dict[str, str],
+    *,
+    tokenizer=None,
+    model_path: Optional[str] = None,
+    trust_remote_code: bool = False,
+    on_tokenizer=None,
+):
     """Load the ``--adapters name=path`` map into ``model_obj`` for hot-swap.
 
     Returns ``(model_obj, adapter_names)``. The returned model is a PeftModel
@@ -1822,18 +1846,66 @@ def _load_named_adapters(model_obj, adapter_map: Dict[str, str]):
     """
     from peft import PeftModel
 
+    from soup_cli.utils.adapter_vocab import (
+        prepare_adapter_vocab,
+        validate_serving_adapter_compat,
+    )
+
     names = list(adapter_map)
+    if not names:
+        model_obj.eval()
+        return model_obj, set()
     already_peft = isinstance(model_obj, PeftModel)
-    for idx, name in enumerate(names):
-        path = adapter_map[name]
-        if idx == 0 and not already_peft:
-            # Wrap the plain base model into a multi-adapter PeftModel.
-            model_obj = PeftModel.from_pretrained(
-                model_obj, path, adapter_name=name
+    if not already_peft:
+        first_name = names[0]
+        first_path = adapter_map[first_name]
+        if hasattr(model_obj, "get_input_embeddings"):
+            base_ref = (
+                model_path
+                or getattr(getattr(model_obj, "config", None), "_name_or_path", None)
+                or ""
             )
-        else:
+            resolved_tokenizer = prepare_adapter_vocab(
+                model_obj,
+                first_path,
+                str(base_ref),
+                base_tokenizer=tokenizer,
+                trust_remote_code=trust_remote_code,
+            )
+            if resolved_tokenizer is not None:
+                tokenizer = resolved_tokenizer
+                if tokenizer.pad_token is None:
+                    tokenizer.pad_token = tokenizer.eos_token
+                if on_tokenizer is not None:
+                    on_tokenizer(tokenizer)
+        for name in names[1:]:
+            validate_serving_adapter_compat(
+                model_obj,
+                adapter_map[name],
+                tokenizer=tokenizer,
+                trust_remote_code=trust_remote_code,
+            )
+        # Wrap the plain base model into a multi-adapter PeftModel only after all pass.
+        model_obj = PeftModel.from_pretrained(
+            model_obj, first_path, adapter_name=first_name
+        )
+        console.print(f"[dim]Loaded adapter '{first_name}' from {first_path}[/]")
+        for name in names[1:]:
+            path = adapter_map[name]
             model_obj.load_adapter(path, adapter_name=name)
-        console.print(f"[dim]Loaded adapter '{name}' from {path}[/]")
+            console.print(f"[dim]Loaded adapter '{name}' from {path}[/]")
+    else:
+        for name in names:
+            validate_serving_adapter_compat(
+                model_obj,
+                adapter_map[name],
+                tokenizer=tokenizer,
+                trust_remote_code=trust_remote_code,
+            )
+        for name in names:
+            path = adapter_map[name]
+            model_obj.load_adapter(path, adapter_name=name)
+            console.print(f"[dim]Loaded adapter '{name}' from {path}[/]")
     model_obj.eval()
     return model_obj, set(names)
 
@@ -1929,19 +2001,33 @@ def _model_has_adapter(model_obj, name: str) -> bool:
     return isinstance(peft_config, Mapping) and name in peft_config
 
 
-def _load_runtime_adapter(model_obj, path: str, name: str):
+def _load_runtime_adapter(
+    model_obj,
+    path: str,
+    name: str,
+    *,
+    tokenizer=None,
+    trust_remote_code: bool = False,
+):
     """Add the LoRA adapter at ``path`` to ``model_obj`` as ``name``; return the model to serve.
 
     A plain model is wrapped in a PeftModel (a new object, which the caller must serve from
     then on); a PeftModel gets the adapter added to itself. The adapter is not activated.
-    Raises on pickle weights (they would execute on load) or any PEFT failure, and a failed
-    add does not leave a half-registered adapter behind.
+    Raises on pickle weights (they would execute on load), incompatible vocabularies, or any
+    PEFT failure, and a failed add does not leave a half-registered adapter behind.
     """
     from peft import PeftModel
 
+    from soup_cli.utils.adapter_vocab import validate_serving_adapter_compat
     from soup_cli.utils.strict_safetensors import assert_safe_top_level_weights
 
     assert_safe_top_level_weights(path)
+    validate_serving_adapter_compat(
+        model_obj,
+        path,
+        tokenizer=tokenizer,
+        trust_remote_code=trust_remote_code,
+    )
     if not isinstance(model_obj, PeftModel):
         model_obj = PeftModel.from_pretrained(model_obj, path, adapter_name=name)
     else:
@@ -2474,6 +2560,7 @@ def _create_app(
     feedback_log_writer=None,
     native_runtime: Any = None,
     draft_uses_uad: Optional[bool] = None,
+    trust_remote_code: bool = False,
 ):
     """Create the FastAPI application with OpenAI-compatible endpoints.
 
@@ -3001,6 +3088,25 @@ def _create_app(
             # Check the victim only after taking the generation lock: admission and
             # activation may have changed its protection while this load was queued.
             with _generation_lock:
+                from soup_cli.utils.adapter_vocab import (
+                    AdapterVocabMismatchError,
+                    validate_serving_adapter_compat,
+                )
+
+                try:
+                    validate_serving_adapter_compat(
+                        model_obj,
+                        resolved,
+                        tokenizer=tokenizer,
+                        trust_remote_code=trust_remote_code,
+                    )
+                except AdapterVocabMismatchError as exc:
+                    logger.warning(
+                        "POST /v1/adapters/load: incompatible vocabulary for adapter %r: %s",
+                        name,
+                        exc,
+                    )
+                    raise HTTPException(status_code=400, detail=str(exc)) from None
                 if len(_runtime_adapters) >= _MAX_RUNTIME_ADAPTERS:
                     _evict_runtime_adapter()
                 try:

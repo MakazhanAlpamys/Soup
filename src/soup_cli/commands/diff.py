@@ -311,12 +311,10 @@ def _load_model(
         requires_remote_code=requires,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trc)
-    if tokenizer.pad_token is None:
-        tokenizer.pad_token = tokenizer.eos_token
-
     if is_adapter:
         from peft import PeftModel
+
+        from soup_cli.utils.adapter_vocab import prepare_adapter_vocab
 
         base = AutoModelForCausalLM.from_pretrained(
             base_model,
@@ -324,8 +322,16 @@ def _load_model(
             device_map=device_map,
             dtype=torch_dtype,
         )
+        tokenizer = prepare_adapter_vocab(
+            base, model_path, base_model, trust_remote_code=trc,
+        )
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
         model_obj = PeftModel.from_pretrained(base, model_path)
     else:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=trc)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
         model_obj = AutoModelForCausalLM.from_pretrained(
             model_path,
             trust_remote_code=trc,

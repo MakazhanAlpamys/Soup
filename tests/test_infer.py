@@ -1446,3 +1446,127 @@ def test_reward_bundle_refused_before_work(
     kwargs = {}
     kwargs[argument] = value
     assert_reward_guard(function, kwargs, first_work_line)
+
+
+@pytest.fixture(scope="module")
+def _infer_vocab_artifacts(tmp_path_factory):
+    import shutil
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    pytest.importorskip("peft")
+    pytest.importorskip("trl")
+    from soup_cli.config.loader import load_config_from_string
+    from soup_cli.trainer.sft import SFTTrainerWrapper
+    from tests._tiny_hf_models import build_llama, build_tokenizer
+
+    root = tmp_path_factory.mktemp("infer-vocab")
+    outputs = {}
+    with torch.random.fork_rng(devices=[]), pytest.MonkeyPatch.context() as patcher:
+        patcher.chdir(root)
+        patcher.setenv("HF_HUB_OFFLINE", "1")
+        patcher.setenv("TRANSFORMERS_OFFLINE", "1")
+        original_post_init = transformers.TrainingArguments.__post_init__
+
+        def cpu_post_init(arguments):
+            arguments.use_cpu = True
+            original_post_init(arguments)
+
+        patcher.setattr(transformers.TrainingArguments, "__post_init__", cpu_post_init)
+        for kind in ("plain", "regular", "special"):
+            torch.manual_seed(34253)
+            base = root / f"base-{kind}"
+            tokenizer = build_tokenizer()
+            tokenizer.chat_template = (
+                "{% for message in messages %}{{ message['role'] + ': ' "
+                "+ message['content'] + eos_token }}{% endfor %}"
+            )
+            base_model = build_llama(tokenizer)
+            base_model.save_pretrained(base)
+            tokenizer.save_pretrained(base)
+            token = "<|infer_new_token|>"
+            extra = {
+                "plain": "",
+                "regular": f"  add_new_tokens: ['{token}']\n",
+                "special": f"  new_special_tokens: ['{token}']\n",
+            }[kind]
+            config = load_config_from_string(
+                f"base: {base.as_posix()}\nbackend: transformers\ntask: sft\n"
+                "data:\n  train: unused.jsonl\n  format: chatml\n  max_length: 64\n"
+                f"  train_on_responses_only: false\n{extra}"
+                "training:\n  epochs: 1\n  batch_size: 1\n  gradient_accumulation_steps: 1\n"
+                "  quantization: none\n  gradient_checkpointing: false\n  warmup_ratio: 0.0\n"
+                "  lr: 0.01\n  save_steps: 1000\n  logging_steps: 1\n"
+                "  lora: {r: 2, alpha: 4, dropout: 0.0, target_modules: [q_proj]}\n"
+                f"output: {kind}\n"
+            )
+            wrapper = SFTTrainerWrapper(config, device="cpu")
+            wrapper.setup({"train": [{"messages": [
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": f"hi {token}"},
+            ]}] * 2})
+            wrapper.train()
+            tok = wrapper.tokenizer
+            inputs = tok(f"hello {token}", return_tensors="pt")
+            wrapper.model.eval()
+            with torch.no_grad():
+                logits = wrapper.model(**inputs).logits.clone()
+            outputs[kind] = SimpleNamespace(
+                base=base,
+                adapter=root / kind,
+                tokenizer=tok,
+                inputs=inputs,
+                logits=logits,
+                embedding=wrapper.model.get_input_embeddings().weight.detach().clone(),
+                head=wrapper.model.get_output_embeddings().weight.detach().clone(),
+                copy_dir=lambda target, src=(root / kind): shutil.copytree(src, target),
+            )
+    return outputs
+
+
+@pytest.mark.parametrize("kind", ["plain", "regular", "special"])
+def test_infer_load_model_restores_vocab_and_weights(
+    _infer_vocab_artifacts, tmp_path, monkeypatch, kind,
+):
+    import torch
+
+    from soup_cli.commands.infer import _load_model
+
+    saved = _infer_vocab_artifacts[kind]
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    monkeypatch.setenv("TRANSFORMERS_OFFLINE", "1")
+    model, tokenizer = _load_model(str(saved.adapter), str(saved.base), "cpu", is_local=True)
+    assert tokenizer.get_vocab() == saved.tokenizer.get_vocab()
+    assert tokenizer.all_special_tokens == saved.tokenizer.all_special_tokens
+    assert torch.equal(model.get_input_embeddings().weight, saved.embedding)
+    assert torch.equal(model.get_output_embeddings().weight, saved.head)
+    with torch.no_grad():
+        torch.testing.assert_close(model(**saved.inputs).logits, saved.logits)
+
+
+def test_infer_load_model_refuses_remapped_vocab_before_peft(
+    _infer_vocab_artifacts, tmp_path, monkeypatch,
+):
+    from unittest.mock import Mock
+
+    from peft import PeftModel
+
+    from soup_cli.commands.infer import _load_model
+
+    saved = _infer_vocab_artifacts["regular"]
+    broken = tmp_path / "broken-adapter"
+    saved.copy_dir(broken)
+    tok_json = broken / "tokenizer.json"
+    data = json.loads(tok_json.read_text(encoding="utf-8"))
+    vocab = data["model"]["vocab"]
+    first, second = [word for word in vocab if word != "<eos>"][:2]
+    vocab[first], vocab[second] = vocab[second], vocab[first]
+    tok_json.write_text(json.dumps(data), encoding="utf-8")
+
+    attach = Mock(side_effect=AssertionError("remapped vocab must not reach PeftModel"))
+    monkeypatch.setattr(PeftModel, "from_pretrained", attach)
+    with pytest.raises(ValueError, match="token ID"):
+        _load_model(str(broken), str(saved.base), "cpu", is_local=True)
+    attach.assert_not_called()

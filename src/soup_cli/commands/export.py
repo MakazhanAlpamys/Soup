@@ -664,6 +664,8 @@ def _merge_adapter(
     from peft import PeftModel
     from transformers import AutoModelForCausalLM, AutoTokenizer
 
+    from soup_cli.utils.adapter_vocab import prepare_adapter_vocab
+
     console.print(f"[dim]Loading base model: {for_terminal(base_model)}...[/]")
     from soup_cli.utils.run_provenance import recorded_base_kwargs
 
@@ -672,12 +674,17 @@ def _merge_adapter(
         console.print(f"[dim]Base revision: {revision_kwargs['revision']} (recorded run)[/]")
     else:
         console.print("[dim]Base revision: unknown (legacy, local source or base override)[/]")
+    tokenizer = AutoTokenizer.from_pretrained(adapter_path, trust_remote_code=trc)
     model = AutoModelForCausalLM.from_pretrained(
         base_model,
         dtype=torch.float16,
         trust_remote_code=trc,
         device_map="cpu",
         **revision_kwargs,
+    )
+    tokenizer = prepare_adapter_vocab(
+        model, adapter_path, base_model,
+        tokenizer=tokenizer, trust_remote_code=trc, revision_kwargs=revision_kwargs,
     )
 
     console.print(f"[dim]Loading LoRA adapter: {adapter_path}...[/]")
@@ -691,8 +698,6 @@ def _merge_adapter(
     try:
         out.mkdir(parents=True, exist_ok=True)
         model.save_pretrained(str(out))
-
-        tokenizer = AutoTokenizer.from_pretrained(adapter_path, trust_remote_code=trc)
         tokenizer.save_pretrained(str(out))
     except BaseException:
         if created and out.exists():
