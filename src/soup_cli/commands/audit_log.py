@@ -11,7 +11,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.text import Text
 
-from soup_cli.utils.audit_log import default_log_path, read_audit_tail, rotate_if_needed
+from soup_cli.utils.audit_log import RotateError, _rotate, default_log_path, read_audit_tail
 from soup_cli.utils.terminal import for_terminal, strip_control
 
 console = Console()
@@ -78,10 +78,19 @@ def rotate_cmd(
     """Force a rotation pass at the current cap."""
     target = path if path is not None else default_log_path()
     try:
-        rotated = rotate_if_needed(target, cap_bytes=cap_mb * 1024 * 1024)
+        rotated = _rotate(target, cap_bytes=cap_mb * 1024 * 1024)
     except (TypeError, ValueError) as exc:
         console.print(f"[red]Rotate failed: {escape(str(exc))}[/]")
         raise typer.Exit(2)
+    except RotateError as exc:
+        # A log over the cap that stayed where it was is a failure, not "nothing to
+        # do": a cron job relying on this pass must hear about it (#3689).
+        if exc.size is None:
+            what = f"{for_terminal(target)} could not be checked against the {cap_mb} MiB cap"
+        else:
+            what = f"{for_terminal(target)} is over the {cap_mb} MiB cap but could not be rotated"
+        console.print(f"[red]Rotate failed: {what}: {for_terminal(str(exc))}[/]", emoji=False)
+        raise typer.Exit(1)
     if rotated:
         console.print(
             f"[green]Rotated {for_terminal(target)} -> {for_terminal(target)}.1[/]", emoji=False
