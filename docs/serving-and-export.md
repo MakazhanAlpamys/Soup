@@ -1233,6 +1233,7 @@ still records the URL it was given.
 - **New Training** — create configs from templates or 188 ready-made recipes, validate, start training with live SSE log streaming and progress bar
 - **Data Explorer** — browse and inspect datasets (JSONL, JSON, CSV, Parquet)
 - **Model Chat** — chat with streaming responses, configurable temperature/top_p/max_tokens, system prompt, adapter selection, markdown rendering, chat export
+- **Export & Deploy** — export fine-tuned models or LoRA adapters to GGUF and register them directly with local Ollama, with first-reply verification
 
 **Live monitoring + enhanced UX:**
 - **Training Live Monitor** — real-time SSE log streaming, live metrics, progress bar with ETA
@@ -1240,11 +1241,15 @@ still records the URL it was given.
 - **Multi-Run Compare** — overlay loss curves from up to 5 runs side-by-side
 - **Chat Upgrade** — SSE streaming via proxy, typing indicator, cancel button, markdown renderer (bold, italic, code blocks), chat export as JSON
 - **Config Builder** — recipe dropdown (188 recipes), config schema API for dynamic form generation
+- **Export to Ollama** — UI deployment flow to convert models/adapters to GGUF, register them with Ollama, and test first reply
 
 Gradient norm is nullable: backends or steps that do not report it store and
 stream `null`, and the Web UI chart leaves a gap instead of drawing a false
 zero. An actually logged `0.0` remains a measured value and appears in the
 terminal panel.
+
+**Export to Ollama in Web UI:**
+The Web UI includes an Export & Deploy view to export fine-tuned models or LoRA adapters into GGUF format (`q4_k_m`, `q8_0`, `f16`), create a Modelfile, register the model with local Ollama, and verify registration with an optional first-reply test prompt. Model paths are constrained to the current working directory, and first-reply verification honors `OLLAMA_HOST` when configured (defaulting port to `11434` and mapping wildcard binds to `127.0.0.1`). Note that export runs `soup export` without `--no-install-deps`, so clicking **Export & Deploy to Ollama** may install missing packages or fetch `llama.cpp` tools automatically.
 
 **Security:** The Web UI generates a random auth token at startup (printed to console). Every private endpoint — mutating (start/stop training, delete runs, inspect data, validate config) and reading (runs, metrics, system, recipes, SSE streams) — requires an `Authorization: Bearer <token>` header. `/` and `/api/health` stay open so the dashboard can load. CORS is restricted to the served origin. Data inspection is sandboxed to the working directory.
 
