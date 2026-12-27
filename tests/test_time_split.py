@@ -147,6 +147,24 @@ def test_embargo_keeps_a_row_exactly_at_its_edge():
     assert _ids(result.train) == [0, 1]
 
 
+def test_fractional_embargo_keeps_rows_exactly_at_both_edges():
+    # 0.07 days is 6,048 seconds; as a float product it is 6048.000000000001,
+    # which dropped the rows sitting exactly on each boundary.
+    test_at = 1780040000
+    rows = [
+        {"id": "far_train", "ts": test_at - 2 * 6048 - 1},
+        {"id": "train_edge", "ts": test_at - 2 * 6048},
+        {"id": "train_inside", "ts": test_at - 2 * 6048 + 1},
+        {"id": "val_edge", "ts": test_at - 6048},
+        {"id": "val_inside", "ts": test_at - 6048 + 1},
+        {"id": "test", "ts": test_at},
+    ]
+    result = split_by_time(rows, 2, 1, "ts", embargo_days=0.07)
+    assert [row["id"] for row in result.train] == ["far_train", "train_edge"]
+    assert [row["id"] for row in result.val] == ["val_edge"]
+    assert result.embargoed == 2
+
+
 def test_embargo_that_empties_train_is_refused():
     with pytest.raises(ValueError, match="no training rows"):
         split_by_time(_rows([1, 2, 3]), 0, 1, "ts", embargo_days=30)
