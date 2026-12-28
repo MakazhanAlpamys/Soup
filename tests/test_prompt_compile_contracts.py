@@ -1351,3 +1351,161 @@ def test_compile_result_score_unmeasured_type_check():
 
     with pytest.raises(TypeError, match="score_unmeasured must be bool"):
         CompileResult("txt", 0.5, 1, True, score_unmeasured="not_bool")
+
+
+# ---------------------------------------------------------------------------
+# --output aliasing an input must be refused at plan time, before the
+# optimizer runs (and under --plan-only), leaving both inputs untouched.
+# ---------------------------------------------------------------------------
+
+
+def _stub_compile_optimizer(monkeypatch, ran):
+    from soup_cli.utils import prompt_compile
+
+    def fake_optimizer(plan):
+        ran.append(plan.output_path)
+        return prompt_compile.CompileResult(
+            program_text="COMPILED", score=0.9, iterations=1, converged=True
+        )
+
+    monkeypatch.setattr(prompt_compile, "_OPTIMIZER_RUN_OVERRIDE", fake_optimizer)
+
+
+def _stub_tool_optimizer(monkeypatch, ran):
+    from soup_cli.utils import compile_tools
+
+    def fake_optimizer(description, examples, optimizer):
+        ran.append(description)
+        return "OPTIMISED"
+
+    monkeypatch.setattr(compile_tools, "_TOOL_OPTIMIZER_OVERRIDE", fake_optimizer)
+
+
+def _compile_inputs(tmp_path, program_name="prog.py"):
+    (tmp_path / program_name).write_text("program = 'Answer briefly.'\n", encoding="utf-8")
+    _suite(tmp_path)
+    return {
+        name: (tmp_path / name).read_bytes() for name in (program_name, "eval.jsonl")
+    }
+
+
+def _tools_inputs(tmp_path):
+    _tools_spec(tmp_path)
+    return {
+        name: (tmp_path / name).read_bytes() for name in ("spec.json", "tools_eval.jsonl")
+    }
+
+
+def _assert_untouched(tmp_path, before):
+    for name, content in before.items():
+        assert (tmp_path / name).read_bytes() == content
+
+
+@pytest.mark.parametrize("output", ["./prog.py", "eval.jsonl"], ids=["program", "eval"])
+def test_compile_output_aliasing_an_input_is_refused_before_the_optimizer(
+    tmp_path, monkeypatch, output
+):
+    monkeypatch.chdir(tmp_path)
+    before = _compile_inputs(tmp_path)
+    ran = []
+    _stub_compile_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app, ["compile", "prog.py", "--eval", "eval.jsonl", "-o", output]
+    )
+    assert res.exit_code == 2, (res.output, repr(res.exception))
+    assert "same file" in _plain(res.output)
+    assert ran == []
+    _assert_untouched(tmp_path, before)
+
+
+def test_compile_default_output_aliasing_the_program_is_refused(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    before = _compile_inputs(tmp_path, "compiled_program.py")
+    ran = []
+    _stub_compile_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app, ["compile", "compiled_program.py", "--eval", "eval.jsonl"]
+    )
+    assert res.exit_code == 2, (res.output, repr(res.exception))
+    assert "same file" in _plain(res.output)
+    assert ran == []
+    _assert_untouched(tmp_path, before)
+
+
+def test_compile_plan_only_refuses_an_output_aliasing_the_program(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    before = _compile_inputs(tmp_path)
+    ran = []
+    _stub_compile_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app,
+        ["compile", "prog.py", "--eval", "eval.jsonl", "-o", "prog.py", "--plan-only"],
+    )
+    assert res.exit_code == 2, (res.output, repr(res.exception))
+    assert ran == []
+    _assert_untouched(tmp_path, before)
+
+
+@pytest.mark.parametrize(
+    "output", ["./spec.json", "tools_eval.jsonl"], ids=["spec", "eval"]
+)
+def test_compile_tools_output_aliasing_an_input_is_refused_before_the_optimizer(
+    tmp_path, monkeypatch, output
+):
+    monkeypatch.chdir(tmp_path)
+    before = _tools_inputs(tmp_path)
+    ran = []
+    _stub_tool_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app, ["compile-tools", "spec.json", "--eval", "tools_eval.jsonl", "-o", output]
+    )
+    assert res.exit_code == 2, (res.output, repr(res.exception))
+    assert "same file" in _plain(res.output)
+    assert ran == []
+    _assert_untouched(tmp_path, before)
+
+
+def test_compile_tools_plan_only_refuses_an_output_aliasing_the_spec(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    before = _tools_inputs(tmp_path)
+    ran = []
+    _stub_tool_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app,
+        ["compile-tools", "spec.json", "--eval", "tools_eval.jsonl",
+         "-o", "spec.json", "--plan-only"],
+    )
+    assert res.exit_code == 2, (res.output, repr(res.exception))
+    assert ran == []
+    _assert_untouched(tmp_path, before)
+
+
+def test_compile_to_a_distinct_output_still_works(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    before = _compile_inputs(tmp_path)
+    ran = []
+    _stub_compile_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app, ["compile", "prog.py", "--eval", "eval.jsonl", "-o", "out.py"]
+    )
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert (tmp_path / "out.py").read_text(encoding="utf-8") == "COMPILED"
+    _assert_untouched(tmp_path, before)
+
+
+def test_compile_tools_to_a_distinct_output_still_works(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    before = _tools_inputs(tmp_path)
+    ran = []
+    _stub_tool_optimizer(monkeypatch, ran)
+    res = CliRunner().invoke(
+        app,
+        ["compile-tools", "spec.json", "--eval", "tools_eval.jsonl", "-o", "out.json"],
+    )
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert _descriptions(tmp_path) == ["OPTIMISED", "OPTIMISED"]
+    _assert_untouched(tmp_path, before)

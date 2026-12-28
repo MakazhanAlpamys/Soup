@@ -19,6 +19,7 @@ from typing import Any, Callable, List, Optional
 from soup_cli.utils.paths import (
     atomic_write_text,
     enforce_under_cwd_and_no_symlink,
+    ensure_distinct_paths,
 )
 
 SUPPORTED_TOOL_OPTIMIZERS: frozenset[str] = frozenset({"textgrad", "gepa"})
@@ -111,6 +112,12 @@ class ToolCompilePlan:
             self, "optimizer", validate_tool_optimizer(self.optimizer)
         )
         _validate_output_path(self.output_path)
+        # Refuse an output naming the spec or eval suite before the
+        # optimizer runs and overwrites an input.
+        ensure_distinct_paths(
+            [("spec", self.spec_path), ("--eval", self.eval_suite_path)],
+            [("--output", self.output_path)],
+        )
 
 
 def build_tool_compile_plan(
