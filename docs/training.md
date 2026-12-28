@@ -317,6 +317,18 @@ training:
   work with. A Ctrl-C still asks the trainer to write one, because that save is requested
   explicitly.
 
+- **Quote the value.** YAML reads an unquoted `no` as a boolean, so `save_strategy: no` is
+  refused with a message that says to write `save_strategy: "no"`.
+- **`save_steps` and `save_strategy` go together.** `save_steps` only counts under
+  `save_strategy: steps`. A non-default `save_steps` beside `epoch` or `no` is refused at load
+  rather than ignored.
+- **Backend and task limits.** MLX uses `save_steps` as an iteration interval.
+  Adapter training writes numbered adapter files. Native MLX full SFT writes
+  standalone model snapshots at optimizer boundaries in zero-padded directories
+  such as `checkpoint-0000200`. MLX and `task: unlearn` both refuse `epoch` and `no`.
+  Unlearning writes no intermediate checkpoints. PPO accepts `steps` and `no` because
+  its trainer does not emit epoch-end callbacks.
+
 ### Verified resume
 
 `training.verified_resume` (default off) refuses a Transformers SFT resume when
@@ -345,21 +357,10 @@ with the current run's before any training state is applied:
   Pre-tokenized, RAFT, vision, audio and layer-streaming runs, and every
   non-Transformers backend, are out of scope for now.
 
-The flag is refused at load on any other task or backend, so it can never sit
+The flag is refused before training on any other task or backend, so it can never sit
 silently ignored. A deliberate new-data continuation is a warm start, not an
 exact continuation: resume without the flag for that, and verified resume will
 not bless it as one.
-- **Quote the value.** YAML reads an unquoted `no` as a boolean, so `save_strategy: no` is
-  refused with a message that says to write `save_strategy: "no"`.
-- **`save_steps` and `save_strategy` go together.** `save_steps` only counts under
-  `save_strategy: steps`. A non-default `save_steps` beside `epoch` or `no` is refused at load
-  rather than ignored.
-- **Backend and task limits.** MLX uses `save_steps` as an iteration interval.
-  Adapter training writes numbered adapter files. Native MLX full SFT writes
-  standalone model snapshots at optimizer boundaries in zero-padded directories
-  such as `checkpoint-0000200`. MLX and `task: unlearn` both refuse `epoch` and `no`.
-  Unlearning writes no intermediate checkpoints. PPO accepts `steps` and `no` because
-  its trainer does not emit epoch-end callbacks.
 
 ## Rewind — which row spiked the loss (`soup rewind`)
 

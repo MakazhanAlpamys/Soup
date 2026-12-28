@@ -53,11 +53,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 RESUME_IDENTITY_VERSION = 1
 RESUME_IDENTITY_FILENAME = "effective_data_identity.json"
@@ -115,7 +118,14 @@ def hash_tokenizer(tokenizer: Any) -> tuple[str, dict[str, Any]]:
     for token, token_id in sorted(vocab.items(), key=lambda item: (item[1], item[0])):
         digest.update(f"{token_id}\0{token}\0".encode("utf-8"))
     template = getattr(tokenizer, "chat_template", None)
-    template_text = template if isinstance(template, str) else ""
+    if isinstance(template, str):
+        template_text = template
+    elif template is None:
+        template_text = ""
+    else:
+        # Named-template dicts (and any other JSON shape) hash canonically
+        # instead of collapsing to the empty template.
+        template_text = json.dumps(template, sort_keys=True, default=str)
     digest.update(b"template\0")
     digest.update(template_text.encode("utf-8"))
     digest.update(b"\0")
@@ -138,6 +148,15 @@ def _hash_jsonable(value: Any) -> str:
     """Hash one JSON value canonically (sorted keys, no whitespace)."""
     encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
+
+
+def _identity_digest(components: dict[str, Any]) -> str:
+    identity = hashlib.sha256()
+    for name in COMPONENTS:
+        identity.update(f"{name}\0".encode("utf-8"))
+        identity.update(str(components[name]).encode("utf-8"))
+        identity.update(b"\0")
+    return identity.hexdigest()
 
 
 def compute_effective_data_identity(
@@ -171,14 +190,9 @@ def compute_effective_data_identity(
         "tokenizer": tokenizer_digest,
         "preparation": preparation_digest,
     }
-    identity = hashlib.sha256()
-    for name in COMPONENTS:
-        identity.update(f"{name}\0".encode("utf-8"))
-        identity.update(str(components[name]).encode("utf-8"))
-        identity.update(b"\0")
     return {
         "version": RESUME_IDENTITY_VERSION,
-        "identity": identity.hexdigest(),
+        "identity": _identity_digest(components),
         "components": components,
         "rows": {"train": train_count, "eval": eval_count},
         "tokenizer": tokenizer_summary,
@@ -222,7 +236,18 @@ def attach_resume_identity_callback(
             if step <= 0:
                 return
             output_dir = getattr(args, "output_dir", None) or self.output_dir
-            write_effective_data_identity(Path(output_dir) / f"checkpoint-{step}", self.manifest)
+            try:
+                write_effective_data_identity(
+                    Path(output_dir) / f"checkpoint-{step}", self.manifest
+                )
+            except OSError as exc:
+                # A missing identity refuses a later verified resume; it
+                # must not take down the run that just saved a checkpoint.
+                logger.warning(
+                    "effective-data identity not written in checkpoint-%s: %s",
+                    step,
+                    exc,
+                )
 
     trainer.add_callback(_ResumeIdentityCallback(output_dir, manifest))
 
@@ -266,7 +291,7 @@ def read_effective_data_identity(directory: str | Path) -> ResumeIdentityRead:
     if not isinstance(manifest, dict):
         return _invalid(f"{RESUME_IDENTITY_FILENAME} is not a JSON object")
     version = manifest.get("version")
-    if version != RESUME_IDENTITY_VERSION:
+    if type(version) is not int or version != RESUME_IDENTITY_VERSION:
         return ResumeIdentityRead(
             status=READ_UNKNOWN_VERSION,
             manifest=None,
@@ -280,14 +305,20 @@ def read_effective_data_identity(directory: str | Path) -> ResumeIdentityRead:
         return _invalid(f"{RESUME_IDENTITY_FILENAME} has no complete 'components' mapping")
     for name in COMPONENTS:
         digest = components[name]
+        if digest is None and name != "eval_rows":
+            return _invalid(
+                f"{RESUME_IDENTITY_FILENAME} component {name!r} has no digest"
+            )
         if digest is not None and (
             not isinstance(digest, str)
             or len(digest) != 64
             or any(ch not in "0123456789abcdef" for ch in digest)
         ):
             return _invalid(f"{RESUME_IDENTITY_FILENAME} component {name!r} is not a sha256 digest")
-    if not isinstance(manifest.get("identity"), str) or len(manifest["identity"]) != 64:
-        return _invalid(f"{RESUME_IDENTITY_FILENAME} has no 'identity' digest")
+    if manifest.get("identity") != _identity_digest(components):
+        return _invalid(
+            f"{RESUME_IDENTITY_FILENAME} identity does not match its components"
+        )
     if not isinstance(manifest.get("rows"), dict):
         return _invalid(f"{RESUME_IDENTITY_FILENAME} has no 'rows' mapping")
     # The refusal message diffs these summaries with .get, so a non-dict

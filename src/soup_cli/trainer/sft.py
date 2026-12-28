@@ -3104,9 +3104,16 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
         ):
             from soup_cli.utils.resume_identity import write_effective_data_identity
 
-            write_effective_data_identity(
-                self._output_dir, self._resume_data_identity
-            )
+            try:
+                write_effective_data_identity(
+                    self._output_dir, self._resume_data_identity
+                )
+            except OSError as exc:
+                console.print(
+                    "[yellow]Effective-data identity not written beside the "
+                    f"final save: {exc}. A verified resume from it will "
+                    "refuse as unverified.[/]"
+                )
         if self._quest_metadata is not None:
             from soup_cli.utils.quest import write_metadata
 

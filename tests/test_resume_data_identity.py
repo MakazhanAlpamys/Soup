@@ -210,6 +210,31 @@ def test_non_dict_tokenizer_summary_is_invalid(tmp_path):
     assert read.status == identity.READ_INVALID
 
 
+def test_identity_must_match_its_components(tmp_path):
+    manifest = _manifest()
+    manifest["components"]["train_rows"] = "0" * 64
+    identity.write_effective_data_identity(tmp_path, manifest)
+    read = identity.read_effective_data_identity(tmp_path)
+    assert read.status == identity.READ_INVALID
+
+
+def test_null_train_component_is_invalid(tmp_path):
+    manifest = _manifest()
+    manifest["components"]["train_rows"] = None
+    identity.write_effective_data_identity(tmp_path, manifest)
+    read = identity.read_effective_data_identity(tmp_path)
+    assert read.status == identity.READ_INVALID
+
+
+def test_named_template_dicts_hash_apart():
+    vocab = {"<pad>": 0, "a": 1}
+    one = _manifest(tokenizer=_FakeTokenizer(vocab, template={"default": "A"}))
+    two = _manifest(tokenizer=_FakeTokenizer(vocab, template={"default": "B"}))
+    empty = _manifest(tokenizer=_FakeTokenizer(vocab, template=""))
+    assert one["components"]["tokenizer"] != two["components"]["tokenizer"]
+    assert one["components"]["tokenizer"] != empty["components"]["tokenizer"]
+
+
 def test_mismatch_message_names_components_and_remedy():
     changed = _manifest(train_dataset=_rows([1, 3, 2], [1, 3, 3, 2]))
     message = identity.describe_mismatch(_manifest(), changed, checkpoint="out/checkpoint-2")
