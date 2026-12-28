@@ -752,6 +752,35 @@ def test_real_native_training_updates_saves_and_evaluates_every_row(
     assert not np.allclose(np.array(encode_texts(loaded, ["a", "b c"])), initial, atol=1e-6)
 
 
+def test_logged_lr_is_the_rate_applied_by_each_update(
+    native, local_base, tmp_path, monkeypatch,
+):
+    """#3691: MLX sets the scheduled rate inside optimizer.update(), so
+    reading it before the call logs the previous update's rate. With linear
+    decay from 0.01 over 4 updates the applied rates are 0.01, 0.0075,
+    0.005 and 0.0025; the old order logged 0.01 twice at the start."""
+    from soup_cli.trainer.mlx_embedding import MLXEmbeddingTrainerWrapper
+
+    monkeypatch.chdir(tmp_path)
+    rows = [{"anchor": a, "positive": b}
+            for a, b in [("a", "d e"), ("b c", "f"), ("c", "g h"), ("d e", "a")]]
+    cfg = training_config(
+        local_base, tmp_path / "output", embedding_loss="cosine",
+        gradient_accumulation_steps=1, optimizer="adamw_torch",
+        scheduler="linear", warmup_ratio=0, logging_steps=1,
+    )
+    trainer = MLXEmbeddingTrainerWrapper(cfg)
+    trainer.setup({"train": rows, "val": []})
+    logged_rows = []
+    tracker = SimpleNamespace(log_metrics=lambda **metrics: logged_rows.append(metrics))
+    result = trainer.train(tracker=tracker, run_id="embedding-lr-test")
+    assert result["total_steps"] == 4
+    assert [row["step"] for row in logged_rows] == [1, 2, 3, 4]
+    assert [row["lr"] for row in logged_rows] == pytest.approx(
+        [0.01, 0.0075, 0.005, 0.0025], rel=1e-6,
+    )
+
+
 @pytest.mark.parametrize("args,expected", [
     (["--resume", "missing"], "--resume is not supported for task 'embedding' on backend 'mlx'"),
     (["--hf-resume"], "--hf-resume is not supported for task 'embedding' on backend 'mlx'"),
