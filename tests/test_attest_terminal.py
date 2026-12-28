@@ -221,6 +221,140 @@ def test_a_registry_import_failure_is_shown_as_typed(monkeypatch, value):
 
 
 # ---------------------------------------------------------------------------
+# soup attest emit: --output / sidecar must not alias the signing key (#3727)
+# ---------------------------------------------------------------------------
+
+
+def _write_key(name: str = "signing-key.pem") -> str:
+    from soup_cli.utils.signing import generate_ed25519_private_pem
+
+    private_pem = generate_ed25519_private_pem()
+    Path(name).write_text(private_pem, encoding="utf-8")
+    return private_pem
+
+
+def test_emit_refuses_output_that_is_the_signing_key():
+    private_pem = _write_key()
+
+    result = _emit(
+        "--sign", "ed25519", "--key", "signing-key.pem", "--output", "./signing-key.pem"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["signing-key.pem"]
+
+
+def test_emit_refuses_sidecar_that_is_the_signing_key():
+    private_pem = _write_key("stmt.json.sig")
+
+    result = _emit("--sign", "ed25519", "--key", "stmt.json.sig", "--output", "stmt.json")
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("stmt.json.sig").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["stmt.json.sig"]
+
+
+def test_emit_refuses_output_that_is_the_env_signing_key(monkeypatch):
+    private_pem = _write_key()
+    monkeypatch.setenv("SOUP_SIGNING_KEY", "signing-key.pem")
+
+    result = _emit("--sign", "ed25519", "--output", "signing-key.pem")
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as SOUP_SIGNING_KEY" in plain(result)
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["signing-key.pem"]
+
+
+def test_emit_refuses_output_hardlinked_to_the_signing_key():
+    private_pem = _write_key()
+    os.link("signing-key.pem", "stmt.json")
+
+    result = _emit(
+        "--sign", "ed25519", "--key", "signing-key.pem", "--output", "stmt.json"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert sorted(os.listdir(".")) == ["signing-key.pem", "stmt.json"]
+
+
+@pytest.mark.requires_symlink
+def test_emit_refuses_output_that_is_the_symlinked_keys_target():
+    private_pem = _write_key("real-key.pem")
+    Path("link-key.pem").symlink_to("real-key.pem")
+
+    result = _emit(
+        "--sign", "ed25519", "--key", "link-key.pem", "--output", "real-key.pem"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("real-key.pem").read_text(encoding="utf-8") == private_pem
+    assert sorted(os.listdir(".")) == ["link-key.pem", "real-key.pem"]
+
+
+def test_emit_refuses_output_that_is_the_env_key_sidecar(monkeypatch):
+    private_pem = _write_key("stmt.json.sig")
+    monkeypatch.setenv("SOUP_SIGNING_KEY", "stmt.json.sig")
+
+    result = _emit("--sign", "ed25519", "--output", "stmt.json")
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as SOUP_SIGNING_KEY" in plain(result)
+    assert Path("stmt.json.sig").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["stmt.json.sig"]
+
+
+def test_emit_refuses_key_alias_for_uppercase_backend():
+    private_pem = _write_key()
+
+    result = _emit(
+        "--sign", "ED25519", "--key", "signing-key.pem", "--output", "signing-key.pem"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["signing-key.pem"]
+
+
+def test_emit_with_distinct_output_still_signs():
+    private_pem = _write_key()
+
+    result = _emit("--sign", "ed25519", "--key", "signing-key.pem", "--output", "stmt.json")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert json.loads(Path("stmt.json").read_text(encoding="utf-8"))["_type"]
+    assert json.loads(Path("stmt.json.sig").read_text(encoding="utf-8"))["backend"] == "ed25519"
+
+
+def test_emit_unsigned_does_not_refuse_output_named_by_unused_key():
+    _write_key()
+
+    result = _emit("--key", "signing-key.pem", "--output", "signing-key.pem")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert json.loads(Path("signing-key.pem").read_text(encoding="utf-8"))["_type"]
+
+
+def test_emit_explicit_key_wins_over_env_key(monkeypatch):
+    private_pem = _write_key()
+    monkeypatch.setenv("SOUP_SIGNING_KEY", "stmt.json")
+
+    result = _emit("--sign", "ed25519", "--key", "signing-key.pem", "--output", "stmt.json")
+
+    assert result.exit_code == 0, (result.output, repr(result.exception))
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert Path("stmt.json.sig").exists()
+
+
+# ---------------------------------------------------------------------------
 # soup attest verify
 # ---------------------------------------------------------------------------
 

@@ -110,7 +110,10 @@ def emit_cmd(
         )
         raise typer.Exit(_EXIT_USAGE)
     if output is not None:
-        from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
+        from soup_cli.utils.paths import (
+            enforce_under_cwd_and_no_symlink,
+            ensure_distinct_paths,
+        )
 
         try:
             enforce_under_cwd_and_no_symlink(output, "--output")
@@ -122,6 +125,23 @@ def emit_cmd(
                 if os.path.isdir(sidecar_path):
                     raise ValueError(
                         "signature sidecar path must name a file, not a directory"
+                    )
+            if normalized_backend == "ed25519":
+                # Writing --output or its sidecar over the private key would
+                # destroy it (#3727). Mirror resolve_signing_key precedence:
+                # --key wins over SOUP_SIGNING_KEY; other backends use no key.
+                key_label, key_path = (
+                    ("--key", key)
+                    if key
+                    else ("SOUP_SIGNING_KEY", os.environ.get("SOUP_SIGNING_KEY"))
+                )
+                if key_path:
+                    ensure_distinct_paths(
+                        [(key_label, key_path)],
+                        [
+                            ("--output", output),
+                            ("signature sidecar", output + _SIGNATURE_SUFFIX),
+                        ],
                     )
         except (TypeError, ValueError) as exc:
             console.print(Text(f"Invalid output: {strip_control(exc)}", style="red"))
