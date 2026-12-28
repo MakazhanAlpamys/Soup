@@ -2724,12 +2724,18 @@ class SFTTrainerWrapper(StreamingSetupMixin, PackedLoraSetupMixin):
             attach_plugin_callback,
             attach_relora_callback,
             prepare_lisa_checkpoint,
+            prepare_relora_checkpoint,
         )
         # LoRA+ optimizer (#724) — build and attach now that the trainer exists.
         attach_loraplus_optimizer(self.trainer, self.config.training)
         # LoRA-FA optimizer (#725) — build and attach now that the trainer exists.
         attach_lorafa_optimizer(self.trainer, self.config.training)
         attach_relora_callback(self.trainer, self.config.training)
+        # ReLoRA training-state resume (#3704): validate the bundle and
+        # restore the accumulated base weights and restart counters before
+        # the Trainer takes another step. No-op without relora_steps or a
+        # resume checkpoint; a bad bundle refuses here.
+        prepare_relora_checkpoint(self.trainer, self.config.training, resume_from_checkpoint)
         # LISA layerwise importance sampling (v0.71.34 #267).
         attach_lisa_callback(self.trainer, self.config.training)
         prepare_lisa_checkpoint(self.trainer, self.config.training, resume_from_checkpoint)
