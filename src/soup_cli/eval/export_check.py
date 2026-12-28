@@ -1156,12 +1156,14 @@ def _extract_completion(stdout: str, prompt: str) -> str:
     The pinned binary always enters its REPL after the first generation, so
     stdout holds the banner, the ``> {prompt}`` echo, the completion, and a
     ``[ Prompt: ... | Generation: ... ]`` stats line. The completion is the
-    text between the echo and the stats line. Raises RuntimeError when the
-    echo is absent, so a format change fails loudly instead of comparing
-    banner text. The raw text is returned as-is, trailing newlines
-    included: the comparison strips them under one rule for both sides
-    (see :func:`_normalize_completion`), so the parser must not strip
-    them first.
+    text between the echo and the stats line, which is the *last* such line:
+    the footer is printed after generation ends, so an earlier lookalike is
+    generated text quoting it and stays in the completion. Raises
+    RuntimeError when the echo is absent, so a format change fails loudly
+    instead of comparing banner text. The raw text is returned as-is,
+    trailing newlines included: the comparison strips them under one rule
+    for both sides (see :func:`_normalize_completion`), so the parser must
+    not strip them first.
     """
     marker = f"> {_echo_prompt(prompt)}\n"
     start = stdout.find(marker)
@@ -1171,9 +1173,9 @@ def _extract_completion(stdout: str, prompt: str) -> str:
             "the binary's output format may have changed."
         )
     rest = stdout[start + len(marker):]
-    end = rest.find("\n[ Prompt:")
+    end = rest.rfind("\n[ Prompt:")
     if end < 0:
-        end = rest.find("\n> \n")
+        end = rest.rfind("\n> \n")
     if end >= 0:
         rest = rest[:end]
     return rest
