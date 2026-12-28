@@ -71,6 +71,20 @@ def test_scorer_returns_none_for_zero_target_rows(tiny_model_dir):
     assert scores[2] > 1.0
 
 
+def test_scorer_returns_none_for_empty_texts(tiny_model_dir):
+    from soup_cli.utils.quality import compute_perplexity_scores
+
+    # Empty strings tokenize to zero tokens. A batch of only empty texts
+    # has zero width and must not reach the model.
+    assert compute_perplexity_scores(["", ""], model_name=tiny_model_dir) == [
+        None,
+        None,
+    ]
+    mixed = compute_perplexity_scores(["", "hello world"], model_name=tiny_model_dir)
+    assert mixed[0] is None
+    assert isinstance(mixed[1], float)
+
+
 def test_score_only_writes_null_for_zero_target_rows(
     tmp_path, monkeypatch, tiny_model_dir
 ):

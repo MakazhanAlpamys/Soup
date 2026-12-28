@@ -57,6 +57,13 @@ def compute_perplexity_scores(
         input_ids = encodings["input_ids"].to(device)
         attention_mask = encodings["attention_mask"].to(device)
 
+        if input_ids.size(1) == 0:
+            # Every text in the batch tokenized to nothing (empty strings):
+            # zero targets each, and a zero-width batch cannot go through
+            # the model at all.
+            scores.extend([None] * len(batch_texts))
+            continue
+
         with torch.no_grad():
             outputs = model(input_ids=input_ids, attention_mask=attention_mask, labels=input_ids)
             # Per-token loss: outputs.loss is mean over all tokens
