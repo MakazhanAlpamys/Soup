@@ -9,9 +9,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import Any, NamedTuple
 
-_SECONDS_PER_DAY = 86400.0
+_SECONDS_PER_DAY = 86400
 #: Numbers below this are refused: years and compact dates (20260102) look like them.
 _SECOND_FLOOR = 1e8
 #: Seconds end here: the year 5138.
@@ -112,7 +113,9 @@ def split_by_time(
     val_at = _start_of_tie(dated, total - test_count - val_count)
     train, val, test = dated[:val_at], dated[val_at:test_at], dated[test_at:]
 
-    gap = embargo_days * _SECONDS_PER_DAY
+    # Decimal(str(...)) keeps a typed 0.07 at exactly 6,048 seconds; the float
+    # product is 6048.000000000001 and drops rows on the boundary.
+    gap = float(Decimal(str(embargo_days)) * _SECONDS_PER_DAY)
     kept_val = [item for item in val if not test or test[0].when - item.when >= gap]
     following = val or test
     kept_train = [item for item in train if following[0].when - item.when >= gap]
