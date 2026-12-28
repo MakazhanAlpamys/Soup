@@ -32,7 +32,10 @@ from dataclasses import dataclass
 from typing import Any, Callable, List, Optional
 
 from soup_cli.utils.jsonl_lines import jsonl_lines
-from soup_cli.utils.paths import enforce_under_cwd_and_no_symlink
+from soup_cli.utils.paths import (
+    enforce_under_cwd_and_no_symlink,
+    ensure_distinct_paths,
+)
 
 # ---------------------------------------------------------------------------
 # Allowlists + bounds
@@ -182,6 +185,12 @@ class CompilePlan:
         )
         validate_max_iters(self.max_iters)
         _validate_output_path(self.output_path)
+        # Refuse an output naming the program or eval suite (including the
+        # default output) before the optimizer runs and overwrites an input.
+        ensure_distinct_paths(
+            [("program", self.program_path), ("--eval", self.eval_suite_path)],
+            [("--output", self.output_path)],
+        )
 
 
 @dataclass(frozen=True)
