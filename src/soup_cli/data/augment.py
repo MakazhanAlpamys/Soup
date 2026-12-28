@@ -31,9 +31,45 @@ def _validate_count(count: int) -> None:
         )
 
 
-def _text_fields(row: dict) -> dict:
-    """Return a copy of ``row`` containing only string fields safe to rewrite."""
-    return {k: v for k, v in row.items() if isinstance(v, str)}
+# Turn lists that carry a row's text: field -> key holding the turn's text.
+# chatml rows (and tool-calling / audio rows, which also keep their text in
+# ``messages``) use ``content``; sharegpt rows use ``value`` (#3708).
+_CHAT_TURN_TEXT_KEYS = {"messages": "content", "conversations": "value"}
+
+
+def _turn_text(turn: object, text_key: str) -> str | None:
+    """The rewritable string in one chat turn, or ``None`` when there is none.
+
+    Only a non-empty string counts: ``None``, an empty string, or a
+    non-string (e.g. a list of content parts) is not rewritable (#3708).
+    """
+    if (
+        isinstance(turn, dict)
+        and isinstance(turn.get(text_key), str)
+        and turn[text_key]
+    ):
+        return turn[text_key]
+    return None
+
+
+def _has_rewritable_text(row: dict) -> bool:
+    """True when the row has any non-empty string the strategies can rewrite.
+
+    A flat non-empty string field counts, as does a non-empty string
+    ``content`` / ``value`` inside a ``messages`` / ``conversations`` turn
+    list. Anything else — numbers, empty strings, ``None`` turn content —
+    is not rewritable, so such a row produces no variant (#3708).
+    """
+    for key, value in row.items():
+        if isinstance(value, str) and value:
+            return True
+        text_key = _CHAT_TURN_TEXT_KEYS.get(key)
+        if text_key is None or not isinstance(value, list):
+            continue
+        for turn in value:
+            if _turn_text(turn, text_key) is not None:
+                return True
+    return False
 
 
 def _apply_rewrite(
@@ -44,6 +80,22 @@ def _apply_rewrite(
     for k, v in row.items():
         if isinstance(v, str) and v:
             new_row[k] = rewrite(v)
+            continue
+        text_key = _CHAT_TURN_TEXT_KEYS.get(k)
+        if text_key is None or not isinstance(v, list):
+            continue
+        # Chat row (#3708): rewrite each turn's text in place, keeping the
+        # role, the turn order and every other key exactly as they were.
+        new_turns = []
+        for turn in v:
+            text = _turn_text(turn, text_key)
+            if text is None:
+                new_turns.append(turn)
+            else:
+                new_turn = dict(turn)
+                new_turn[text_key] = rewrite(text)
+                new_turns.append(new_turn)
+        new_row[k] = new_turns
     return new_row
 
 
@@ -70,14 +122,19 @@ def augment_rephrase(
     """Rephrase each example ``count`` times preserving meaning.
 
     Returns up to ``len(examples) * count`` rows — a variant whose provider
-    call fails is dropped (never written with an unrewritten/empty field);
-    pass ``stats`` to see the call/failure counts (#1274).
+    call fails is dropped (never written with an unrewritten/empty field),
+    and a row with no rewritable text produces no variant at all: it is
+    counted in ``stats.skipped`` instead of being copied unchanged (#3708).
+    Pass ``stats`` to see the call/failure counts (#1274).
     """
     _validate_count(count)
     if stats is None:
         stats = ForgeJudgeStats()
     augmented: list[dict] = []
     for row in examples:
+        if not _has_rewritable_text(row):
+            stats.skipped += 1
+            continue
         for i in range(count):
             def _rewrite(text: str, _i: int = i) -> str:
                 prompt = (
@@ -101,8 +158,10 @@ def augment_translate(
 ) -> list[dict]:
     """Translate each example into every target language.
 
-    A language variant whose provider call fails is dropped; pass ``stats``
-    to see the call/failure counts (#1274).
+    A language variant whose provider call fails is dropped; a row with no
+    rewritable text produces no variant and is counted in ``stats.skipped``
+    instead of being copied unchanged (#3708). Pass ``stats`` to see the
+    call/failure counts (#1274).
     """
     if languages is None:
         langs = list(DEFAULT_LANGUAGES)
@@ -118,6 +177,9 @@ def augment_translate(
         stats = ForgeJudgeStats()
     augmented: list[dict] = []
     for row in examples:
+        if not _has_rewritable_text(row):
+            stats.skipped += 1
+            continue
         for lang in langs:
             def _rewrite(text: str, _lang: str = lang) -> str:
                 prompt = (
@@ -141,8 +203,10 @@ def augment_style(
 ) -> list[dict]:
     """Rewrite each example in multiple tonal styles.
 
-    A style variant whose provider call fails is dropped; pass ``stats`` to
-    see the call/failure counts (#1274).
+    A style variant whose provider call fails is dropped; a row with no
+    rewritable text produces no variant and is counted in ``stats.skipped``
+    instead of being copied unchanged (#3708). Pass ``stats`` to see the
+    call/failure counts (#1274).
     """
     if styles is None:
         target_styles = list(DEFAULT_STYLES)
@@ -158,6 +222,9 @@ def augment_style(
         stats = ForgeJudgeStats()
     augmented: list[dict] = []
     for row in examples:
+        if not _has_rewritable_text(row):
+            stats.skipped += 1
+            continue
         for style in target_styles:
             def _rewrite(text: str, _style: str = style) -> str:
                 prompt = (

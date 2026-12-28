@@ -2364,13 +2364,30 @@ def augment_data(
             f"--provider {provider} ({endpoint}); first error: {stats.first_error}"
         )
 
-    if not augmented and stats.failures:
+    if not augmented and (stats.failures or stats.skipped):
         from rich.markup import escape
 
+        # Nothing produced a variant: every row either failed at the
+        # provider or had no text to rewrite (#3708). Do not write an
+        # output that is just the input again.
+        reasons = []
+        if stats.failures:
+            reasons.append(failure_summary)
+        if stats.skipped:
+            reasons.append(
+                f"{stats.skipped} of {len(data)} row(s) "
+                "had no text to rewrite"
+            )
         console.print(
-            f"[red]No usable rows produced:[/] {escape(failure_summary)}"
+            f"[red]No usable rows produced:[/] {escape('; '.join(reasons))}"
         )
         raise typer.Exit(1)
+
+    skipped_summary = (
+        f"; {stats.skipped} row(s) skipped (no text to rewrite)"
+        if stats.skipped
+        else ""
+    )
 
     # Optional dedup
     if dedup:
@@ -2400,14 +2417,16 @@ def augment_data(
         console.print(
             f"[yellow]Augmentation complete with provider failures:[/] "
             f"{len(data)} → {len(final_rows)} "
-            f"({for_terminal(strategy)} via {for_terminal(provider)})\n"
+            f"({for_terminal(strategy)} via {for_terminal(provider)})"
+            f"{skipped_summary}\n"
             f"  Output: {for_terminal(written)}"
         )
         console.print(f"[yellow]Warning:[/] {escape(failure_summary)}")
     else:
         console.print(
             f"[green]Augmentation complete:[/] {len(data)} → {len(final_rows)} "
-            f"({for_terminal(strategy)} via {for_terminal(provider)})\n"
+            f"({for_terminal(strategy)} via {for_terminal(provider)})"
+            f"{skipped_summary}\n"
             f"  Output: {for_terminal(written)}"
         )
 
