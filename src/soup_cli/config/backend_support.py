@@ -61,11 +61,12 @@ class SupportEntry:
     status: str
     reason: str
     issue: int | None = None
-    #: Does the backend's trainer read this field *in order to warn about it*?
-    #: The guard uses this in both directions: a ``False`` entry that the
-    #: trainer starts reading means the field was wired and the entry is stale
-    #: (this is what happens to ``max_grad_norm`` when #750 lands), and a
-    #: ``True`` entry the trainer stops reading means the warning was deleted.
+    #: Does the backend's trainer name this field, whether to warn about it or
+    #: for another modality sharing the trainer module? The guard uses this in
+    #: both directions: a ``False`` entry that the trainer starts reading means
+    #: the field was wired and the entry is stale (this is what happens to
+    #: ``max_grad_norm`` when #750 lands), and a ``True`` entry the trainer
+    #: stops naming means that read or warning was deleted.
     trainer_reads: bool = False
     active: Callable[[Any], bool] = field(default=_default_active, compare=False, repr=False)
 
@@ -128,9 +129,8 @@ _MLX_SFT: tuple[SupportEntry, ...] = (
 )
 
 
-# Note: The drift guard accepts these unread entries because the text path
-# reads data.train_on_responses_only and data.mask_history in
-# data/sft_format.py and data/loss_mask.py, outside the declared trainer modules.
+# trainer/sft.py names data.mask_history when binding the text run's
+# effective-data identity (#3705), but neither multimodal collator applies it.
 _TRANSFORMERS_VISION_SFT: tuple[SupportEntry, ...] = (
     SupportEntry(
         "data.mask_history",
@@ -138,7 +138,7 @@ _TRANSFORMERS_VISION_SFT: tuple[SupportEntry, ...] = (
         "multimodal vision collator supervises all tokens; mask_history is applied "
         "only by the transformers text label builder",
         issue=1156,
-        trainer_reads=False,
+        trainer_reads=True,
     ),
 )
 
@@ -149,7 +149,7 @@ _TRANSFORMERS_AUDIO_SFT: tuple[SupportEntry, ...] = (
         "audio training supervises all tokens; mask_history is applied "
         "only by the transformers text label builder",
         issue=1156,
-        trainer_reads=False,
+        trainer_reads=True,
     ),
 )
 
