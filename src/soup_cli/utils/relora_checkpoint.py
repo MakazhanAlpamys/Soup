@@ -369,10 +369,12 @@ def read_relora_callback_state(checkpoint_dir: str, policy: Any) -> dict:
             "trainer state has no saved ReLoRA callback state; this "
             "checkpoint was not written by a ReLoRA training-state run"
         )
-    if entry.get("args", {}).get("policy") != _policy_fields(policy):
+    args = entry.get("args")
+    saved_policy = args.get("policy") if isinstance(args, dict) else None
+    if saved_policy != _policy_fields(policy):
         raise ReLoRACheckpointError(
             "saved ReLoRA callback policy "
-            f"{entry.get('args', {}).get('policy')!r} does not match this "
+            f"{saved_policy!r} does not match this "
             f"run's policy {_policy_fields(policy)!r}"
         )
     attributes = entry.get("attributes")
@@ -402,10 +404,22 @@ def read_relora_callback_state(checkpoint_dir: str, policy: Any) -> dict:
             "saved ReLoRA callback state has an invalid warmup position "
             f"{attributes['_warmup_steps_done']!r}"
         )
+    if (
+        attributes["_warmup_steps_total"] is not None
+        and attributes["_warmup_steps_done"] > attributes["_warmup_steps_total"]
+    ):
+        raise ReLoRACheckpointError(
+            "saved ReLoRA callback state has warmup position "
+            f"{attributes['_warmup_steps_done']} past its warmup length "
+            f"{attributes['_warmup_steps_total']}"
+        )
     target_lrs = attributes["_warmup_target_lrs"]
     if target_lrs is not None and (
         not isinstance(target_lrs, list)
-        or not all(isinstance(rate, (int, float)) for rate in target_lrs)
+        or not all(
+            isinstance(rate, (int, float)) and not isinstance(rate, bool)
+            for rate in target_lrs
+        )
     ):
         raise ReLoRACheckpointError(
             "saved ReLoRA callback state has invalid warmup target rates"

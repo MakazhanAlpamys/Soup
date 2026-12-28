@@ -179,6 +179,64 @@ class TestTrainGate:
         assert refusal is not None and "policy" in refusal
 
 
+class TestSavedCallbackStateValidation:
+    """Corrupt trainer_state refuses cleanly, never with AttributeError."""
+
+    def _checkpoint(self, tmp_path: Path, entry: Any) -> Path:
+        checkpoint = tmp_path / "checkpoint-20"
+        checkpoint.mkdir()
+        _write_manifest(checkpoint, _manifest())
+        (checkpoint / "trainer_state.json").write_text(
+            json.dumps(
+                {"global_step": 20, "stateful_callbacks": {"ReLoRACallback": entry}}
+            ),
+            encoding="utf-8",
+        )
+        return checkpoint
+
+    def _entry(self, **attributes: Any) -> dict:
+        saved = {
+            "fire_count": 1,
+            "_warmup_steps_total": 3,
+            "_warmup_steps_done": 1,
+            "_warmup_target_lrs": [0.02],
+        }
+        saved.update(attributes)
+        return {"args": {"policy": dict(POLICY)}, "attributes": saved}
+
+    @pytest.mark.parametrize(
+        "entry",
+        [
+            {"args": "corrupt", "attributes": {}},
+            {"args": None, "attributes": {}},
+        ],
+    )
+    def test_non_dict_callback_args_refuse(self, tmp_path: Path, entry: Any) -> None:
+        from soup_cli.utils.relora_checkpoint import read_relora_callback_state
+
+        checkpoint = self._checkpoint(tmp_path, entry)
+        with pytest.raises(ReLoRACheckpointError, match="callback policy"):
+            read_relora_callback_state(str(checkpoint), POLICY)
+
+    def test_warmup_position_past_its_length_refuses(self, tmp_path: Path) -> None:
+        from soup_cli.utils.relora_checkpoint import read_relora_callback_state
+
+        checkpoint = self._checkpoint(
+            tmp_path, self._entry(_warmup_steps_done=4)
+        )
+        with pytest.raises(ReLoRACheckpointError, match="past its warmup length"):
+            read_relora_callback_state(str(checkpoint), POLICY)
+
+    def test_boolean_target_lr_refuses(self, tmp_path: Path) -> None:
+        from soup_cli.utils.relora_checkpoint import read_relora_callback_state
+
+        checkpoint = self._checkpoint(
+            tmp_path, self._entry(_warmup_target_lrs=[True])
+        )
+        with pytest.raises(ReLoRACheckpointError, match="target rates"):
+            read_relora_callback_state(str(checkpoint), POLICY)
+
+
 # ---------------------------------------------------------------------------
 # torch: the bundle on the issue's tiny fixture
 # ---------------------------------------------------------------------------

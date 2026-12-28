@@ -462,6 +462,15 @@ class _ReLoRACallback_body:  # type: ignore[misc]  # noqa: N801
             save_relora_training_state(model, self, checkpoint_dir, step)
         except Exception as exc:  # noqa: BLE001 — never crash a run over a bundle
             logger.warning("ReLoRA training-state checkpoint not written: %s", exc)
+            if self.console is not None:
+                try:
+                    self.console.print(
+                        "[yellow]ReLoRA training-state checkpoint not written "
+                        f"in checkpoint-{step}: {exc}. This checkpoint cannot "
+                        "resume the run.[/]"
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             try:
                 from soup_cli.utils.relora_checkpoint import RELORA_STATE_FILENAME
 
