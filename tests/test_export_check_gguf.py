@@ -361,6 +361,47 @@ def test_extract_completion_control_char_prompt_matches():
     assert _extract_completion(stdout, "a\x01b") == "completion here\n"
 
 
+def test_extract_completion_keeps_generated_prompt_example_line():
+    """A generated ``[ Prompt: example ]`` line is completion, not footer (#3673)."""
+    stdout = (
+        "> hi\n"
+        "see this:\n"
+        "[ Prompt: example ]\n"
+        "and more\n"
+        "\n[ Prompt: 338.3 t/s | Generation: 1027.6 t/s ]\n\n> \n\nExiting...\n"
+    )
+    assert _extract_completion(stdout, "hi") == (
+        "see this:\n[ Prompt: example ]\nand more\n"
+    )
+
+
+def test_extract_completion_keeps_quoted_timings_line():
+    """A quoted timings line is completion; only the terminal footer is cut."""
+    stdout = (
+        "> hi\n"
+        "quoted:\n"
+        "[ Prompt: 1.0 t/s | Generation: 2.0 t/s ]\n"
+        "real tail\n"
+        "\n[ Prompt: 338.3 t/s | Generation: 1027.6 t/s ]\n\n> \n\nExiting...\n"
+    )
+    assert _extract_completion(stdout, "hi") == (
+        "quoted:\n[ Prompt: 1.0 t/s | Generation: 2.0 t/s ]\nreal tail\n"
+    )
+
+
+def test_extract_completion_ending_with_lookalike_keeps_it():
+    """A completion ending in a lookalike line keeps it; the footer after it goes."""
+    stdout = (
+        "> hi\n"
+        "adapted output\n"
+        "[ Prompt: 1.0 t/s | Generation: 2.0 t/s ]\n"
+        "\n[ Prompt: 338.3 t/s | Generation: 1027.6 t/s ]\n\n> \n\nExiting...\n"
+    )
+    assert _extract_completion(stdout, "hi") == (
+        "adapted output\n[ Prompt: 1.0 t/s | Generation: 2.0 t/s ]\n"
+    )
+
+
 @needs_fake_llama_cli
 def test_gguf_evaluator_returns_completion_and_byte_tokens(tmp_path):
     script = _fake_llama_cli(tmp_path)
@@ -623,6 +664,61 @@ def test_factory_run_with_gguf_exporter_destroyed_delta_fails(tmp_path):
         base_factory=_base_evaluator,
         ref_factory=_ref_evaluator,
         exported_factory=_gguf_factory(tmp_path, force="base"),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is False
+    assert result.verdict == "DELTA_LOST"
+    assert result.delta_lost is True
+
+
+@needs_fake_llama_cli
+def test_factory_gguf_lookalike_completion_exact_match_passes(tmp_path):
+    """An exact match quoting a timings line passes, not DELTA_LOST (#3673)."""
+    lookalike = "adapted output\n[ Prompt: 1.0 t/s | Generation: 2.0 t/s ]\ntail"
+    script = _fake_llama_cli(tmp_path)
+    _set_fake_mode(
+        script,
+        {"completion_bytes": base64.b64encode(lookalike.encode("utf-8")).decode("ascii")},
+    )
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    ref = FunctionModelEvaluator(
+        lambda p: lookalike if "DELTA" in p else "base output",
+        nll_fn=lambda _texts: 1.0,
+    )
+    result = run_export_check_from_factories(
+        base_factory=_base_evaluator,
+        ref_factory=lambda: ref,
+        exported_factory=lambda: make_gguf_evaluator(str(gguf), llama_cli=str(script)),
+        prompts=_PROMPTS,
+    )
+    assert result.passed is True
+    assert result.verdict == "PASS"
+    assert result.rows[0].exact_match_export_ref is True
+
+
+@needs_fake_llama_cli
+def test_factory_gguf_genuine_delta_loss_still_fails_with_lookalike_ref(tmp_path):
+    """A GGUF that really lost the delta still fails when the ref quotes timings."""
+    lookalike = "adapted output\n[ Prompt: 1.0 t/s | Generation: 2.0 t/s ]\ntail"
+    script = _fake_llama_cli(tmp_path)
+    _set_fake_mode(
+        script,
+        {"completion_bytes": base64.b64encode(b"adapted output").decode("ascii")},
+    )
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    base = FunctionModelEvaluator(
+        lambda _p: "adapted output", nll_fn=lambda _texts: 2.0
+    )
+    ref = FunctionModelEvaluator(
+        lambda p: lookalike if "DELTA" in p else "adapted output",
+        nll_fn=lambda _texts: 1.0,
+    )
+    result = run_export_check_from_factories(
+        base_factory=lambda: base,
+        ref_factory=lambda: ref,
+        exported_factory=lambda: make_gguf_evaluator(str(gguf), llama_cli=str(script)),
         prompts=_PROMPTS,
     )
     assert result.passed is False
