@@ -752,6 +752,99 @@ def test_real_native_training_updates_saves_and_evaluates_every_row(
     assert not np.allclose(np.array(encode_texts(loaded, ["a", "b c"])), initial, atol=1e-6)
 
 
+def test_logged_lr_order_without_mlx(monkeypatch, tmp_path):
+    """#3691 ordering on any runner, no MLX installed: a fake optimizer sets
+    its scheduled rate inside update(), the way MLX does, and the loop must
+    log the rate each update applied. Reading before update() logs the
+    previous rate, so the first two values would both be 0.01. The real-MLX
+    test below covers the same sequence on Apple Silicon."""
+    import types
+
+    from soup_cli.trainer import mlx_embedding as embedding_module
+
+    applied_rates = [0.01, 0.0075, 0.005, 0.0025]
+
+    class FakeOptimizer:
+        def __init__(self):
+            self.learning_rate = applied_rates[0]
+            self.state = {}
+            self.applied = []
+            self._schedule = iter(applied_rates)
+
+        def update(self, model, gradients):
+            self.learning_rate = next(self._schedule)
+            self.applied.append(self.learning_rate)
+
+    optimizer = FakeOptimizer()
+
+    def fake_module(name, **attrs):
+        module = types.ModuleType(name)
+        for attr, value in attrs.items():
+            setattr(module, attr, value)
+        monkeypatch.setitem(sys.modules, name, module)
+
+    fake_module("mlx")
+    fake_module("mlx.core", eval=lambda *args: None)
+    fake_module(
+        "soup_cli.trainer.mlx_optim",
+        plan_optimizer=lambda **kwargs: SimpleNamespace(
+            warnings=[], as_metadata=lambda: {},
+        ),
+        build_optimizer=lambda plan: optimizer,
+    )
+    fake_module(
+        "soup_cli.trainer.mlx_sft",
+        _clipping_optimizer=lambda opt, _max_norm: opt,
+        _LossWatchdog=object,
+        scheduled_eval_updates=lambda total, steps: [],
+    )
+    fake_module(
+        "soup_cli.utils.mlx",
+        restore_rng=lambda state: None,
+        rng_snapshot=lambda: None,
+    )
+    fake_module(
+        "soup_cli.utils.mlx_embedding_io",
+        save_embedding_encoder=lambda output, model, tokenizer, contract: {
+            "completed_updates": contract["completed_updates"],
+        },
+    )
+    fake_module(
+        "soup_cli.utils.seeding",
+        resolve_training_seed=lambda tcfg: 0,
+    )
+    monkeypatch.setattr(
+        embedding_module, "accumulated_gradients", lambda *args: (0.5, {}),
+    )
+
+    trainer = embedding_module.MLXEmbeddingTrainerWrapper(
+        embedding_config(batch_size=2, lr=0.01, logging_steps=1),
+    )
+    trainer.model = SimpleNamespace(train=lambda *args: None, parameters=lambda: {})
+    trainer.tokenizer = SimpleNamespace(pad_token_id=0)
+    trainer.train_rows = [
+        {"anchor": "a", "positive": "b"}, {"anchor": "c", "positive": "d"},
+    ]
+    trainer.val_rows = []
+    trainer.validation_groups = []
+    trainer.kind = "cosine"
+    trainer.batch_size = 2
+    trainer.base = {}
+    trainer.targets = []
+    trainer.data_seed = 0
+    trainer.output = tmp_path / "output"
+    trainer.windows = [
+        {"chunks": [[0, 1]], "epoch": 1, "end_epoch": False} for _ in range(4)
+    ]
+    logged_rows = []
+    tracker = SimpleNamespace(log_metrics=lambda **metrics: logged_rows.append(metrics))
+    result = trainer.train(tracker=tracker, run_id="embedding-lr-order-test")
+    assert result["total_steps"] == 4
+    assert [row["step"] for row in logged_rows] == [1, 2, 3, 4]
+    assert optimizer.applied == applied_rates
+    assert [row["lr"] for row in logged_rows] == applied_rates
+
+
 def test_logged_lr_is_the_rate_applied_by_each_update(
     native, local_base, tmp_path, monkeypatch,
 ):
