@@ -86,6 +86,9 @@ for i, a in enumerate(args):
     if a == "-f" and i + 1 < len(args):
         with open(args[i + 1], encoding="utf-8") as fh:
             prompt = fh.read()
+# The real binary removes one final LF when it reads the -f file.
+if prompt.endswith("\\n"):
+    prompt = prompt[:-1]
 
 forced = mode.get("force")
 if forced == "base":
@@ -498,6 +501,68 @@ def test_gguf_evaluator_crlf_prompt(tmp_path):
     evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
     out = evaluator.generate("first\r\nsecond DELTA", max_new_tokens=8)
     assert out.text.strip() == "adapted output"
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "hello",
+        "hello\n",
+        "hello\n\n",
+        "line one\nline two",
+        "line one\nline two\n",
+        "first\r\nsecond\r\n",
+        "-nonsense\n",
+        "@file\n",
+    ],
+    ids=[
+        "zero-trailing-lf",
+        "one-trailing-lf",
+        "two-trailing-lf",
+        "multiline",
+        "multiline-trailing-lf",
+        "crlf-trailing",
+        "leading-dash-trailing-lf",
+        "at-file-trailing-lf",
+    ],
+)
+def test_gguf_evaluator_prompt_file_adds_one_transport_newline(
+    monkeypatch, tmp_path, prompt
+):
+    """The prompt file carries the prompt plus one transport LF (#3667).
+
+    The pinned llama-cli removes one final LF when it reads the ``-f``
+    file, so writing the prompt unchanged loses a trailing LF from the
+    prompt the model sees and from its echo, and the echo check then
+    fails. The extra LF is the one the binary removes; the echo check
+    still uses the original prompt. The mock below plays the binary:
+    it captures the file payload, drops one final LF, and echoes what
+    is left, with the universal-newline decoding subprocess text mode
+    applies to stdout.
+    """
+    script = _fake_llama_cli(tmp_path)
+    gguf = tmp_path / "model.gguf"
+    gguf.write_bytes(b"dummy")
+    captured = {}
+
+    def fake_run(argv, **_kwargs):
+        payload = Path(argv[argv.index("-f") + 1]).read_bytes()
+        captured["argv"] = argv
+        captured["payload"] = payload
+        received = payload[:-1] if payload.endswith(b"\n") else payload
+        stdout = (
+            f"> {received.decode('utf-8')}\ncompletion\n\n"
+            "[ Prompt: 1.0 t/s | Generation: 1.0 t/s ]\n"
+        )
+        stdout = stdout.replace("\r\n", "\n").replace("\r", "\n")
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr("soup_cli.eval.export_check.subprocess.run", fake_run)
+    evaluator = make_gguf_evaluator(str(gguf), llama_cli=str(script))
+    out = evaluator.generate(prompt, max_new_tokens=8)
+    assert captured["payload"] == (prompt + "\n").encode("utf-8")
+    assert prompt not in captured["argv"]
+    assert out.text == "completion\n"
 
 
 @needs_fake_llama_cli
