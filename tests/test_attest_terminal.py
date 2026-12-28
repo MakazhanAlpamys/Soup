@@ -269,6 +269,60 @@ def test_emit_refuses_output_that_is_the_env_signing_key(monkeypatch):
     assert os.listdir(".") == ["signing-key.pem"]
 
 
+def test_emit_refuses_output_hardlinked_to_the_signing_key():
+    private_pem = _write_key()
+    os.link("signing-key.pem", "stmt.json")
+
+    result = _emit(
+        "--sign", "ed25519", "--key", "signing-key.pem", "--output", "stmt.json"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert sorted(os.listdir(".")) == ["signing-key.pem", "stmt.json"]
+
+
+@pytest.mark.requires_symlink
+def test_emit_refuses_output_that_is_the_symlinked_keys_target():
+    private_pem = _write_key("real-key.pem")
+    Path("link-key.pem").symlink_to("real-key.pem")
+
+    result = _emit(
+        "--sign", "ed25519", "--key", "link-key.pem", "--output", "real-key.pem"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("real-key.pem").read_text(encoding="utf-8") == private_pem
+    assert sorted(os.listdir(".")) == ["link-key.pem", "real-key.pem"]
+
+
+def test_emit_refuses_output_that_is_the_env_key_sidecar(monkeypatch):
+    private_pem = _write_key("stmt.json.sig")
+    monkeypatch.setenv("SOUP_SIGNING_KEY", "stmt.json.sig")
+
+    result = _emit("--sign", "ed25519", "--output", "stmt.json")
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as SOUP_SIGNING_KEY" in plain(result)
+    assert Path("stmt.json.sig").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["stmt.json.sig"]
+
+
+def test_emit_refuses_key_alias_for_uppercase_backend():
+    private_pem = _write_key()
+
+    result = _emit(
+        "--sign", "ED25519", "--key", "signing-key.pem", "--output", "signing-key.pem"
+    )
+
+    assert result.exit_code == 2, (result.output, repr(result.exception))
+    assert "same file as --key" in plain(result)
+    assert Path("signing-key.pem").read_text(encoding="utf-8") == private_pem
+    assert os.listdir(".") == ["signing-key.pem"]
+
+
 def test_emit_with_distinct_output_still_signs():
     private_pem = _write_key()
 
