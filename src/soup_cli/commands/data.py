@@ -859,7 +859,7 @@ def filter_data(
             style="yellow", markup=False, highlight=False, emoji=False,
         )
 
-    def _by_row(scores: list[float]) -> list[Optional[float]]:
+    def _by_row(scores: list[Optional[float]]) -> list[Optional[float]]:
         out: list[Optional[float]] = [None] * len(data)
         for idx, score in zip(scored_idx, scores):
             out[idx] = score
@@ -923,7 +923,8 @@ def filter_data(
         remove = coherence_by_row[idx] is None  # not scored: no --field value
         if perplexity is not None and perplexity_by_row is not None:
             ppl = perplexity_by_row[idx]
-            if ppl is not None and ppl > perplexity:
+            # No score (zero causal targets) cannot pass a threshold check.
+            if ppl is None or ppl > perplexity:
                 remove = True
         coh = coherence_by_row[idx]
         if coherence is not None and coh is not None and coh < coherence:
@@ -954,8 +955,9 @@ def filter_data(
         f"Output: [bold]{for_terminal(out_path)}[/]"
     )
     # Averages are over the scored rows only.
-    if perplexity is not None and perplexity_scores:
-        avg_ppl = sum(perplexity_scores) / len(perplexity_scores)
+    scored_ppl = [p for p in (perplexity_scores or []) if p is not None]
+    if perplexity is not None and scored_ppl:
+        avg_ppl = sum(scored_ppl) / len(scored_ppl)
         console.print(f"Avg perplexity: [bold]{avg_ppl:.1f}[/] (threshold: {perplexity})")
     if coherence is not None and coherence_scores:
         avg_coh = sum(coherence_scores) / len(coherence_scores)
