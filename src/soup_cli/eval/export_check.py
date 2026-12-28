@@ -1222,11 +1222,15 @@ class LlamaCppGGUFBackendEvaluator:
     instead (see :func:`_compare_one`), because byte offsets are not
     token offsets.
 
-    The prompt file is written with ``newline=""`` so a multiline prompt
-    reaches the binary exactly as the HF stages see it: without it, the
-    file write would translate ``\\n`` to ``\\r\\n`` on Windows. And the
-    binary's output is decoded as UTF-8 with replacement characters
-    (``encoding="utf-8"``, ``errors="replace"``): llama-cli prints UTF-8,
+    The prompt file holds the prompt plus one transport ``\\n``: the
+    binary removes one final LF when it reads the file, so the extra LF
+    is the one removed and the model sees the prompt byte for byte,
+    trailing newlines included. The file is written with ``newline=""``
+    so a multiline prompt reaches the binary exactly as the HF stages
+    see it: without it, the file write would translate ``\\n`` to
+    ``\\r\\n`` on Windows. And the binary's output is decoded as UTF-8
+    with replacement characters (``encoding="utf-8"``,
+    ``errors="replace"``): llama-cli prints UTF-8,
     and the locale code page on Windows would otherwise change a
     non-ASCII completion or raise on an undefined byte.
     """
@@ -1260,7 +1264,10 @@ class LlamaCppGGUFBackendEvaluator:
             return GenerationOutput(text="", token_ids=[])
         # The prompt goes through a temp file (see the class docstring):
         # it must never appear in argv, where a leading ``-`` or ``@file``
-        # would be read as an option. The file holds the exact prompt and
+        # would be read as an option. The file holds the prompt plus one
+        # transport ``\n``, because the binary removes one final LF reading the
+        # file, so that LF, not one of the prompt's own, is removed and
+        # the echo check below still uses the original prompt. The file
         # is removed after the run, even when the run fails or times out.
         # ``newline=""`` keeps ``\n`` as ``\n``: without it the write
         # translates newlines to ``\r\n`` on Windows and the binary sees a
@@ -1269,7 +1276,7 @@ class LlamaCppGGUFBackendEvaluator:
             mode="w", encoding="utf-8", newline="", suffix=".txt", delete=False
         )
         try:
-            prompt_file.write(prompt)
+            prompt_file.write(prompt + "\n")
             prompt_file.close()
             argv = [
                 self._llama_cli,
