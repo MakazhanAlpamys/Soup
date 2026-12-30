@@ -196,9 +196,3 @@ class TestTheNotebookRunsOnAModernHostedRuntime:
             "CUDA_VISIBLE_DEVICES is only read when CUDA initialises, so it must be "
             "set in a cell at or before the first cell that imports torch"
         )
-
-    def test_the_install_cell_caps_huggingface_hub_below_the_shared_blob_store(self):
-        # huggingface_hub >= 1.32 keeps Xet blobs in a cache-wide store that
-        # soup-cli 0.75.0 treats as an escape (#1509). Drop this assertion together
-        # with the pin when the notebook moves to a release that carries the fix.
-        assert re.search(r"huggingface-hub\s*<\s*1\.32", _install_cell_source())
