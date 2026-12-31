@@ -1198,6 +1198,14 @@ On the transformers and unsloth backends, `task: sft` with
 `modality: vision` or `audio` it is accepted but not applied: those rows are
 built by the vision and audio preparers, which never read it (#1156).
 
+For consecutive assistant messages in transformers and unsloth text SFT, the
+last assistant message alone trains, even when a tool message follows it.
+Soup checks that the tokens before that message match the start of the full
+conversation. If the template rewrites that prefix, Soup refuses the row.
+Existing pre-tokenized caches keep their old labels. Stop any readers of
+an affected cache, then run `soup data preprocess soup.yaml --yes` with
+the original preprocessing config and output directory to replace it.
+
 **Native MLX text SFT:** `mask_history` selects the last actual assistant message,
 including consecutive assistant turns and a conversation ending in a tool turn.
 All earlier context remains in the input. The existing native response-only rule
