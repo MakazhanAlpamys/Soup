@@ -163,6 +163,47 @@ class TestTrainedTokenCounts:
         assert any(a == IGNORE_INDEX and b != IGNORE_INDEX for a, b in zip(on, off))
 
 
+# Some templates mark the entire assistant message, including both delimiters.
+# With two adjacent assistant messages their generation spans touch.
+_WHOLE_MESSAGE = (
+    "{% for m in messages %}{% if m['role'] == 'assistant' %}"
+    "{% generation %}<|assistant|> {{ m['content'] }} <|end|>{% endgeneration %}"
+    "{% else %}<|{{ m['role'] }}|> {{ m['content'] }} <|end|>{% endif %}{% endfor %}"
+)
+
+
+@pytest.mark.parametrize(
+    "template", [_BODY, _BODY_WITH_GENERATION, _WHOLE_MESSAGE],
+    ids=["incremental", "content_mask", "whole_message_mask"],
+)
+@pytest.mark.parametrize("trailing_tool", [False, True])
+def test_consecutive_assistants_keep_only_the_last_message(
+    template: str, trailing_tool: bool
+) -> None:
+    from soup_cli.data.loss_mask import build_assistant_only_labels
+
+    tok = _tokenizer(template)
+    messages = [*_TWO_TURN[:2], _TWO_TURN[-1]]
+    if trailing_tool:
+        messages.append({"role": "tool", "content": "Thanks"})
+    off = build_assistant_only_labels(messages, tok)
+    on = build_assistant_only_labels(messages, tok, mask_history=True)
+
+    assert on["input_ids"] == off["input_ids"]
+    assert tok.convert_tokens_to_ids("Hello") in _trained(off["labels"])
+    expected = _labels(tok, [_TWO_TURN[0], *messages[2:]], mask_history=False)
+    assert tok.convert_tokens_to_ids("Four") in _trained(expected)
+    assert _trained(on["labels"]) == _trained(expected)
+
+
+def test_consecutive_assistants_refuse_an_unstable_boundary() -> None:
+    tok = _tokenizer(_WHOLE_MESSAGE + "<s>")
+    messages = [*_TWO_TURN[:2], _TWO_TURN[-1]]
+    assert _trained(_labels(tok, messages, mask_history=False))
+    with pytest.raises(ValueError, match="mask_history.*prefix-stable"):
+        _labels(tok, messages, mask_history=True)
+
+
 class TestBothBranchesRan:
     """The parametrisation above is worthless if both ids resolve to the same
     branch, so pin which one each template takes."""

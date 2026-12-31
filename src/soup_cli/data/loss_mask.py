@@ -270,6 +270,28 @@ def keep_only_the_last_assistant_turn(labels: list[int]) -> list[int]:
     return [IGNORE_INDEX] * (index + 1) + labels[index + 1:]
 
 
+def _mask_assistant_history(
+    messages: Sequence[dict], tokenizer: Any, input_ids: list[int], labels: list[int]
+) -> list[int]:
+    """Separate adjacent assistant messages even when their trained spans touch."""
+    last = max(
+        (i for i, msg in enumerate(messages) if msg.get("role") == "assistant"),
+        default=-1,
+    )
+    if last < 1 or messages[last - 1].get("role") != "assistant":
+        return keep_only_the_last_assistant_turn(labels)
+
+    # A single run can cover both messages. Only render the extra prefix in
+    # this case, and keep the template's own mask within the last message.
+    prefix = _tokenize_only(tokenizer, messages[:last])
+    if input_ids[:len(prefix)] != prefix:
+        raise ValueError(
+            "data.mask_history needs a prefix-stable template to separate "
+            "consecutive assistant messages"
+        )
+    return [IGNORE_INDEX] * len(prefix) + labels[len(prefix):]
+
+
 def build_assistant_only_labels(
     messages: Sequence[dict],
     tokenizer: Any,
@@ -329,7 +351,7 @@ def build_assistant_only_labels(
             for tok, flag in zip(input_ids, mask)
         ]
         if mask_history:
-            labels = keep_only_the_last_assistant_turn(labels)
+            labels = _mask_assistant_history(messages, tokenizer, input_ids, labels)
         return _truncate(input_ids, labels, max_length)
 
     # --- Fallback: incremental delta ---
@@ -357,7 +379,7 @@ def build_assistant_only_labels(
                     extra += 1
         prev_len = new_len
     if mask_history:
-        labels = keep_only_the_last_assistant_turn(labels)
+        labels = _mask_assistant_history(messages, tokenizer, full_ids, labels)
     return _truncate(full_ids, labels, max_length)
 
 
