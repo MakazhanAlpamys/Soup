@@ -250,7 +250,7 @@ def doctor(
                 issues.append(f'Upgrade {pkg_name}: pip install "{pkg_name}>={min_ver}"')
                 fix_parts.append(f'"{pkg_name}>={min_ver}"')
             table.add_row(pkg_name, escape(f"[{extra_name}]"), version_str, f">={min_ver}", status)
-        if missing_pkgs:
+        if missing_pkgs and not (extra_name == "train" and _is_mlx_only_install()):
             all_missing = len(missing_pkgs) == len(members)
             missing_list = ", ".join(missing_pkgs)
             if extra_name == "train":
@@ -476,6 +476,24 @@ def _get_mlx_info() -> dict:
         return get_mlx_info()
     except Exception:  # noqa: BLE001
         return {"available": False}
+
+
+def _is_mlx_only_install() -> bool:
+    """Whether this is a complete ``[mlx]`` install with no other ``[train]`` package.
+
+    ``[mlx]`` installs transformers itself and MLX training needs nothing else
+    from ``[train]``, so that one shared package is not a broken ``[train]`` (#3782).
+    """
+    installed = [
+        pkg_name
+        for import_name, pkg_name, _ in dict(EXTRA_GROUPS)["train"]
+        if _installed_version_str(import_name, pkg_name) is not None
+    ]
+    return (
+        installed == ["transformers"]
+        and bool(_get_mlx_info().get("available"))
+        and _installed_version_str("mlx_lm", "mlx-lm") is not None
+    )
 
 
 def _check_mlx():
@@ -731,14 +749,16 @@ def _check_gpu():
         # #3266 - PyTorch is needed for the GPU check and for training with the
         # transformers or unsloth backend; core commands and MLX training run
         # without it, so this is not an error.
-        train_install = escape('pip install "soup-cli[train]"')
+        train_hint = ""
+        if not _is_mlx_only_install():
+            train_install = escape('pip install "soup-cli[train]"')
+            train_hint = f"\nFor training: {train_install} (see the summary below)"
         console.print(
             Panel(
                 "Backend:  [yellow]not checked (PyTorch not installed)[/]\n"
                 "[dim]The GPU check needs PyTorch, and so does training with the "
                 "transformers or unsloth backend. Core commands and MLX training "
-                "run without it.\n"
-                f"For training: {train_install} (see the summary below)[/]",
+                f"run without it.{train_hint}[/]",
                 title="GPU",
             )
         )
