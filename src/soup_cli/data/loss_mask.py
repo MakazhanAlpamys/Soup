@@ -337,13 +337,33 @@ def build_assistant_only_labels(
     labels: list[int] = [IGNORE_INDEX] * len(full_ids)
     prev_len = 0
     cumulative: list[dict] = []
+    deferred: list[dict] = []
     for msg in messages:
         cumulative.append(msg)
         if msg.get("role") != "assistant" and not _has_user_turn(cumulative):
             # Do not feed a transient system/developer-only prefix to native
             # templates that require a user query (#540). Those tokens remain
             # ignored and are included in the first renderable user prefix.
+            deferred.append(msg)
             continue
+        if deferred and msg.get("role") == "assistant":
+            # The deferred leading context shares this render with the assistant
+            # turn, and ``prev_len`` still sits before it, so un-masking the
+            # shared render would put the system/developer prefix into the loss
+            # ([system, assistant] with no user turn anywhere). Render everything
+            # before the assistant turn to find the real boundary. When the
+            # template will not render that prefix on its own, the boundary
+            # cannot be located: refuse the row instead of training the prefix.
+            try:
+                prev_len = len(_tokenize_only(tokenizer, cumulative[:-1]))
+            except Exception as exc:  # noqa: BLE001 — any template refusal means no boundary
+                raise ValueError(
+                    "cannot mask the leading system/developer context of a "
+                    "user-less conversation with this chat template: the row "
+                    "would train the system prefix. Add a user turn, or switch "
+                    "to a template with {% generation %} markers."
+                ) from exc
+            deferred.clear()
         rendered = _tokenize_only(tokenizer, cumulative)
         new_len = len(rendered)
         if msg.get("role") == "assistant":
@@ -355,6 +375,8 @@ def build_assistant_only_labels(
                 while extra < len(full_ids) and full_ids[extra] == eos_token_id:
                     labels[extra] = full_ids[extra]
                     extra += 1
+        else:
+            deferred.clear()
         prev_len = new_len
     if mask_history:
         labels = keep_only_the_last_assistant_turn(labels)

@@ -319,6 +319,74 @@ class TestFallbackPath:
         system_end = len("<system>:Follow the format.\n")
         assert all(label == IGNORE_INDEX for label in out["labels"][:system_end])
 
+    def test_leading_system_without_user_turn_is_not_trained(self):
+        """[system, assistant] with no user turn: the deferred prefix must stay masked.
+
+        The assistant turn is the first renderable message, so its render also
+        carries the skipped system prefix. Un-masking from the stale prev_len=0
+        trained the system tokens on the fallback path.
+        """
+        from soup_cli.data.loss_mask import IGNORE_INDEX, build_assistant_only_labels
+
+        tok = _FakeTokenizer(supports_assistant_mask=False)
+        messages = [
+            {"role": "system", "content": "Follow the format."},
+            {"role": "assistant", "content": "A"},
+        ]
+
+        out = build_assistant_only_labels(messages, tok)
+
+        system_end = len("<system>:Follow the format.\n")
+        assert all(label == IGNORE_INDEX for label in out["labels"][:system_end])
+        assert any(label != IGNORE_INDEX for label in out["labels"][system_end:])
+
+    def test_mid_conversation_system_without_user_turn_is_not_trained(self):
+        """[assistant, system, assistant]: the skipped system message stays masked."""
+        from soup_cli.data.loss_mask import IGNORE_INDEX, build_assistant_only_labels
+
+        tok = _FakeTokenizer(supports_assistant_mask=False)
+        messages = [
+            {"role": "assistant", "content": "A1"},
+            {"role": "system", "content": "Follow the format."},
+            {"role": "assistant", "content": "A2"},
+        ]
+
+        out = build_assistant_only_labels(messages, tok)
+
+        system_end = len("<assistant>:A1\n<system>:Follow the format.\n")
+        first_end = len("<assistant>:A1\n")
+        assert any(label != IGNORE_INDEX for label in out["labels"][:first_end])
+        assert all(label == IGNORE_INDEX for label in out["labels"][first_end:system_end])
+        assert any(label != IGNORE_INDEX for label in out["labels"][system_end:])
+
+    def test_unmaskable_leading_system_without_user_turn_refuses(self):
+        """A template that refuses the prefix render cannot give a boundary: refuse the row.
+
+        The tokenizer accepts [system, assistant] but refuses a system-only
+        render (the #540 deferral reason), so the boundary between the deferred
+        prefix and the assistant turn cannot be located.
+        """
+        import pytest
+
+        from soup_cli.data.loss_mask import build_assistant_only_labels
+
+        class _SystemOnlyRefusingTokenizer(_FakeTokenizer):
+            def __init__(self):
+                super().__init__(supports_assistant_mask=False)
+
+            def apply_chat_template(self, messages, **kwargs):
+                if [m.get("role") for m in messages] == ["system"]:
+                    raise RuntimeError("system-only prefix refused")
+                return super().apply_chat_template(messages, **kwargs)
+
+        tok = _SystemOnlyRefusingTokenizer()
+        messages = [
+            {"role": "system", "content": "Follow the format."},
+            {"role": "assistant", "content": "A"},
+        ]
+        with pytest.raises(ValueError, match="system/developer context"):
+            build_assistant_only_labels(messages, tok)
+
 
 class TestTokenIdNormalisation:
     def test_real_batch_encoding_returns_values_not_mapping_keys(self):
