@@ -701,6 +701,58 @@ def test_doctor_partial_train_extra_names_missing_members(monkeypatch):
     assert "All checks passed!" not in out
 
 
+def _fake_train_and_mlx(monkeypatch, *, installed, mlx_available):
+    """Pretend only ``installed`` is present among [train] and mlx-lm, without torch."""
+    monkeypatch.setitem(sys.modules, "torch", None)
+    monkeypatch.setattr(
+        "soup_cli.commands.doctor._installed_version_str",
+        lambda import_name, pkg_name: installed.get(pkg_name),
+    )
+    monkeypatch.setattr(
+        "soup_cli.commands.doctor._get_mlx_info",
+        lambda: {"available": mlx_available, "apple_silicon": mlx_available},
+    )
+    monkeypatch.setattr("soup_cli.commands.doctor._nvidia_smi_cuda_version", lambda: None)
+
+
+def test_doctor_mlx_only_install_does_not_ask_for_train_extra(monkeypatch):
+    """[mlx] brings transformers itself, so that is not a broken [train] install (#3782)."""
+    _fake_train_and_mlx(
+        monkeypatch,
+        installed={"transformers": "5.16.1", "mlx-lm": "0.31.3"},
+        mlx_available=True,
+    )
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 0
+    out = _plain(result.output)
+    assert "Training stack" not in out
+    assert 'pip install "soup-cli[train]"' not in out
+    # The GPU panel must not point at a summary entry that is no longer there.
+    assert "see the summary below" not in out
+
+
+@pytest.mark.parametrize(
+    ("installed", "mlx_available"),
+    [
+        pytest.param(
+            {"transformers": "5.16.1", "mlx-lm": "0.31.3", "peft": "0.20.0"},
+            True,
+            id="partial-train-next-to-mlx",
+        ),
+        pytest.param({"transformers": "5.16.1"}, True, id="mlx-without-mlx-lm"),
+        pytest.param({"transformers": "5.16.1", "mlx-lm": "0.31.3"}, False, id="no-mlx"),
+    ],
+)
+def test_doctor_still_reports_incomplete_train_stack(monkeypatch, installed, mlx_available):
+    """Only a complete [mlx] install with no other [train] member is exempt (#3782)."""
+    _fake_train_and_mlx(monkeypatch, installed=installed, mlx_available=mlx_available)
+    result = runner.invoke(app, ["doctor"])
+    assert result.exit_code == 0
+    out = _plain(result.output)
+    assert "Training stack incomplete, missing: torch" in out
+    assert 'pip install "soup-cli[train]"' in out
+
+
 def test_doctor_missing_train_extra_message_unchanged_when_none_installed(monkeypatch):
     """With no [train] members, the existing not-installed message is kept (#875)."""
     monkeypatch.setattr(
