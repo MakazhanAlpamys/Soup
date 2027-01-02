@@ -1,7 +1,7 @@
 """MLX GRPO trainer — native group-relative policy optimization on Apple Silicon (#1976).
 
-The objective is the one Soup's transformers path trains today: TRL 0.29.1's
-``GRPOTrainer`` with the ``GRPOConfig`` defaults Soup never overrides --
+The objective matches Soup's standard transformers path using TRL 0.29.1's
+``GRPOTrainer`` with the following ``GRPOConfig`` defaults.
 
 - ``loss_type="dapo"``: per-token clipped surrogate, summed over every
   completion token of the update's generation batch and divided by that

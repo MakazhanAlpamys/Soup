@@ -1269,7 +1269,7 @@ stays until the intended EBFT objective is implemented from its reference.
 
 ## GRPO Objective Variants
 
-Soup ships live math kernels for 6 GRPO objective variants in addition to the
+Soup ships live math kernels for 7 GRPO objective variants in addition to the
 default. Set `grpo_variant` in `training` and the trainer automatically
 subclasses `trl.GRPOTrainer` to route `compute_loss` through the matching
 kernel:
@@ -1280,7 +1280,7 @@ training:
   reward_fn: accuracy
   num_generations: 4
   grpo_variant: gspo         # sequence-level length-normalized ratio
-  # or: dapo / dr_grpo / bnpo / rft / two_sided
+  # or: dapo / fipo / dr_grpo / bnpo / rft / two_sided
   # grpo_delta: 0.2          # required when grpo_variant=two_sided; optional for gspo
 ```
 
@@ -1289,6 +1289,8 @@ Variants:
 - **standard** — DeepSeek-R1-style baseline (delegates to TRL's `compute_loss`).
 - **gspo** — Group Sequence Policy Optimization (sequence-level length-normalized ratio with clipping).
 - **dapo** — decoupled asymmetric clipping (`eps_lo=0.2, eps_hi=0.28`).
+- **fipo** — [Future-KL Influenced Policy Optimization](#future-kl-influenced-policy-optimization)
+  weights each token's advantage using later changes in the policy.
 - **dr_grpo** — token-sum without per-sample length normalisation.
 - **bnpo** — length-normalised PPO surrogate.
 - **two_sided** — symmetric clipping with operator-supplied `grpo_delta`.
@@ -1312,6 +1314,59 @@ The stability callback (EMA ref-model update, replay buffer, TIS alert counter)
 attaches automatically when any of `ref_model_ema_alpha` / `replay_buffer_size`
 / `tis_threshold` / etc. is set.
 
+
+### Future-KL Influenced Policy Optimization
+
+Set `training.grpo_variant: fipo` on a GRPO run with Transformers or Unsloth.
+Soup uses two updates per rollout for FIPO. TRL retains the rollout log probabilities
+so the second update can measure the shift caused by the first. When both policies
+agree, the default weights are all one.
+
+```yaml
+task: grpo
+training:
+  reward_fn: accuracy
+  num_generations: 4
+  grpo_variant: fipo
+  fipo_kl_estimator: k1
+  fipo_clip_low: 0.9  # allow negative future shifts to reduce ordinary weights
+  fipo_dual_clip: 3.0
+```
+
+Following [FIPO (arXiv:2603.19835)](https://arxiv.org/abs/2603.19835), Soup measures
+the signed shift $d_k = \log \pi_\theta(o_k) - \log \pi_{old}(o_k)$ by default.
+Soup starts with the next token and discounts by distance,
+$K_t = \sum_{k>t} \gamma^{k-t} M_k d_k$. The raw weight is $\exp(\alpha K_t)$.
+Soup clips the weight, detaches it from autograd and multiplies it into the
+advantage before applying the clipped policy objective. The loss averages over
+valid completion tokens. The separate reference penalty still follows `grpo_beta`.
+
+Padding and masked tool tokens contribute nothing. A negative-advantage token
+whose policy ratio exceeds the safety threshold also contributes nothing to earlier
+sums ($M_k=0$). It still receives a weight from later tokens. Soup clips its **raw**
+weight to the safety interval, so a value of 0.85 survives the default ordinary floor of 1.
+
+All settings below are optional and apply only to `fipo`. Omit `grpo_delta`.
+
+| Training field | Effective default | Effect |
+|---|---|---|
+| `fipo_decay_gamma` | $2^{-1/32}$ | Discount per token, with a 32-token half-life. Use 1 for no decay. |
+| `fipo_alpha` | 1 | Scale the exponent. Zero forces unit weights. |
+| `fipo_kl_estimator` | `k1` | Signed shift. Alternatives are `k2` ($d^2/2$) and `k3` ($e^d-1-d$). |
+| `fipo_clip_low` / `fipo_clip_high` | 1 / 1.2 | Ordinary weight bounds. |
+| `fipo_max_future_kl` | 20 | Absolute exponent limit, further bounded by the tensor dtype. |
+| `fipo_safety_threshold` | 10 | Policy ratio above which negative-advantage tokens trigger safety handling. |
+| `fipo_safety_min_weight` | 0.8 | Lower safety bound. The upper bound is 1. |
+| `fipo_chunk_size` | 128 | Tokens per scan block. Future influence crosses block boundaries. |
+| `fipo_include_current` | `false` | Set to `true` to include the current token in the sum. |
+| `fipo_clip_eps_low` / `fipo_clip_eps_high` | 0.2 / 0.28 | Clip the policy ratio to [0.8, 1.28] by default. |
+| `fipo_dual_clip` | disabled | A multiplier above 1 caps loss from negative advantages before the reference penalty. |
+
+The trainer logs `fipo_future_kl_mean`, `fipo_weight_mean`, `fipo_weight_std` and
+`fipo_ess_ratio` (effective sample size divided by valid token count).
+`fipo_weight_clip_frac` counts ordinary clips as a fraction of all valid tokens,
+excluding safety overrides from the numerator. `fipo_safety_clamp_frac` and
+`fipo_outlier_mask_frac` report the same flagged fraction for the two safety steps.
 
 ## Process Reward Model (PRM)
 
@@ -1720,7 +1775,7 @@ training:
   reward_fn: accuracy
   num_generations: 8
   # New: GRPO objective variants
-  grpo_variant: dapo                  # one of: gspo / dapo / dr_grpo / bnpo / two_sided / rft / standard
+  grpo_variant: dapo                  # gspo / dapo / fipo / dr_grpo / bnpo / two_sided / rft / standard
   # grpo_delta: 0.2                   # required when grpo_variant: two_sided (optional for gspo)
   grpo_fp16: true                     # FP16 RL (unsloth parity)
   # Long-context + memory-efficient RL

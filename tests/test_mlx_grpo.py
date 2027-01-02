@@ -1,7 +1,7 @@
 """Native GRPO on MLX (#1976), Step 1: a dense base.
 
-The objective is the one Soup's transformers path trains on TRL 0.29.1, whose
-``GRPOConfig`` defaults Soup never overrides: ``loss_type="dapo"``,
+The objective matches Soup's standard transformers path on TRL 0.29.1.
+It uses the ``GRPOConfig`` defaults of ``loss_type="dapo"``,
 ``scale_rewards="group"``, ``epsilon=0.2``, ``num_iterations=1``,
 ``importance_sampling_level="token"``. Layers:
 
@@ -605,7 +605,7 @@ class TestTheOracleIsTrl:
 
 
 #: GRPOConfig fields mlx_grpo.py trains at TRL's default, so the transformers path
-#: must never pass them (review of #2182).
+#: must leave them unset for the standard objective (review of #2182).
 _CONTRACT_FIELDS = frozenset({
     "loss_type", "scale_rewards", "epsilon", "epsilon_high", "num_iterations",
     "importance_sampling_level", "temperature", "top_p", "top_k", "min_p",
@@ -615,7 +615,7 @@ _CONTRACT_FIELDS = frozenset({
 
 class TestTheTrlContract:
     """mlx_grpo.py's constants are TRL 0.29.1's ``GRPOConfig`` defaults, and Soup's
-    transformers path overrides none of them, as tests/test_mlx_kto.py pins KTO."""
+    standard transformers path overrides none of them, as tests/test_mlx_kto.py pins KTO."""
 
     def test_the_contract_is_grpoconfigs_defaults(self):
         trl = pytest.importorskip("trl")
@@ -656,9 +656,21 @@ class TestTheTrlContract:
         import soup_cli.trainer.grpo as grpo
 
         tree = ast.parse(Path(grpo.__file__).read_text(encoding="utf-8"))
+        # MLX rejects FIPO at config load. Allow only its guarded second update,
+        # keeping any unconditional num_iterations override a contract failure.
+        fipo_updates = {
+            stmt
+            for branch in ast.walk(tree)
+            if isinstance(branch, ast.If)
+            and ast.unparse(branch.test) == "tcfg.grpo_variant == 'fipo'"
+            for stmt in branch.body
+            if ast.unparse(stmt) == "grpo_kwargs['num_iterations'] = 2"
+        }
         passed: set = set()
         built = 0
         for node in ast.walk(tree):
+            if node in fipo_updates:
+                continue
             if isinstance(node, ast.Assign):
                 for target in node.targets:
                     if (isinstance(target, ast.Name) and target.id == "grpo_kwargs"

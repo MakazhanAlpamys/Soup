@@ -2364,11 +2364,11 @@ class TrainingConfig(BaseModel):
     # v0.50.0 Part A — GRPO objective variants (unsloth + axolotl parity).
     # The trainer applies the variant losses (trainer/grpo.py).
     grpo_variant: Optional[Literal[
-        "standard", "gspo", "dapo", "dr_grpo", "bnpo", "two_sided", "rft"
+        "standard", "gspo", "dapo", "fipo", "dr_grpo", "bnpo", "two_sided", "rft"
     ]] = Field(
         default=None,
         description=(
-            "GRPO objective variant: standard | gspo | dapo | dr_grpo | "
+            "GRPO objective variant: standard | gspo | dapo | fipo | dr_grpo | "
             "bnpo | two_sided | rft. Defaults to None (legacy GRPO). "
             "Requires task='grpo'; the selected loss is installed by the "
             "GRPO trainer."
@@ -2383,6 +2383,58 @@ class TrainingConfig(BaseModel):
             "or grpo_variant='gspo' (optional sequence clipping radius, "
             "defaults to 0.2). Rejected for all other variants."
         ),
+    )
+    fipo_decay_gamma: Optional[float] = Field(
+        default=None, ge=0.0, le=1.0,
+        description="Future shift discount per token. Defaults to 2^(-1/32), a 32-token half-life.",
+    )
+    fipo_alpha: Optional[float] = Field(
+        default=None, ge=0.0,
+        description="Scale the FIPO exponent. Defaults to 1. Use 0 for unit weights.",
+    )
+    fipo_kl_estimator: Optional[Literal["k1", "k2", "k3"]] = Field(
+        default=None,
+        description="Token shift estimator. k1 (default) is signed, k2 quadratic, k3 exponential.",
+    )
+    fipo_clip_low: Optional[float] = Field(
+        default=None, gt=0.0,
+        description="Lower bound for ordinary FIPO weights. Defaults to 1.",
+    )
+    fipo_clip_high: Optional[float] = Field(
+        default=None, gt=0.0,
+        description="Upper bound for ordinary FIPO weights. Defaults to 1.2.",
+    )
+    fipo_max_future_kl: Optional[float] = Field(
+        default=None, gt=0.0,
+        description="Absolute exponent limit before dtype safeguards. Defaults to 20.",
+    )
+    fipo_safety_threshold: Optional[float] = Field(
+        default=None, gt=0.0,
+        description="Ratio above which negative-advantage tokens are outliers. Defaults to 10.",
+    )
+    fipo_safety_min_weight: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0,
+        description="Floor for outlier weights, which are capped at 1. Defaults to 0.8.",
+    )
+    fipo_chunk_size: Optional[int] = Field(
+        default=None, ge=1, strict=True,
+        description="Tokens per block of the discounted suffix scan. Defaults to 128.",
+    )
+    fipo_include_current: Optional[bool] = Field(
+        default=None, strict=True,
+        description="Include the current token in its discounted sum. Defaults to false.",
+    )
+    fipo_clip_eps_low: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0,
+        description="Lower policy ratio clipping distance below 1. Defaults to 0.2.",
+    )
+    fipo_clip_eps_high: Optional[float] = Field(
+        default=None, gt=0.0, le=1.0,
+        description="Upper policy ratio clipping distance above 1. Defaults to 0.28.",
+    )
+    fipo_dual_clip: Optional[float] = Field(
+        default=None, gt=1.0,
+        description="Optional Dual-Clip multiplier for negative advantages. Disabled by default.",
     )
     grpo_fp16: bool = Field(
         default=False,
@@ -5069,6 +5121,54 @@ class TrainingConfig(BaseModel):
                 f"{getattr(info, 'field_name', 'field')} must not be bool"
             )
         return v
+
+    @field_validator(
+        "fipo_decay_gamma",
+        "fipo_alpha",
+        "fipo_clip_low",
+        "fipo_clip_high",
+        "fipo_max_future_kl",
+        "fipo_safety_threshold",
+        "fipo_safety_min_weight",
+        "fipo_chunk_size",
+        "fipo_clip_eps_low",
+        "fipo_clip_eps_high",
+        "fipo_dual_clip",
+        mode="before",
+    )
+    @classmethod
+    def _validate_fipo_numeric(cls, value: Any, info: ValidationInfo) -> Any:
+        if value is None:
+            return None
+        _reject_boolean_numeric_field(cls, str(info.field_name), value)
+        if not isinstance(value, (int, float)):
+            raise ValueError(f"{info.field_name} must be a finite number")
+        if not math.isfinite(float_with_overflow_check(value, str(info.field_name))):
+            raise ValueError(f"{info.field_name} must be finite")
+        return value
+
+    @field_validator("fipo_kl_estimator", mode="before")
+    @classmethod
+    def _validate_fipo_estimator(cls, value: Any) -> Optional[str]:
+        from soup_cli.utils.fipo import validate_fipo_kl_estimator
+
+        return None if value is None else validate_fipo_kl_estimator(value)
+
+    @model_validator(mode="after")
+    def _validate_fipo_config(self) -> "TrainingConfig":
+        if self.grpo_variant != "fipo":
+            overrides = sorted(
+                key for key in type(self).model_fields
+                if key.startswith("fipo_") and getattr(self, key) is not None
+            )
+            if overrides:
+                raise ValueError(f"{', '.join(overrides)} require grpo_variant='fipo'")
+        else:
+            # Validate the effective clip interval even for one-sided overrides.
+            from soup_cli.utils.fipo import build_fipo_config_from_training_config
+
+            build_fipo_config_from_training_config(self)
+        return self
 
     @field_validator("grpo_delta", mode="after")
     @classmethod

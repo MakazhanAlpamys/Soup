@@ -58,7 +58,7 @@ def test_list_variants_sorted_tuple():
 
 
 @pytest.mark.parametrize(
-    "name", ["gspo", "dapo", "dr_grpo", "bnpo", "two_sided", "rft", "standard"]
+    "name", ["gspo", "dapo", "fipo", "dr_grpo", "bnpo", "two_sided", "rft", "standard"]
 )
 def test_validate_grpo_variant_happy(name):
     assert validate_grpo_variant(name) == name
@@ -108,10 +108,10 @@ def test_deferred_live_invariant():
     """tdd-guide LOW fix: catch future drift in allowlist split.
 
     v0.53.11 #123 lifted every entry — ``_DEFERRED_LIVE`` is now empty
-    because all 6 variants ship with live math kernels.
+    because all non-standard variants ship with live math kernels.
     """
     from soup_cli.utils.grpo_variants import _DEFERRED_LIVE
-    assert len(SUPPORTED_GRPO_VARIANTS) == 7
+    assert len(SUPPORTED_GRPO_VARIANTS) == 8
     assert _DEFERRED_LIVE == frozenset()
 
 
@@ -148,7 +148,7 @@ def test_two_sided_requires_delta():
     assert variant_requires_delta("TWO_SIDED") is True
 
 
-@pytest.mark.parametrize("name", ["gspo", "dapo", "dr_grpo", "bnpo", "rft", "standard"])
+@pytest.mark.parametrize("name", ["gspo", "dapo", "fipo", "dr_grpo", "bnpo", "rft", "standard"])
 def test_other_variants_do_not_require_delta(name):
     assert variant_requires_delta(name) is False
 
@@ -264,7 +264,7 @@ def test_training_config_default_grpo_variant_is_none():
     assert tc.grpo_fp16 is False
 
 
-@pytest.mark.parametrize("name", ["gspo", "dapo", "dr_grpo", "bnpo", "rft"])
+@pytest.mark.parametrize("name", ["gspo", "dapo", "fipo", "dr_grpo", "bnpo", "rft"])
 def test_training_config_accepts_v0500_variant(name):
     tc = TrainingConfig(grpo_variant=name)
     assert tc.grpo_variant == name
