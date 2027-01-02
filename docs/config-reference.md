@@ -170,8 +170,21 @@ Sections:
 | `training.asr_language` | `str \| null` | `null` |  | Target language for task='asr' (Whisper), e.g. 'en' or 'spanish'. Sets the forced decoder prompt; None uses the model default / language detection. |
 | `training.asr_task` | `str` | `"transcribe"` | one of `"transcribe"`, `"translate"` | Whisper decoding objective for task='asr': 'transcribe' (same language) or 'translate' (to English). |
 | `training.asr_lora` | `bool` | `false` |  | Opt-in LoRA for task='asr' (adapts q/v attention projections). Default False = full fine-tune (tiny Whisper fits a 4 GB GPU). Mirrors classifier_lora — the standard training.lora block still supplies r/alpha/dropout when enabled. |
-| `training.grpo_variant` | `str \| null` | `null` | one of `"standard"`, `"gspo"`, `"dapo"`, `"dr_grpo"`, `"bnpo"`, `"two_sided"`, `"rft"` | GRPO objective variant: standard \| gspo \| dapo \| dr_grpo \| bnpo \| two_sided \| rft. Defaults to None (legacy GRPO). Requires task='grpo'; the selected loss is installed by the GRPO trainer. |
+| `training.grpo_variant` | `str \| null` | `null` | one of `"standard"`, `"gspo"`, `"dapo"`, `"fipo"`, `"dr_grpo"`, `"bnpo"`, `"two_sided"`, `"rft"` | GRPO objective variant: standard \| gspo \| dapo \| fipo \| dr_grpo \| bnpo \| two_sided \| rft. Defaults to None (legacy GRPO). Requires task='grpo'; the selected loss is installed by the GRPO trainer. |
 | `training.grpo_delta` | `float \| null` | `null` | `> 0.0`, `<= 1.0` | Symmetric clipping radius for grpo_variant='two_sided' (required) or grpo_variant='gspo' (optional sequence clipping radius, defaults to 0.2). Rejected for all other variants. |
+| `training.fipo_decay_gamma` | `float \| null` | `null` | `>= 0.0`, `<= 1.0` | Future shift discount per token. Defaults to 2^(-1/32), a 32-token half-life. |
+| `training.fipo_alpha` | `float \| null` | `null` | `>= 0.0` | Scale the FIPO exponent. Defaults to 1. Use 0 for unit weights. |
+| `training.fipo_kl_estimator` | `str \| null` | `null` | one of `"k1"`, `"k2"`, `"k3"` | Token shift estimator. k1 (default) is signed, k2 quadratic, k3 exponential. |
+| `training.fipo_clip_low` | `float \| null` | `null` | `> 0.0` | Lower bound for ordinary FIPO weights. Defaults to 1. |
+| `training.fipo_clip_high` | `float \| null` | `null` | `> 0.0` | Upper bound for ordinary FIPO weights. Defaults to 1.2. |
+| `training.fipo_max_future_kl` | `float \| null` | `null` | `> 0.0` | Absolute exponent limit before dtype safeguards. Defaults to 20. |
+| `training.fipo_safety_threshold` | `float \| null` | `null` | `> 0.0` | Ratio above which negative-advantage tokens are outliers. Defaults to 10. |
+| `training.fipo_safety_min_weight` | `float \| null` | `null` | `> 0.0`, `<= 1.0` | Floor for outlier weights, which are capped at 1. Defaults to 0.8. |
+| `training.fipo_chunk_size` | `int \| null` | `null` | `>= 1` | Tokens per block of the discounted suffix scan. Defaults to 128. |
+| `training.fipo_include_current` | `bool \| null` | `null` |  | Include the current token in its discounted sum. Defaults to false. |
+| `training.fipo_clip_eps_low` | `float \| null` | `null` | `> 0.0`, `<= 1.0` | Lower policy ratio clipping distance below 1. Defaults to 0.2. |
+| `training.fipo_clip_eps_high` | `float \| null` | `null` | `> 0.0`, `<= 1.0` | Upper policy ratio clipping distance above 1. Defaults to 0.28. |
+| `training.fipo_dual_clip` | `float \| null` | `null` | `> 1.0` | Optional Dual-Clip multiplier for negative advantages. Disabled by default. |
 | `training.grpo_fp16` | `bool` | `false` |  | Force FP16 mixed precision for GRPO/RL (unsloth parity). On CUDA, the GRPO trainer forwards fp16=True and bf16=False; on non-CUDA devices this flag does not enable FP16. |
 | `training.long_context_grpo` | `bool` | `false` |  | Enable long-context GRPO (unsloth: 380K B200 / 110K H100). Compatibility validation only: no trainer consumes this flag yet. Requires task='grpo' on a non-mlx backend and use_ring_attention=False. Refused at load when set away from its default (v0.77, #808). |
 | `training.vllm_sleep_mode` | `bool` | `false` |  | vLLM sleep/standby between rollouts. Has no effect in this version: GRPO does not use a vLLM server for rollouts, so there is no engine to put to sleep. Refused at load as of v0.78.0 when set to true. |

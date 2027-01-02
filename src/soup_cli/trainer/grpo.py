@@ -7,7 +7,7 @@ import math
 import time
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional, cast
 
 from rich.console import Console
 
@@ -34,6 +34,9 @@ from soup_cli.utils.run_provenance import base_revision_kwargs
 from soup_cli.utils.seeding import apply_training_seed, training_seed_kwargs
 from soup_cli.utils.training_output import training_output_dir
 
+if TYPE_CHECKING:
+    from soup_cli.monitoring.display import TrainingDisplay
+
 console = Console()
 logger = logging.getLogger(__name__)
 
@@ -42,7 +45,7 @@ def make_grpo_trainer_variant(base_cls: type, variant: str) -> type:
     """v0.53.11 #123 — build a ``_GRPOTrainerVariant`` subclass.
 
     Returns a subclass of ``trl.GRPOTrainer`` whose ``compute_loss`` routes
-    through :func:`soup_cli.utils.grpo_variants.apply_variant_loss`. Cached
+    through the selected Soup loss kernel. Cached
     so multiple instantiations with the same (base, variant) share one class.
 
     Pure factory — no torch / trl imports at module load time. Variant
@@ -228,19 +231,32 @@ def _make_grpo_trainer_variant_cached(base_cls: type, variant: str) -> type:
                     self._warn_fallback(count_reason)
                     return None
 
+            loss_inputs = {
+                "logp_new": logp_new,
+                "logp_old": logp_old,
+                "advantages": advantages,
+                "beta": beta,
+                "completion_mask": mask,
+                "reference_logp": ref_logp,
+            }
+            fipo_metrics = {}
             try:
-                variant_loss = apply_variant_loss(
-                    self._soup_grpo_variant,
-                    logp_new=logp_new,
-                    logp_old=logp_old,
-                    advantages=advantages,
-                    beta=beta,
-                    delta=delta,
-                    completion_mask=mask,
-                    reference_logp=ref_logp,
-                    global_token_count=global_token_count,
-                    num_processes=num_processes,
-                )
+                if self._soup_grpo_variant == "fipo":
+                    from soup_cli.utils.fipo import compute_fipo_loss
+
+                    variant_loss, fipo_metrics = compute_fipo_loss(
+                        **loss_inputs,
+                        config=getattr(self, "_soup_fipo_config", None),
+                        return_metrics=True,
+                    )
+                else:
+                    variant_loss = apply_variant_loss(
+                        self._soup_grpo_variant,
+                        **loss_inputs,
+                        delta=delta,
+                        global_token_count=global_token_count,
+                        num_processes=num_processes,
+                    )
             except (TypeError, ValueError) as exc:
                 self._warn_fallback(f"kernel error: {exc}")
                 return None
@@ -260,8 +276,30 @@ def _make_grpo_trainer_variant_cached(base_cls: type, variant: str) -> type:
                 reference_logp=ref_logp,
             )
             metrics = getattr(self, "_metrics", None)
-            if mean_kl is not None and metrics is not None:
-                metrics[mode]["kl"].append(self.accelerator.gather(mean_kl).nanmean().item())
+            if metrics is not None and (mean_kl is not None or fipo_metrics):
+                store = metrics.setdefault(mode, {})
+                gather = getattr(getattr(self, "accelerator", None), "gather", None)
+                if mean_kl is not None:
+                    if gather is not None:
+                        mean_kl = gather(mean_kl).nanmean()
+                    store.setdefault("kl", []).append(mean_kl.item())
+                if fipo_metrics and gather is not None:
+                    import torch
+
+                    # One collective for all diagnostics, with the same rank mean as KL.
+                    values = torch.tensor(
+                        list(fipo_metrics.values()), device=logp_new.device,
+                        dtype=torch.promote_types(logp_new.dtype, torch.float32),
+                    )
+                    ranks = gather(values).reshape(-1, len(fipo_metrics))
+                    means = ranks.nanmean(dim=0)
+                    # Extreme finite suffix means can overflow a cross-rank sum.
+                    limit = torch.finfo(ranks.dtype).max
+                    scaled = (ranks / ranks.size(0)).sum(dim=0).clamp(-limit, limit)
+                    means = torch.where(means.isfinite(), means, scaled)
+                    fipo_metrics = dict(zip(fipo_metrics, means.tolist(), strict=True))
+                for key, value in fipo_metrics.items():
+                    store.setdefault(key, []).append(value)
             if mode == "train" and not use_global_dapo_normalizer:
                 return variant_loss / getattr(self, "current_gradient_accumulation_steps", 1.0)
             return variant_loss
@@ -320,7 +358,7 @@ def _select_reward_fn(
     from soup_cli.trainer.rewards import load_reward_fns
 
     fns = load_reward_fns(
-        tcfg.reward_fn,
+        cast(str, tcfg.reward_fn),
         verifiable_domain=tcfg.verifiable_domain,
         builders={JUDGE_RANK_REWARD: lambda: build_judge_rank_reward(tcfg)},
     )
@@ -365,9 +403,9 @@ class GRPOTrainerWrapper:
             console=console,
             requires_remote_code=requires,
         )
-        self.model = None
-        self.tokenizer = None
-        self.trainer = None
+        self.model: Any = None
+        self.tokenizer: Any = None
+        self.trainer: Any = None
 
     def _build_precision_kwargs(self) -> dict[str, bool]:
         """Resolve fp16/bf16 kwargs for GRPOConfig (v0.53.3 #128).
@@ -414,8 +452,9 @@ class GRPOTrainerWrapper:
 
         # v0.53.11 #123 — variant subclass override
         variant = self.config.training.grpo_variant
+        trainer_cls: type = GRPOTrainer
         if variant is not None and variant != "standard":
-            GRPOTrainer = make_grpo_trainer_variant(GRPOTrainer, variant)  # noqa: N806
+            trainer_cls = make_grpo_trainer_variant(GRPOTrainer, variant)
 
         # Enable Rich progress bar for HuggingFace downloads
         from soup_cli.trainer.sft import _enable_hf_transfer_progress
@@ -626,6 +665,10 @@ class GRPOTrainerWrapper:
             if "generation_kwargs" in grpo_params:
                 grpo_kwargs["generation_kwargs"] = {"min_new_tokens": 1}
 
+        if tcfg.grpo_variant == "fipo":
+            # TRL omits old log-probs with one update per rollout. Reuse the
+            # rollout once so FIPO can measure shifts after the first update.
+            grpo_kwargs["num_iterations"] = 2
         grpo_config = GRPOConfig(**grpo_kwargs)
 
         # Workaround: also set min_new_tokens on model's generation_config directly.
@@ -635,7 +678,7 @@ class GRPOTrainerWrapper:
             self.model.generation_config.min_new_tokens = 1
 
         # --- Trainer ---
-        self.trainer = GRPOTrainer(
+        self.trainer = trainer_cls(
             model=self.model,
             args=grpo_config,
             train_dataset=train_ds,
@@ -661,6 +704,10 @@ class GRPOTrainerWrapper:
             and tcfg.grpo_delta is not None
         ):
             self.trainer._soup_grpo_delta = float(tcfg.grpo_delta)
+        if tcfg.grpo_variant == "fipo":
+            from soup_cli.utils.fipo import build_fipo_config_from_training_config
+
+            self.trainer._soup_fipo_config = build_fipo_config_from_training_config(tcfg)
         # #2047 — log judge_rank's failed / equal-score group rates under judge/
         # and stop the run when too many training groups get no scores.
         if self._judge_rank_state is not None:
@@ -891,7 +938,7 @@ class GRPOTrainerWrapper:
 
     def train(
         self,
-        display: Optional[object] = None,
+        display: Optional[TrainingDisplay] = None,
         tracker: Optional[object] = None,
         run_id: str = "",
         resume_from_checkpoint: Optional[str] = None,

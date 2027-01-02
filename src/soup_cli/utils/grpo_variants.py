@@ -9,6 +9,7 @@ stub-then-live pattern).
 Variants:
 - gspo         : Group Sequence Policy Optimization (Qwen)
 - dapo         : Decoupled Advantage Policy Optimization (unsloth, axolotl)
+- fipo         : Future-KL Influenced Policy Optimization
 - dr_grpo      : Doubly Robust GRPO (unsloth, axolotl)
 - bnpo         : Batch Normalized Policy Optimization (unsloth)
 - two_sided    : Symmetric clipping w/ delta (unsloth)
@@ -27,12 +28,17 @@ from __future__ import annotations
 import math
 import types
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from soup_cli.utils.fipo import FIPOConfig
 
 _MAX_VARIANT_NAME_LEN = 32
 
 SUPPORTED_GRPO_VARIANTS: frozenset[str] = frozenset({
     "gspo",
     "dapo",
+    "fipo",
     "dr_grpo",
     "bnpo",
     "two_sided",
@@ -76,6 +82,12 @@ _VARIANT_METADATA = types.MappingProxyType({
     "dapo": GRPOVariantSpec(
         name="dapo",
         description="Decoupled Advantage Policy Optimization",
+        requires_delta=False,
+        live_wired=True,
+    ),
+    "fipo": GRPOVariantSpec(
+        name="fipo",
+        description="Future-KL Influenced Policy Optimization (arXiv:2603.19835)",
         requires_delta=False,
         live_wired=True,
     ),
@@ -184,6 +196,17 @@ def validate_grpo_delta(value: object) -> float:
     return fvalue
 
 
+def _validate_beta(beta: float) -> float:
+    if isinstance(beta, bool):
+        raise TypeError("beta must be float, not bool")
+    if not isinstance(beta, (int, float)):
+        raise TypeError(f"beta must be a number, got {type(beta).__name__}")
+    beta_f = float(beta)
+    if not math.isfinite(beta_f) or beta_f < 0.0:
+        raise ValueError("beta must be a finite non-negative number")
+    return beta_f
+
+
 def apply_variant_loss(
     name: str,
     *,
@@ -196,6 +219,7 @@ def apply_variant_loss(
     reference_logp=None,
     global_token_count=None,
     num_processes: int = 1,
+    fipo_config: FIPOConfig | None = None,
 ):
     """Compute the per-batch loss tensor for a GRPO variant (v0.53.11 #123).
 
@@ -221,6 +245,7 @@ def apply_variant_loss(
       generation batch. Used by DAPO when supplied.
     - ``num_processes``: process count used to convert the global count to a
       per-process denominator, as in TRL.
+    - ``fipo_config``: optional settings for the FIPO kernel.
 
     Returns a scalar torch tensor (or ``None`` for the standard variant —
     callers should fall through to the existing TRL ``GRPOTrainer.compute_loss``,
@@ -252,6 +277,8 @@ def apply_variant_loss(
     - ``dapo``: decoupled-clip — uses asymmetric clipping bounds
       ``[1-eps_lo, 1+eps_hi]`` (here ``eps_lo=0.2, eps_hi=0.28`` per the
       paper). KL: per token, inside the masked token mean over the batch.
+    - ``fipo``: detached future shifts reweight advantages before clipping.
+      KL: per token, inside the masked completion-token mean.
     - ``dr_grpo``: GRPO without length normalisation (the doubly-robust
       bias-correction term is left to v0.53.12+; the schema gate keeps
       misconfigured runs out). KL: per token, inside the masked token sum
@@ -274,15 +301,15 @@ def apply_variant_loss(
     if normalised == "standard":
         return None
 
-    # Defensive guards — bool rejected on every numeric kwarg per project
-    # policy (matches v0.30.0 Candidate / v0.41.0 lr_groups).
-    if isinstance(beta, bool):
-        raise TypeError("beta must be float, not bool")
-    if not isinstance(beta, (int, float)):
-        raise TypeError(f"beta must be a number, got {type(beta).__name__}")
-    beta_f = float(beta)
-    if not math.isfinite(beta_f) or beta_f < 0.0:
-        raise ValueError("beta must be a finite non-negative number")
+    if normalised == "fipo":
+        from soup_cli.utils.fipo import compute_fipo_loss
+
+        return compute_fipo_loss(
+            logp_new, logp_old, advantages, beta=beta, completion_mask=completion_mask,
+            reference_logp=reference_logp, config=fipo_config,
+        )
+
+    beta_f = _validate_beta(beta)
 
     # #1232 — at beta == 0 the reference is not read at all, so the loss is the
     # pre-#1232 one bit for bit and a reference whose exp() overflows cannot
@@ -295,8 +322,6 @@ def apply_variant_loss(
         if delta is None:
             raise ValueError("two_sided variant requires grpo_delta (got None)")
         delta_f = validate_grpo_delta(delta)
-    else:
-        delta_f = None
 
     # Cast advantages to 2-D if needed so broadcasting against logp ratios
     # is consistent across variants.
@@ -318,15 +343,10 @@ def apply_variant_loss(
         )
         log_ratio = torch.clamp_max(logp_new - logp_old, adv_bound)
         ratio = torch.exp(log_ratio)
-    elif normalised == "gspo":
-        # GSPO sequence ratio is bounded at sequence level before exp().
-        log_ratio = logp_new - logp_old
-        ratio = None
-    else:
-        log_ratio = None
-        ratio = None
 
     if normalised == "gspo":
+        # GSPO sequence ratio is bounded at sequence level before exp().
+        log_ratio = logp_new - logp_old
         # Group Sequence Policy Optimization (Qwen, arXiv:2507.18071):
         # Sequence-level importance ratio length-normalized by completion length:
         #   s_i = exp( 1/|y_i| * sum_{t=1}^{|y_i|} (log p_new - log p_old) )
@@ -456,7 +476,7 @@ def apply_variant_loss(
     return loss
 
 
-def _per_token_kl(variant: str, beta: float, logp_new, reference_logp):
+def _per_token_kl(variant: str, beta: float, logp_new, reference_logp, *, mask=None):
     """trl 0.29's per-token KL estimate against the frozen reference (#1232).
 
     ``exp(ref - logp) - (ref - logp) - 1``: the expression
@@ -481,6 +501,9 @@ def _per_token_kl(variant: str, beta: float, logp_new, reference_logp):
             f"logp_new shape {tuple(logp_new.shape)}"
         )
     ref_minus_logp = reference_logp.detach() - logp_new
+    if mask is not None:
+        # Mask before exp so its backward never multiplies a zero by NaN.
+        ref_minus_logp = torch.where(mask, ref_minus_logp, 0.0)
     max_log_ratio = math.log(torch.finfo(logp_new.dtype).max) - 1.0
     ref_minus_logp_clamped = torch.clamp_max(ref_minus_logp, max_log_ratio)
     return torch.exp(ref_minus_logp_clamped) - ref_minus_logp_clamped - 1
@@ -534,20 +557,35 @@ def _masked_mean(
     completion_mask=None,
     *,
     normalize_by_length: bool = False,
+    overflow_safe: bool = False,
 ):
     """Mean over a masked tensor; helper for :func:`apply_variant_loss`."""
-    if completion_mask is None:
-        return token_loss.mean()
     import torch  # lazy import — utility module is dependency-light
 
-    masked = torch.where(completion_mask.bool(), token_loss, torch.zeros_like(token_loss))
-    mask_in_dtype = completion_mask.to(dtype=token_loss.dtype)
-    if normalize_by_length:
-        lengths = mask_in_dtype.sum(dim=-1).clamp(min=1.0)
-        per_sample = masked.sum(dim=-1) / lengths
-        return per_sample.mean()
-    denom = mask_in_dtype.sum().clamp(min=1.0)
-    return masked.sum() / denom
+    if completion_mask is None:
+        if overflow_safe and token_loss.numel() == 0:
+            return token_loss.sum()
+        masked = token_loss
+        denom = token_loss.numel()
+        mean = token_loss.mean()
+    else:
+        masked = torch.where(completion_mask.bool(), token_loss, torch.zeros_like(token_loss))
+        mask_in_dtype = completion_mask.to(dtype=token_loss.dtype)
+        if normalize_by_length:
+            lengths = mask_in_dtype.sum(dim=-1).clamp(min=1.0)
+            per_sample = masked.sum(dim=-1) / lengths
+            return per_sample.mean()
+        if overflow_safe and masked.numel() > torch.finfo(masked.dtype).max:
+            # A long fp16 batch can overflow even the count.
+            count = mask_in_dtype.sum(dtype=torch.float32).clamp_min(1)
+            return (masked.sum(dtype=torch.float32) / count).to(masked.dtype)
+        denom = mask_in_dtype.sum().clamp(min=1.0)
+        mean = masked.sum() / denom
+    if overflow_safe:
+        # Finite token losses can overflow their sum. Divide first only in
+        # that case, preserving bitwise parity on ordinary batches.
+        return torch.where(torch.isfinite(mean), mean, (masked / denom).sum())
+    return mean
 
 
 def list_variants() -> tuple[str, ...]:
